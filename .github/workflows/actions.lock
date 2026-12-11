@@ -14,7 +14,7 @@ workflows:
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
         - 'codecov/codecov-action@v7.1.1'
-        - 'taiki-e/install-action@v2.90.12'
+        - 'taiki-e/install-action@v2.90.13'
     '.github/workflows/typos.yml':
         - 'actions/checkout@v7.0.1'
         - 'crate-ci/typos@v1.53.0'
@@ -65,8 +65,8 @@ dependencies:
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         owner_id: 580492
         repo_id: 298565987
-    'taiki-e/install-action@v2.90.12':
-        ref: 'v2.90.12'
-        commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
+    'taiki-e/install-action@v2.90.13':
+        ref: 'v2.90.13'
+        commit: 'sha1-b581dad4aab2de49d9f6c9a8dfadeeef765c8960'
         owner_id: 43724913
         repo_id: 442947557
