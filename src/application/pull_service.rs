@@ -3,6 +3,7 @@
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,7 @@ impl PullService {
     /// under `output_dir`, so pulling `/DCIM/100APPLE` writes
     /// `<output_dir>/DCIM/100APPLE/...`. Symbolic links and special files are
     /// skipped. A failure on one entry is recorded and the rest are still copied.
+    /// A file that fails part way leaves any earlier local copy untouched.
     ///
     /// # Errors
     ///
@@ -90,6 +92,9 @@ impl PullService {
     }
 
     /// Copies a single file, returning the number of bytes copied
+    ///
+    /// The file is written next to its destination under a temporary name and
+    /// moved into place only once it is complete.
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
@@ -101,7 +106,19 @@ impl PullService {
                 format!("Failed to create parent directory: {}", parent.display())
             })?;
         }
-        file_system.copy_file(path, &destination).await
+
+        let partial = partial_path(&destination);
+        let copied = match file_system.copy_file(path, &partial).await {
+            Ok(bytes) => fs::rename(&partial, &destination)
+                .map(|()| bytes)
+                .with_context(|| format!("Failed to move {} into place", destination.display())),
+            Err(error) => Err(error),
+        };
+        if copied.is_err() {
+            // Best effort: a leftover partial file is visible but harmless.
+            drop(fs::remove_file(&partial));
+        }
+        copied
     }
 
     /// Lists the directory at `path`, creates its local counterpart, and
@@ -214,6 +231,14 @@ fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
+/// Returns the temporary path a file is written to before it is moved to `destination`
+fn partial_path(destination: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(destination.file_name().unwrap_or_default());
+    name.push(".idig-partial");
+    destination.with_file_name(name)
+}
+
 /// Maps a normalized device path to its location under `output_dir`
 fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
     remote_path
@@ -243,6 +268,7 @@ mod tests {
     struct MockFileSystem {
         entries: BTreeMap<String, MockEntry>,
         failing_reads: HashSet<String>,
+        interrupted_reads: HashSet<String>,
         failing_lists: HashSet<String>,
         extra_names: BTreeMap<String, Vec<String>>,
     }
@@ -254,6 +280,7 @@ mod tests {
             Self {
                 entries,
                 failing_reads: HashSet::new(),
+                interrupted_reads: HashSet::new(),
                 failing_lists: HashSet::new(),
                 extra_names: BTreeMap::new(),
             }
@@ -279,6 +306,12 @@ mod tests {
 
         fn failing_read(mut self, path: &str) -> Self {
             self.failing_reads.insert(path.to_owned());
+            self
+        }
+
+        /// Makes `copy_file(path)` write part of the file and then fail
+        fn interrupted_read(mut self, path: &str) -> Self {
+            self.interrupted_reads.insert(path.to_owned());
             self
         }
 
@@ -336,6 +369,10 @@ mod tests {
             let Some(MockEntry::File(content)) = self.entries.get(path) else {
                 return Err(anyhow::anyhow!("Not a file: {path}"));
             };
+            if self.interrupted_reads.contains(path) {
+                fs::write(destination, content.get(..1).unwrap_or_default())?;
+                return Err(anyhow::anyhow!("Connection lost"));
+            }
             fs::write(destination, content)?;
             Ok(u64::try_from(content.len())?)
         }
@@ -461,6 +498,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pull_interrupted_file_keeps_earlier_copy() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents")
+            .file("/Media/new.mov", "fresh")
+            .interrupted_read("/Media/movie.mov")
+            .interrupted_read("/Media/new.mov");
+        let output = TempDir::new()?;
+        output.child("Media/movie.mov").write_str("old contents")?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 0);
+        assert_eq!(result.errors.len(), 2);
+        output.child("Media/movie.mov").assert("old contents");
+        output.child("Media/new.mov").assert(path::missing());
+        output
+            .child("Media/.movie.mov.idig-partial")
+            .assert(path::missing());
+        output
+            .child("Media/.new.mov.idig-partial")
+            .assert(path::missing());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pull_replaces_earlier_copy() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents");
+        let output = TempDir::new()?;
+        output.child("Media/movie.mov").write_str("old contents")?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        output.child("Media/movie.mov").assert("new contents");
+        output
+            .child("Media/.movie.mov.idig-partial")
+            .assert(path::missing());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_pull_unlistable_directory_leaves_nothing_behind() -> Result<()> {
         let mut file_system = MockFileSystem::new()
             .dir("/Container")
@@ -555,6 +640,14 @@ mod tests {
     fn test_join_remote_path() {
         assert_eq!(join_remote_path("/", "DCIM"), "/DCIM");
         assert_eq!(join_remote_path("/DCIM", "100APPLE"), "/DCIM/100APPLE");
+    }
+
+    #[test]
+    fn test_partial_path() {
+        assert_eq!(
+            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC")),
+            PathBuf::from("/tmp/out/DCIM/.IMG_0001.HEIC.idig-partial")
+        );
     }
 
     #[test]

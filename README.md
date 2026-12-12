@@ -75,6 +75,10 @@ idig device pull /DCIM/100APPLE --output pulled-files
    With `--app`, idig copies from an app's `/Documents` directory instead.
    This works only for apps that enable file sharing.
 
+   If some files cannot be copied, idig copies the rest, lists the failures,
+   and exits with an error. A file that fails part way does not replace an
+   earlier copy of it.
+
 ```bash
 idig device pull /Documents --app com.example.app --output pulled-files
 ```
@@ -92,6 +96,11 @@ idig device backup --output ~/idig-backups
      backups stay untouched.
    - Only one backup of a device can run at a time. If Finder or another tool
      is backing up or syncing the device, idig stops with an error.
+   - idig reports success only after the device confirms that the backup
+     finished. If the device disconnects first, idig exits with an error, and
+     the backup in that directory may be incomplete until a later run
+     succeeds.
+   - The `<UDID>` directory is made readable by your user account only.
    - If backup encryption is turned on for the device, the backup is
      encrypted, and `search` and `extract` cannot read it.
    - This command gets you a backup to dig into with idig. It is not a

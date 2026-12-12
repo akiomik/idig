@@ -135,6 +135,12 @@ async fn run_device_command(
                 .pull(&mut file_system, &path, expand_tilde(&output))
                 .await?;
             display_service.display_pull_results(&result);
+            if !result.errors.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{} item(s) could not be pulled; see the errors above",
+                    result.errors.len()
+                ));
+            }
         }
         DeviceCommands::Backup { output, udid } => {
             let output = expand_tilde(&output);
