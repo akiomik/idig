@@ -29,6 +29,8 @@ impl DatabaseConnection {
                 path.display()
             )))
         })?;
+        // Read-write, as before, so SQLite may still roll back a journal
+        // that lies beside the database. Opening it read-only is #132.
         let options = SqliteConnectOptions::new().filename(file_name);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
