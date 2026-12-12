@@ -16,7 +16,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `search` and `extract` open backups in folders whose path contains `?` or
-  `%`, instead of failing with a connection error.
+  `%`, instead of failing with a connection error
+  ([#121](https://github.com/akiomik/idig/pull/121)).
 
 ## [0.3.0] - 2026-12-13
 
