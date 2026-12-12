@@ -4,6 +4,7 @@ use crate::domain::value_objects::MetadataId;
 use crate::infrastructure::plist::entities::BackupInfo;
 use anyhow::{Context as _, Result};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -82,12 +83,25 @@ impl MetadataRepository for MetadataRepositoryImpl {
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
 
-            // Folders without Info.plist, such as other tools' data, are not
-            // backups. If checking for it fails, for example because the
-            // folder cannot be read, it may be a backup, so loading it reports
-            // the error.
-            if !path.is_dir() || matches!(path.join("Info.plist").try_exists(), Ok(false)) {
-                continue;
+            // Only files, and folders known to have no Info.plist (such as
+            // other tools' data), are not backups. If a check fails, for
+            // example for a link to a volume that is not mounted or a folder
+            // that cannot be read, the entry may be a backup, so the error is
+            // reported.
+            match fs::metadata(&path).await {
+                Ok(metadata) if !metadata.is_dir() => continue,
+                Ok(_) => {
+                    if is_missing(&path.join("Info.plist")).await {
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    listing.failures.push(MetadataLoadFailure::new(
+                        path,
+                        format!("Failed to open the folder: {error}"),
+                    ));
+                    continue;
+                }
             }
 
             match self.find_by_backup_directory(&path).await {
@@ -132,8 +146,9 @@ impl MetadataRepositoryImpl {
         let id = MetadataId::new(folder_name)?;
 
         let info_plist_path = backup_directory.join("Info.plist");
-        // If checking fails, reading it below reports the cause.
-        if matches!(info_plist_path.try_exists(), Ok(false)) {
+        // If anything else is there, such as a broken link, reading it below
+        // reports the cause.
+        if is_missing(&info_plist_path).await {
             return Err(anyhow::anyhow!(
                 "Info.plist file not found: {}",
                 info_plist_path.display()
@@ -155,6 +170,13 @@ impl MetadataRepositoryImpl {
             )
         })
     }
+}
+
+/// Returns whether nothing, not even a broken link, is at `path`
+async fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 #[cfg(test)]
@@ -516,6 +538,71 @@ mod tests {
         // The cause is shown, not a claim that Info.plist is missing.
         let error = &listing.failures[0].error;
         assert!(error.contains("Failed to read Info.plist file"), "{error}");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_all_follows_links_to_backups() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let root = temp_dir.child("root");
+        root.create_dir_all()?;
+        let archive = temp_dir.child("external/archive");
+        archive
+            .child("Info.plist")
+            .write_str(&create_valid_plist_content())?;
+        let file = temp_dir.child("notes.txt");
+        file.write_str("not a backup")?;
+        symlink(archive.path(), root.path().join("archive"))?;
+        symlink(file.path(), root.path().join("notes"))?;
+
+        let repo = MetadataRepositoryImpl::new(root.path());
+        let listing = repo.find_all().await?;
+
+        let ids: Vec<&str> = listing.backups.iter().map(|m| m.id().value()).collect();
+        assert_eq!(ids, vec!["archive"]);
+        assert!(listing.failures.is_empty());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_all_reports_entries_that_cannot_be_checked() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        // A link to a backup on a volume that is not mounted
+        symlink(
+            temp_dir.path().join("unmounted/archive"),
+            temp_dir.path().join("archive"),
+        )?;
+        // A backup whose Info.plist is a link that leads nowhere
+        let broken = temp_dir.child("broken");
+        broken.create_dir_all()?;
+        symlink(
+            temp_dir.path().join("unmounted/Info.plist"),
+            broken.path().join("Info.plist"),
+        )?;
+
+        let repo = MetadataRepositoryImpl::new(temp_dir.path());
+        let listing = repo.find_all().await?;
+
+        assert!(listing.backups.is_empty());
+        let failed: Vec<PathBuf> = listing.failures.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(
+            failed,
+            vec![
+                temp_dir.path().join("archive"),
+                temp_dir.path().join("broken"),
+            ]
+        );
+        assert!(
+            listing.failures[1]
+                .error
+                .contains("Failed to read Info.plist file"),
+            "{}",
+            listing.failures[1].error
+        );
 
         Ok(())
     }
