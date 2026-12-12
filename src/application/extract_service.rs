@@ -5,7 +5,7 @@ use crate::domain::entities::File;
 use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Service for extracting files from iPhone backups
 #[non_exhaustive]
@@ -123,14 +123,12 @@ impl ExtractService {
         source: &S,
         output_dir: &Path,
     ) -> Result<bool> {
+        let dest_path = Self::destination(output_dir, file.relative_path().value())?;
+
         // Skip files the backup holds no data for
         if !source.has_data(file) {
             return Ok(false);
         }
-
-        // Construct destination path preserving relative path structure.
-        // A `..` component in the path is not rejected yet (#118).
-        let dest_path = output_dir.join(file.relative_path().to_string());
 
         // Create parent directories if they don't exist
         if let Some(parent) = dest_path.parent() {
@@ -141,6 +139,26 @@ impl ExtractService {
 
         source.write_file(file, &dest_path)?;
         Ok(true)
+    }
+}
+
+impl ExtractService {
+    /// Returns where to write a file with `relative_path` under `output_dir`
+    ///
+    /// The path comes from the backup's Manifest.db, which a crafted backup
+    /// controls, so it may only contain names and `.`, not `..` or a root.
+    fn destination(output_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+        let relative_path = Path::new(relative_path);
+        if !relative_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+        {
+            anyhow::bail!(
+                "Refusing to extract a path that leaves the output directory: {}",
+                relative_path.display()
+            );
+        }
+        Ok(output_dir.join(relative_path))
     }
 }
 
@@ -322,6 +340,38 @@ mod tests {
         if let Err(error) = result {
             let error_message = error.to_string();
             assert!(error_message.contains("Failed to search for files"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_extract_refuses_paths_that_leave_the_output() -> Result<()> {
+        let id = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup
+            .child("da")
+            .child(id)
+            .write_str("from a crafted backup")?;
+        let output = temp.child("out");
+        output.create_dir_all()?;
+        let service = ExtractService::new();
+
+        for relative_path in ["../escaped.txt", "Library/../../escaped.txt", ".."] {
+            let repo = MockFileRepository::new(vec![create_test_file_with_params(
+                id,
+                "HomeDomain",
+                relative_path,
+            )?]);
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+            let result = service
+                .extract(&repo, backup.path(), output.path(), params)
+                .await?;
+
+            assert_eq!(result.extracted_count, 0, "{relative_path}");
+            assert_eq!(result.errors.len(), 1, "{relative_path}");
+            assert!(!temp.child("escaped.txt").exists(), "{relative_path}");
         }
         Ok(())
     }

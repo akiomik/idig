@@ -13,6 +13,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   password, or read it from `IDIG_BACKUP_PASSWORD`
   ([#116](https://github.com/akiomik/idig/pull/116)).
 
+### Security
+
+- `extract` refuses paths from the backup's file list that contain `..`, which
+  a crafted backup could use to write outside the output directory.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
