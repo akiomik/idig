@@ -9,7 +9,6 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
-use unicode_normalization::UnicodeNormalization as _;
 
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
@@ -115,7 +114,7 @@ impl PullService {
         if let Some(parent) = destination.parent() {
             create_dirs_below(output_dir, parent)?;
         }
-        if let Some(earlier) = written.pulled_to(&destination, path) {
+        if let Some(earlier) = written.pulled_to(&destination) {
             anyhow::bail!(
                 "{} already holds {earlier} from this pull; the names differ only in case \
                  or in Unicode form, which this volume does not distinguish",
@@ -254,7 +253,9 @@ fn is_valid_entry_name(name: &str) -> bool {
 ///
 /// Symbolic links below `output_dir` are refused rather than followed, so a
 /// link placed in a reused output directory cannot redirect writes outside
-/// it. `output_dir` itself may be a link.
+/// it. `output_dir` itself may be a link. A directory whose attributes cannot
+/// be read, for example because an access control list denies it, is refused
+/// too: whether it is a link cannot be checked.
 fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
     let relative = dir
         .strip_prefix(output_dir)
@@ -302,57 +303,36 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 /// The local files written by one pull, by file identity, with the device
-/// paths written to each
+/// path each came from
 ///
 /// The checks are best effort. A file whose attributes cannot be read is
 /// neither recorded nor checked, so it is copied as it was before these
-/// checks existed. A match also needs the device paths to differ only in case
-/// or Unicode form, because a file identity is not always unique: SMB shares
-/// without file IDs derive the inode from the names along the path.
+/// checks existed.
+///
+/// Known gap, deliberately left for now: on SMB shares without file IDs, the
+/// inode is made up from the names along the path, so two different files can
+/// share an identity and the second is reported as a collision. Comparing
+/// names as well would miss real collisions on APFS. See
+/// <https://github.com/akiomik/idig/issues/127>.
 #[derive(Default)]
 struct WrittenFiles {
-    paths: HashMap<FileIdentity, Vec<String>>,
+    paths: HashMap<FileIdentity, String>,
 }
 
 impl WrittenFiles {
     /// Records that `local` now holds the device file `remote_path`
     fn record(&mut self, local: &Path, remote_path: &str) {
         if let Some(identity) = FileIdentity::of(local) {
-            self.insert(identity, remote_path);
+            self.paths.insert(identity, remote_path.to_owned());
         }
     }
 
-    fn insert(&mut self, identity: FileIdentity, remote_path: &str) {
-        self.paths
-            .entry(identity)
-            .or_default()
-            .push(remote_path.to_owned());
+    /// Returns the device path of the file this pull already wrote to
+    /// `local`, if any
+    fn pulled_to(&self, local: &Path) -> Option<&str> {
+        let identity = FileIdentity::of(local)?;
+        self.paths.get(&identity).map(String::as_str)
     }
-
-    /// Returns the device path of a file this pull already wrote to `local`,
-    /// if `local` exists and that path differs from `remote_path` only in case
-    /// or Unicode form
-    fn pulled_to(&self, local: &Path, remote_path: &str) -> Option<&str> {
-        FileIdentity::of(local).and_then(|identity| self.earlier(identity, remote_path))
-    }
-
-    fn earlier(&self, identity: FileIdentity, remote_path: &str) -> Option<&str> {
-        self.paths
-            .get(&identity)?
-            .iter()
-            .map(String::as_str)
-            .find(|earlier| folded(earlier).eq(folded(remote_path)))
-    }
-}
-
-/// `name` with case and Unicode form removed, to compare names the way
-/// case-insensitive APFS and HFS+ volumes do
-///
-/// This is an approximation. Names that it keeps apart but the volume treats
-/// as one are not reported as collisions, so the later file replaces the
-/// earlier one, as it did before these checks existed.
-fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
-    name.nfd().flat_map(char::to_lowercase).nfd()
 }
 
 /// Identifies a local file independently of the name used to reach it
@@ -1052,102 +1032,52 @@ mod tests {
         Ok(())
     }
 
+    /// Device names that a volume may not tell apart: differing in case, in
+    /// Unicode form, and in a case pair that plain lowercasing misses
     #[tokio::test]
-    async fn test_pull_never_silently_overwrites_case_variants() -> Result<()> {
-        let mut file_system = MockFileSystem::new()
-            .dir("/Docs")
-            .file("/Docs/Report.pdf", "upper")
-            .file("/Docs/report.pdf", "lower");
-        let output = TempDir::new()?;
-        // Probed separately, so a wrong result cannot pick the branch that
-        // accepts it.
-        output.child("case-probe").touch()?;
-        let case_sensitive = fs::symlink_metadata(output.path().join("CASE-PROBE"))
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    async fn test_pull_never_silently_overwrites_name_variants() -> Result<()> {
+        let pairs = [
+            ("Report.pdf", "report.pdf"),
+            ("\u{e9}.txt", "e\u{301}.txt"),
+            ("\u{3a3}.txt", "\u{3c2}.txt"),
+        ];
+        for (one, other) in pairs {
+            // The device lists names in byte order, so `first` is pulled first.
+            let (first, second) = if one < other {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let mut file_system = MockFileSystem::new()
+                .dir("/Docs")
+                .file(&format!("/Docs/{first}"), "first")
+                .file(&format!("/Docs/{second}"), "second");
+            let output = TempDir::new()?;
+            // Probed separately, so a wrong result cannot pick the branch
+            // that accepts it.
+            output.child(first).touch()?;
+            let distinct = fs::symlink_metadata(output.path().join(second))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
 
-        let result = PullService::new()
-            .pull(&mut file_system, "/Docs", output.path())
-            .await?;
+            let result = PullService::new()
+                .pull(&mut file_system, "/Docs", output.path())
+                .await?;
 
-        let entries = fs::read_dir(output.path().join("Docs"))?.count();
-        if case_sensitive {
-            // Case-sensitive volume: both files are kept.
-            assert_eq!(result.pulled_count, 2);
-            assert!(result.errors.is_empty());
-            output.child("Docs/Report.pdf").assert("upper");
-            output.child("Docs/report.pdf").assert("lower");
-        } else {
-            // Case-insensitive volume: the second file is reported, and the
-            // first one is kept.
-            assert_eq!(entries, 1);
-            assert_eq!(result.pulled_count, 1);
+            let entries = fs::read_dir(output.path().join("Docs"))?.count();
             let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
-            assert_eq!(failed, vec!["/Docs/report.pdf"]);
-            output.child("Docs/Report.pdf").assert("upper");
+            if distinct {
+                assert_eq!(entries, 2, "{first}");
+                assert_eq!(result.pulled_count, 2, "{first}");
+                assert!(failed.is_empty(), "{first}: {failed:?}");
+                output.child(format!("Docs/{second}")).assert("second");
+            } else {
+                // The second file is reported, and the first one is kept.
+                assert_eq!(entries, 1, "{first}");
+                assert_eq!(result.pulled_count, 1, "{first}");
+                assert_eq!(failed, vec![format!("/Docs/{second}")], "{first}");
+            }
+            output.child(format!("Docs/{first}")).assert("first");
         }
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_pull_never_silently_overwrites_unicode_variants() -> Result<()> {
-        let composed = "/Docs/\u{e9}.txt";
-        let decomposed = "/Docs/e\u{301}.txt";
-        let mut file_system = MockFileSystem::new()
-            .dir("/Docs")
-            .file(composed, "composed")
-            .file(decomposed, "decomposed");
-        let output = TempDir::new()?;
-        // Probed separately, so a wrong result cannot pick the branch that
-        // accepts it.
-        output.child("\u{e9}").touch()?;
-        let form_sensitive = fs::symlink_metadata(output.path().join("e\u{301}"))
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
-
-        let result = PullService::new()
-            .pull(&mut file_system, "/Docs", output.path())
-            .await?;
-
-        let entries = fs::read_dir(output.path().join("Docs"))?.count();
-        if form_sensitive {
-            assert_eq!(entries, 2);
-            assert_eq!(result.pulled_count, 2);
-            assert!(result.errors.is_empty());
-        } else {
-            // The device lists the decomposed name first, as it sorts first.
-            assert_eq!(entries, 1);
-            assert_eq!(result.pulled_count, 1);
-            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
-            assert_eq!(failed, vec![composed]);
-            output.child("Docs/e\u{301}.txt").assert("decomposed");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_written_files_match_only_names_that_differ_in_case_or_form() {
-        let photo = FileIdentity {
-            device: 1,
-            inode: 42,
-        };
-        let accented = FileIdentity {
-            device: 1,
-            inode: 43,
-        };
-        let mut written = WrittenFiles::default();
-        written.insert(photo, "/A/B/Photo.jpg");
-        written.insert(accented, "/\u{e9}.txt");
-
-        assert_eq!(
-            written.earlier(photo, "/a/b/PHOTO.JPG"),
-            Some("/A/B/Photo.jpg")
-        );
-        assert_eq!(
-            written.earlier(accented, "/E\u{301}.TXT"),
-            Some("/\u{e9}.txt")
-        );
-        // SMB shares without file IDs derive the inode from the names along
-        // the path, so these distinct files can share one.
-        assert_eq!(written.earlier(photo, "/B/A/Photo.jpg"), None);
-        assert_eq!(written.earlier(photo, "/A/B/Photo.jpeg"), None);
     }
 }
