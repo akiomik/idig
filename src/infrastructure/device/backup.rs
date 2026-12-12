@@ -1493,6 +1493,27 @@ mod tests {
         BackupArea::new(&ws.device_dir, Some(&linked))?;
         BackupArea::new(&ws.device_dir, Some(&through))?;
         BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("Missing")))?;
+        // Finder has never backed up a device on this Mac.
+        BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("None/Backup")))?;
+        Ok(())
+    }
+
+    /// The path helpers report an entry they cannot read rather than skip it
+    #[cfg(unix)]
+    #[test]
+    fn test_path_helpers_report_entries_they_cannot_read() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let locked = temp.path().join("locked");
+        create_dir_all(locked.join("inner"))?;
+        let outer = identity(&metadata(temp.path())?);
+        set_permissions(&locked, Permissions::from_mode(0o000))?;
+
+        let visited = visited_entries(&locked.join("inner"));
+        let inside = lies_inside(&locked.join("inner/file"), outer, false);
+        set_permissions(&locked, Permissions::from_mode(0o700))?;
+
+        assert!(visited.is_err());
+        assert!(inside.is_err());
         Ok(())
     }
 
