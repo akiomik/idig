@@ -281,16 +281,17 @@ fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
 
 /// Returns whether the signal `number` is currently ignored
 fn is_ignored(number: c_int) -> Result<bool> {
-    // Zeroed rather than uninitialized: the C library need not write every
-    // byte of the struct (glibc copies a shorter signal mask).
     // SAFETY: `sigaction` is a plain C struct, valid when all zero.
     let mut current: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: with a null new action, `sigaction` only writes the current
-    // action into `current`, a valid and initialized struct.
+    // action into `current`, which is valid for writes.
     let result = unsafe { libc::sigaction(number, ptr::null(), &raw mut current) };
     if result != 0 {
         return Err(io::Error::last_os_error().into());
     }
+    // Read only the handler, which `sigaction` sets on success. The C library
+    // need not leave the rest of the struct initialized (glibc copies parts
+    // of a temporary), so the struct is never used as a whole.
     Ok(current.sa_sigaction == libc::SIG_IGN)
 }
 
