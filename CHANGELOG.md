@@ -18,6 +18,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `device backup` refuses any change the device asks for outside its own
   directory, `<OUTPUT>/<UDID>`, or through a symbolic link or special file
   inside it, which a backup never holds. `Info.plist` is checked the same way.
+  The device reports its UDID itself, so one that is not made of hex digits
+  and dashes is refused.
   Before, it only refused changes inside Finder's backup directory. Instead, it
   now does not start if Finder's backup directory or `<OUTPUT>/<UDID>` leads
   through a link inside `<OUTPUT>/<UDID>`, because the backup could then

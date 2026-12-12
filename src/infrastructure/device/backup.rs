@@ -194,7 +194,7 @@ impl DeviceBackup {
         // idevice joins the device's paths to `output_root`. Resolved, it adds
         // no `..` to them, which the area check refuses.
         let output_root = &resolve_path(output_root);
-        let backup_dir = output_root.join(&device.udid);
+        let backup_dir = device_dir(output_root, &device.udid)?;
         ensure_outside_finder_backups(output_root)?;
         // The device's directory may itself be a link into Finder's directory.
         ensure_outside_finder_backups(&backup_dir)?;
@@ -284,6 +284,26 @@ impl DeviceBackup {
 ///
 /// The backup holds the device's data, unencrypted unless the device encrypts
 /// its backups. Access control lists are left as they are.
+/// Returns the device's directory, `<output_root>/<udid>`
+///
+/// The device reports its UDID itself. Every UDID is hex digits and dashes,
+/// so anything else is refused: an empty UDID, `.` or `..` would make the
+/// device's directory `output_root` or the directory that holds it, and an
+/// absolute one would replace `output_root`.
+fn device_dir(output_root: &Path, udid: &str) -> Result<PathBuf> {
+    if udid.is_empty()
+        || !udid
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+    {
+        anyhow::bail!(
+            "Refusing to back up a device that reports the UDID {udid:?}, which is not made of \
+             hex digits and dashes"
+        );
+    }
+    Ok(output_root.join(udid))
+}
+
 async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
     fs::create_dir_all(backup_dir)
         .await
@@ -335,6 +355,7 @@ fn finalize_backup(
     BackupArea::new(backup_dir, protected_root)
         .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?
         .ensure_changeable(&info_path)?;
+    // Written in place, so through a hard link (#134).
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }
@@ -379,6 +400,7 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> io::Result<()> 
                 pending.push((entry.path(), to.join(entry.file_name())));
             }
         } else if file_type.is_file() {
+            // Writes into an existing file, so through a hard link (#134).
             fs::copy(&from, &to).await?;
         }
     }
@@ -968,6 +990,36 @@ mod tests {
         assert!(ensure_outside(&protected, &protected).is_err());
         assert!(ensure_outside(&protected.join("new/child"), &protected).is_err());
         assert!(ensure_outside(&temp.path().join("MobileSync/./Backup"), &protected).is_err());
+        Ok(())
+    }
+
+    /// The device reports its UDID itself, so only a UDID that is one name
+    /// may name its directory
+    #[test]
+    fn test_device_dir_refuses_udids_that_are_not_one_name() -> anyhow::Result<()> {
+        let root = Path::new("/out");
+
+        assert_eq!(
+            device_dir(root, "00008140-001234567890801E")?,
+            root.join("00008140-001234567890801E")
+        );
+        assert_eq!(
+            device_dir(root, "0123456789abcdef0123456789ABCDEF01234567")?,
+            root.join("0123456789abcdef0123456789ABCDEF01234567")
+        );
+        for udid in [
+            "",
+            ".",
+            "..",
+            "/",
+            "/tmp/x",
+            "a/b",
+            "../00008140",
+            "-x",
+            "0000\n",
+        ] {
+            assert!(device_dir(root, udid).is_err(), "{udid:?} was accepted");
+        }
         Ok(())
     }
 
