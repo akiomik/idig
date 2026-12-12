@@ -9,14 +9,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `idig device ls` lists devices connected over USB or Wi-Fi.
+- `idig device ls` lists devices connected over USB or Wi-Fi
+  ([#107](https://github.com/akiomik/idig/pull/107)).
 - `idig device pull` copies files from a connected device's media directory,
   such as the camera roll, or from the documents of an app that enables file
-  sharing.
+  sharing ([#107](https://github.com/akiomik/idig/pull/107)).
 - `idig device backup` backs up a connected device into a directory of your
   choice and updates that backup incrementally on later runs. It refuses
   Finder's backup directory, and stops if another backup or sync of the device
-  is in progress.
+  is in progress ([#107](https://github.com/akiomik/idig/pull/107)).
 
 ## [0.2.1] - 2026-10-22
 
