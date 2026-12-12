@@ -13,6 +13,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   password, or read it from `IDIG_BACKUP_PASSWORD`
   ([#116](https://github.com/akiomik/idig/pull/116)).
 
+### Fixed
+
+- `extract` reports a file whose backup data it cannot check, for example
+  because of permissions, instead of skipping it as if the backup held no data
+  for it. `list`, `search` and `extract` likewise report a backup directory or
+  `Manifest.db` they cannot check, instead of saying it does not exist
+  ([#130](https://github.com/akiomik/idig/pull/130)).
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
