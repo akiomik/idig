@@ -3,7 +3,6 @@
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -262,11 +261,10 @@ fn create_partial_file(destination: &Path) -> Result<PathBuf> {
 
 /// Returns a temporary path next to `destination`, unique to process `pid`
 /// and `attempt`
+///
+/// The name is short, so it fits wherever the destination's name fits.
 fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
-    let mut name = OsString::from(".");
-    name.push(destination.file_name().unwrap_or_default());
-    name.push(format!(".{pid}-{attempt}.idig-partial"));
-    destination.with_file_name(name)
+    destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
 }
 
 /// Maps a normalized device path to its location under `output_dir`
@@ -583,11 +581,8 @@ mod tests {
             .failing_read("/Media/other.mov");
         let output = TempDir::new()?;
         let taken = partial_path(&output.path().join("Media/movie.mov"), process::id(), 0);
-        let taken_other = partial_path(&output.path().join("Media/other.mov"), process::id(), 0);
-        for path in [&taken, &taken_other] {
-            fs::create_dir_all(output.path().join("Media"))?;
-            fs::write(path, "unrelated")?;
-        }
+        output.child("Media").create_dir_all()?;
+        fs::write(&taken, "unrelated")?;
 
         let result = PullService::new()
             .pull(&mut file_system, "/Media", output.path())
@@ -596,8 +591,7 @@ mod tests {
         assert_eq!(result.pulled_count, 1);
         output.child("Media/movie.mov").assert("new contents");
         assert_eq!(fs::read_to_string(&taken)?, "unrelated");
-        assert_eq!(fs::read_to_string(&taken_other)?, "unrelated");
-        assert_eq!(partial_files(&output.path().join("Media"))?.len(), 2);
+        assert_eq!(partial_files(&output.path().join("Media"))?.len(), 1);
         Ok(())
     }
 
@@ -606,7 +600,7 @@ mod tests {
         let mut names = Vec::new();
         for entry in fs::read_dir(dir)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".idig-partial") {
+            if name.starts_with(".idig-partial-") {
                 names.push(name);
             }
         }
@@ -714,7 +708,7 @@ mod tests {
     fn test_partial_path() {
         assert_eq!(
             partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
-            PathBuf::from("/tmp/out/DCIM/.IMG_0001.HEIC.42-3.idig-partial")
+            PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
         );
     }
 

@@ -262,10 +262,10 @@ impl DeviceBackup {
     }
 }
 
-/// Creates `backup_dir` if needed and makes it accessible to the current user only
+/// Creates `backup_dir` if needed and sets its permissions to owner-only (`0700`)
 ///
 /// The backup holds the device's data, unencrypted unless the device encrypts
-/// its backups.
+/// its backups. Access control lists are left as they are.
 async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
     fs::create_dir_all(backup_dir)
         .await
@@ -323,11 +323,16 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 
 /// Copies `src` to `dst`, including the contents of directories
 ///
+/// Every destination is checked against `protected_root` before it is written,
+/// because an existing entry inside `dst` may be a link that leads into it.
 /// Backups hold only regular files and directories, so other kinds of entries
 /// are not copied.
-async fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+async fn copy_tree(src: &Path, dst: &Path, protected_root: Option<&Path>) -> io::Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
+        if let Some(root) = protected_root {
+            ensure_outside(&to, root).map_err(|error| io::Error::other(format!("{error:#}")))?;
+        }
         let file_type = fs::symlink_metadata(&from).await?.file_type();
         if file_type.is_dir() {
             fs::create_dir_all(&to).await?;
@@ -474,8 +479,7 @@ where
 
     fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            self.ensure_writable(dst)?;
-            copy_tree(src, dst)
+            copy_tree(src, dst, self.protected_root.as_deref())
                 .await
                 .map_err(|error| IdeviceError::InternalError(error.to_string()))
         })
@@ -793,6 +797,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(read_to_string(protected.join("Info.plist"))?, "Finder's");
+
+        // A link inside an existing copy destination is caught too.
+        let src = device_dir.join("src");
+        create_dir_all(src.join("Snapshot"))?;
+        write(src.join("Snapshot/x"), "x")?;
+        let dst = device_dir.join("dst");
+        create_dir_all(&dst)?;
+        symlink(&protected, dst.join("Snapshot"))?;
+        assert!(delegate.copy(&src, &dst).await.is_err());
+        assert!(!protected.join("x").exists());
 
         delegate.create_dir_all(&device_dir.join("aa")).await?;
         assert!(device_dir.join("aa").is_dir());

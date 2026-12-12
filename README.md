@@ -100,7 +100,9 @@ idig device backup --output ~/idig-backups
      finished. If the device disconnects first, idig exits with an error, and
      the backup in that directory may be incomplete until a later run
      succeeds.
-   - The `<UDID>` directory is made readable by your user account only.
+   - idig sets the permissions of the `<UDID>` directory to owner-only
+     (`0700`). It does not change access control lists (ACLs), so check that
+     the output directory is not shared through one.
    - If backup encryption is turned on for the device, the backup is
      encrypted, and `search` and `extract` cannot read it.
    - This command gets you a backup to dig into with idig. It is not a
