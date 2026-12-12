@@ -398,6 +398,11 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
 /// destination directory without copying its contents. It also refuses every
 /// write that would land in `protected_root`, for example through a symbolic
 /// link inside the output directory.
+///
+/// Known gap, deliberately left for now: other paths under the output
+/// directory are allowed, not just the device's own directory. Apple's backup
+/// service only uses paths under `<UDID>/`, so only a misbehaving device could
+/// reach them. See <https://github.com/akiomik/idig/issues/112>.
 struct ProgressDelegate<F> {
     inner: FsBackupDelegate,
     on_progress: F,
@@ -470,6 +475,9 @@ where
         from: &'a Path,
         to: &'a Path,
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
+        // Known gap: like a plain rename, this fails when `to` is a non-empty
+        // directory. That has not happened with real devices, and the backup
+        // then fails with an error. See <https://github.com/akiomik/idig/issues/113>.
         Box::pin(async move {
             self.ensure_writable(from)?;
             self.ensure_writable(to)?;

@@ -99,6 +99,13 @@ impl PullService {
     ///
     /// The file is written to a new temporary file next to its destination and
     /// moved into place only once it is complete.
+    ///
+    /// Known gaps, deliberately left for now:
+    /// - Symbolic links already inside the output directory are followed, so a
+    ///   linked parent directory can lead outside it
+    ///   (<https://github.com/akiomik/idig/issues/110>).
+    /// - On a case-insensitive volume, device files whose names differ only in
+    ///   case replace one another (<https://github.com/akiomik/idig/issues/111>).
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
