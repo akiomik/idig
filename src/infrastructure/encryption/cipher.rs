@@ -20,22 +20,15 @@ const CHUNK_LEN: usize = 1024 * 1024;
 
 type Decryptor = cbc::Decryptor<aes::Aes256>;
 
-/// Decrypts `ciphertext_len` bytes from `input` into `output`, keeping the
-/// first `plaintext_len` bytes
+/// Checks that `ciphertext_len` bytes can decrypt to `plaintext_len` bytes
 ///
-/// `plaintext_len` may be up to one block shorter than the ciphertext, which
-/// drops the padding.
+/// The ciphertext must be whole blocks, and `plaintext_len` may be up to one
+/// block shorter than it, which drops the padding.
 ///
 /// # Errors
-/// Returns an error if the lengths do not fit, or reading or writing fails
+/// Returns an error if the lengths do not fit
 #[inline]
-pub fn decrypt(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    key: &Key,
-    ciphertext_len: u64,
-    plaintext_len: u64,
-) -> Result<()> {
+pub fn check_lengths(ciphertext_len: u64, plaintext_len: u64) -> Result<()> {
     let block_len = u64::try_from(BLOCK_LEN)?;
     if !ciphertext_len.is_multiple_of(block_len) {
         bail!("The encrypted data is not a whole number of AES blocks ({ciphertext_len} bytes)");
@@ -46,6 +39,24 @@ pub fn decrypt(
              ({plaintext_len} bytes)"
         );
     }
+    Ok(())
+}
+
+/// Decrypts `ciphertext_len` bytes from `input` into `output`, keeping the
+/// first `plaintext_len` bytes
+///
+/// # Errors
+/// Returns an error if the lengths do not fit (see [`check_lengths`]), or
+/// reading or writing fails
+#[inline]
+pub fn decrypt(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    key: &Key,
+    ciphertext_len: u64,
+    plaintext_len: u64,
+) -> Result<()> {
+    check_lengths(ciphertext_len, plaintext_len)?;
 
     let mut decryptor = Decryptor::new(
         GenericArray::from_slice(key.expose_secret()),

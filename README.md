@@ -55,10 +55,11 @@ If a backup is encrypted ("Encrypt local backup" in Finder), `search` and
 `extract` ask for the backup password. Unlocking the backup takes a few
 seconds.
 
-- idig decrypts the backup's file list (`Manifest.db`) into a temporary file
-  that only you can read, and deletes it when it exits, also when you stop it
-  with Ctrl-C. If idig is killed with `kill -9` or crashes, the file can be
-  left in `$TMPDIR` as `idig-manifest-*.db`.
+- idig decrypts the backup's file list (`Manifest.db`) into a file with mode
+  `0600` in your temporary directory (`$TMPDIR`, which on macOS is private to
+  you), and deletes it when it exits, also when you stop it with Ctrl-C. If
+  idig is killed with `kill -9` or crashes, the file can be left in `$TMPDIR`
+  as `idig-manifest-*.db`.
 - `extract` writes the files decrypted.
 - For scripts, idig reads the password from the `IDIG_BACKUP_PASSWORD`
   environment variable instead of asking. Other programs you run can read

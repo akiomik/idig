@@ -14,6 +14,7 @@ use idig::{
     ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
 use secrecy::SecretString;
+use secrecy::zeroize::Zeroize as _;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -213,6 +214,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
         let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
+        // Paths with `?` or `%` break this URL, as below (#117)
         let db_url = format!("sqlite://{}", manifest.path().display());
         let db = DatabaseConnection::new(&db_url).await?;
         return Ok(OpenedBackup {
@@ -222,6 +224,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         });
     }
 
+    // Not escaped: a backup path with `?` or `%` cannot be opened (#117)
     let db_url = format!("sqlite://{}", manifest_path.display());
     let db = DatabaseConnection::new(&db_url).await?;
     Ok(OpenedBackup {
@@ -256,18 +259,46 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
     Ok(())
 }
 
+/// Moves `password` into a `SecretString` and clears the original
+///
+/// `SecretString::from(String)` can reallocate when it shrinks the buffer,
+/// leaving the old buffer uncleared, so this copies into an exactly sized
+/// buffer instead.
+fn take_password(password: &mut String) -> SecretString {
+    let secret = SecretString::from(password.as_str());
+    password.zeroize();
+    secret
+}
+
 /// Reads the password of an encrypted backup from `IDIG_BACKUP_PASSWORD`, or
 /// asks for it on the terminal without echoing it
 fn read_password() -> Result<SecretString> {
-    if let Ok(password) = env::var(PASSWORD_VARIABLE) {
-        return Ok(SecretString::from(password));
+    if let Ok(mut password) = env::var(PASSWORD_VARIABLE) {
+        return Ok(take_password(&mut password));
     }
     rpassword::prompt_password("Password for the encrypted backup: ")
-        .map(SecretString::from)
+        .map(|mut password| take_password(&mut password))
         .map_err(|error| {
             anyhow::anyhow!(
                 "Failed to read the backup password ({error}). Run idig in a terminal, \
                  or set {PASSWORD_VARIABLE}."
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::ExposeSecret as _;
+
+    #[test]
+    fn test_take_password_clears_the_original() {
+        let mut typed = String::with_capacity(64);
+        typed.push_str("correct horse");
+
+        let password = take_password(&mut typed);
+
+        assert_eq!(password.expose_secret(), "correct horse");
+        assert!(typed.is_empty());
+    }
 }

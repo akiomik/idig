@@ -408,6 +408,18 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The AES key schedules in the ciphers used here must be cleared when
+    /// the ciphers are dropped, not only the keys they were made from
+    #[test]
+    fn test_ciphers_clear_their_key_schedules() {
+        use aes::Aes256;
+        use cbc::Decryptor;
+        use secrecy::zeroize::ZeroizeOnDrop;
+        fn clears_on_drop<T: ZeroizeOnDrop>() {}
+        clears_on_drop::<Aes256>();
+        clears_on_drop::<Decryptor<Aes256>>();
+    }
+
     #[test]
     fn test_debug_output_hides_keys() -> Result<()> {
         let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(&secret(PASSWORD))?;

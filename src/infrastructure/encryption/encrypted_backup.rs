@@ -11,10 +11,10 @@ use std::mem;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::cipher::decrypt;
+use super::cipher::{check_lengths, decrypt};
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
 use crate::domain::entities::File as BackupFile;
@@ -29,7 +29,8 @@ const DATABASE_FILE_SUFFIXES: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 /// The decrypted copies of Manifest.db that currently exist
 static DECRYPTED_MANIFESTS: Registry = Registry::new();
 
-/// Removes every decrypted copy of Manifest.db that still exists
+/// Removes every decrypted copy of Manifest.db that still exists, and
+/// prevents new ones from being created
 ///
 /// Destructors do not run when idig exits on a signal, so call this before
 /// exiting from a signal handler.
@@ -136,6 +137,9 @@ impl BackupFileSource for EncryptedBackup {
         let input =
             File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
         let len = input.metadata()?.len();
+        // Check before `File::create` truncates an earlier extraction
+        check_lengths(len, file_key.size)
+            .with_context(|| format!("Failed to decrypt {}", source.display()))?;
         let output = File::create(destination)
             .with_context(|| format!("Failed to create {}", destination.display()))?;
         decrypt(
@@ -169,15 +173,8 @@ impl DecryptedManifest {
                 "idig-manifest-{}-{nanos}-{attempt}.db",
                 process::id()
             ));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            match options.open(&path) {
-                Ok(file) => {
-                    DECRYPTED_MANIFESTS.add(path.clone());
-                    return Ok((Self { path }, file));
-                }
+            match DECRYPTED_MANIFESTS.create(&path) {
+                Ok(file) => return Ok((Self { path }, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(error)
@@ -207,47 +204,72 @@ impl Drop for DecryptedManifest {
     }
 }
 
-/// Paths of files to remove if idig is stopped before it removes them itself
+/// Private files to remove if idig is stopped before it removes them itself
 #[derive(Debug)]
 struct Registry {
-    paths: Mutex<Vec<PathBuf>>,
+    state: Mutex<RegistryState>,
+}
+
+#[derive(Debug)]
+struct RegistryState {
+    paths: Vec<PathBuf>,
+    /// Set once the files have been removed for exiting; no more are created
+    closed: bool,
 }
 
 impl Registry {
     const fn new() -> Self {
         Self {
-            paths: Mutex::new(Vec::new()),
+            state: Mutex::new(RegistryState {
+                paths: Vec::new(),
+                closed: false,
+            }),
         }
     }
 
-    fn add(&self, path: PathBuf) {
-        self.paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(path);
+    /// Creates a new file at `path` that only the current user can read, and
+    /// registers it
+    ///
+    /// The lock is held while the file is created, so a concurrent
+    /// [`Self::remove_all`] either sees the file or prevents its creation.
+    fn create(&self, path: &Path) -> io::Result<File> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::other("idig is exiting"));
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path)?;
+        state.paths.push(path.to_path_buf());
+        drop(state);
+        Ok(file)
     }
 
     fn forget(&self, path: &Path) {
-        self.paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|registered| registered != path);
+        self.lock().paths.retain(|registered| registered != path);
     }
 
     #[cfg(test)]
     fn contains(&self, path: &Path) -> bool {
-        self.paths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock()
+            .paths
             .iter()
             .any(|registered| registered == path)
     }
 
+    /// Removes the registered files and refuses to create more
     fn remove_all(&self) {
-        let paths = mem::take(&mut *self.paths.lock().unwrap_or_else(PoisonError::into_inner));
-        for path in paths {
+        let mut state = self.lock();
+        state.closed = true;
+        for path in mem::take(&mut state.paths) {
             remove_database_files(&path);
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -340,6 +362,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_damaged_file_keeps_the_existing_output() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let file = backup_file(id, metadata)?;
+        let destination = temp.path().join("out.txt");
+        backup.write_file(&file, &destination)?;
+        let stored = backup.stored_path(&file);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stored)?
+            .set_len(15)?;
+
+        let result = backup.write_file(&file, &destination);
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(&destination)?, "secret contents");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_decrypted_manifest_is_private_and_removed() -> Result<()> {
@@ -422,14 +466,11 @@ mod tests {
         let registry = Registry::new();
         let kept = temp.path().join("kept.db");
         let forgotten = temp.path().join("forgotten.db");
-        for path in [&kept, &forgotten] {
-            write(path, "decrypted")?;
-        }
+        drop(registry.create(&kept)?);
+        drop(registry.create(&forgotten)?);
         let mut journal = kept.clone().into_os_string();
         journal.push("-journal");
         write(&journal, "journal")?;
-        registry.add(kept.clone());
-        registry.add(forgotten.clone());
         registry.forget(&forgotten);
 
         registry.remove_all();
@@ -437,6 +478,36 @@ mod tests {
         assert!(!kept.exists());
         assert!(!Path::new(&journal).exists());
         assert!(forgotten.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_registry_creates_nothing_after_removing_all() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let registry = Registry::new();
+        let late = temp.path().join("late.db");
+
+        // A signal handler cleaned up while the main thread was about to
+        // create a file.
+        registry.remove_all();
+
+        assert!(registry.create(&late).is_err());
+        assert!(!late.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_registry_creates_private_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = assert_fs::TempDir::new()?;
+        let registry = Registry::new();
+        let path = temp.path().join("private.db");
+
+        drop(registry.create(&path)?);
+
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert!(registry.create(&path).is_err(), "must not reuse a file");
         Ok(())
     }
 
