@@ -146,7 +146,9 @@ impl ExtractService {
     /// Returns where to write a file with `relative_path` under `output_dir`
     ///
     /// The path comes from the backup's Manifest.db, which a crafted backup
-    /// controls, so it may only contain names and `.`, not `..` or a root.
+    /// controls, so it may only contain names and `.`, not `..`. A root is
+    /// rejected here too, although `RelativePath` already rejects a leading
+    /// `/`, which currently fails the whole search (#122).
     fn destination(output_dir: &Path, relative_path: &str) -> Result<PathBuf> {
         let relative_path = Path::new(relative_path);
         if !relative_path
