@@ -128,7 +128,8 @@ impl ExtractService {
             return Ok(false);
         }
 
-        // Construct destination path preserving relative path structure
+        // Construct destination path preserving relative path structure.
+        // A `..` component in the path is not rejected yet (#118).
         let dest_path = output_dir.join(file.relative_path().to_string());
 
         // Create parent directories if they don't exist

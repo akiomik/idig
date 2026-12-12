@@ -362,6 +362,8 @@ mod tests {
         Ok(())
     }
 
+    // Damages the file into a partial block only; a check for whole blocks
+    // alone would also pass (#119).
     #[test]
     fn test_damaged_file_keeps_the_existing_output() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -481,6 +483,8 @@ mod tests {
         Ok(())
     }
 
+    // Sequential, so it does not catch a lock released between the check and
+    // the creation (#119).
     #[test]
     fn test_registry_creates_nothing_after_removing_all() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;

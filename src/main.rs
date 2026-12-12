@@ -18,7 +18,7 @@ use secrecy::SecretString;
 use secrecy::zeroize::Zeroize as _;
 use std::env;
 use std::io;
-use std::mem::MaybeUninit;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
@@ -281,15 +281,16 @@ fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
 
 /// Returns whether the signal `number` is currently ignored
 fn is_ignored(number: c_int) -> Result<bool> {
-    let mut current = MaybeUninit::<libc::sigaction>::uninit();
+    // Zeroed rather than uninitialized: the C library need not write every
+    // byte of the struct (glibc copies a shorter signal mask).
+    // SAFETY: `sigaction` is a plain C struct, valid when all zero.
+    let mut current: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: with a null new action, `sigaction` only writes the current
-    // action into `current`, which is valid for writes.
-    let result = unsafe { libc::sigaction(number, ptr::null(), current.as_mut_ptr()) };
+    // action into `current`, a valid and initialized struct.
+    let result = unsafe { libc::sigaction(number, ptr::null(), &raw mut current) };
     if result != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    // SAFETY: `sigaction` succeeded, so it initialized `current`.
-    let current = unsafe { current.assume_init() };
     Ok(current.sa_sigaction == libc::SIG_IGN)
 }
 
@@ -325,37 +326,81 @@ mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
 
+    /// Set in the child process that [`test_signal_dispositions`] starts
+    const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
+
+    /// Sets the disposition of the signal `number` in this process
+    fn set_disposition(number: c_int, handler: libc::sighandler_t) {
+        // SAFETY: SIG_IGN and SIG_DFL install no handler code; this runs only
+        // in the child process, which no other test shares.
+        unsafe { libc::signal(number, handler) };
+    }
+
+    /// Checks which signals idig handles, starting from known dispositions
+    ///
+    /// Dispositions belong to the whole process and are inherited from
+    /// whatever started the tests (`nohup` or a background job ignores
+    /// some). So the checks run in a child process, this test binary run again
+    /// with only this test, which sets every disposition it relies on.
     #[test]
-    fn test_is_ignored_reports_ignored_signals() -> Result<()> {
-        // SIGUSR2 is not used by idig or its tests.
+    fn test_signal_dispositions() -> Result<()> {
+        if env::var_os(SIGNAL_CHILD).is_some() {
+            return check_signal_dispositions();
+        }
+        let output = process::Command::new(env::current_exe()?)
+            .args(["--exact", "tests::test_signal_dispositions", "--nocapture"])
+            .env(SIGNAL_CHILD, "1")
+            .output()?;
+
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Make sure the child ran the checks rather than filtering them out.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    fn check_signal_dispositions() -> Result<()> {
+        let all = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+        for number in all {
+            set_disposition(number, libc::SIG_DFL);
+        }
+        set_disposition(libc::SIGUSR2, libc::SIG_DFL);
         assert!(!is_ignored(libc::SIGUSR2)?);
-        // SAFETY: changes the disposition of a signal nothing else uses.
-        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
-        let ignored = is_ignored(libc::SIGUSR2);
-        // SAFETY: as above, restoring the default.
-        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
+        set_disposition(libc::SIGUSR2, libc::SIG_IGN);
+        assert!(is_ignored(libc::SIGUSR2)?);
 
-        assert!(ignored?);
+        assert_eq!(
+            signals_to_handle()?,
+            [
+                (libc::SIGINT, 130),
+                (libc::SIGTERM, 143),
+                (libc::SIGHUP, 129),
+                (libc::SIGQUIT, 131)
+            ]
+        );
+
+        // `nohup` starts idig with SIGHUP ignored, and a shell starts a
+        // background job with SIGINT and SIGQUIT ignored.
+        set_disposition(libc::SIGHUP, libc::SIG_IGN);
+        assert_eq!(
+            signals_to_handle()?,
+            [
+                (libc::SIGINT, 130),
+                (libc::SIGTERM, 143),
+                (libc::SIGQUIT, 131)
+            ]
+        );
+        set_disposition(libc::SIGINT, libc::SIG_IGN);
+        set_disposition(libc::SIGQUIT, libc::SIG_IGN);
+        assert_eq!(signals_to_handle()?, [(libc::SIGTERM, 143)]);
         Ok(())
     }
 
-    #[test]
-    fn test_ignored_signals_stay_ignored() -> Result<()> {
-        // `nohup` starts idig with SIGHUP ignored.
-        // SAFETY: this test binary does not otherwise rely on SIGHUP.
-        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
-        let handled = signals_to_handle();
-        // SAFETY: as above, restoring the default.
-        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
-
-        let handled: Vec<i32> = handled?.iter().map(|&(signal, _)| signal).collect();
-        assert!(!handled.contains(&libc::SIGHUP));
-        assert!(handled.contains(&libc::SIGINT));
-        assert!(handled.contains(&libc::SIGTERM));
-        assert!(handled.contains(&libc::SIGQUIT));
-        Ok(())
-    }
-
+    // Checks the length only, which `String::clear` would also pass (#119).
     #[test]
     fn test_take_password_clears_the_original() {
         let mut typed = String::with_capacity(64);
