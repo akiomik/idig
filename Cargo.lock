@@ -958,6 +958,7 @@ dependencies = [
  "clap",
  "dirs 7.0.0",
  "idevice",
+ "libc",
  "plist",
  "predicates",
  "pretty_assertions",

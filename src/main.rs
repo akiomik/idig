@@ -13,11 +13,15 @@ use idig::{
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
+use libc::c_int;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize as _;
 use std::env;
+use std::io;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::ptr;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -240,14 +244,9 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
 /// The handler runs on a worker thread, so it responds even while the main
 /// thread is busy extracting files.
 fn remove_decrypted_manifests_on_signal() -> Result<()> {
-    // The shell's convention for the exit status: 128 plus the signal number
-    for (kind, status) in [
-        (SignalKind::interrupt(), 130),
-        (SignalKind::terminate(), 143),
-        (SignalKind::hangup(), 129),
-    ] {
+    for (number, status) in signals_to_handle()? {
         // Registered here, before anything is decrypted, rather than in the task.
-        let mut received = signal(kind)?;
+        let mut received = signal(SignalKind::from_raw(number))?;
         tokio::spawn(async move {
             if received.recv().await.is_some() {
                 remove_decrypted_manifests();
@@ -257,6 +256,41 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// The signals that would stop idig, each with the exit status a shell
+/// reports for it (128 plus the signal number)
+///
+/// Signals that were ignored when idig started are left out, so they stay
+/// ignored: `nohup` ignores SIGHUP, and shells start background jobs with
+/// SIGINT and SIGQUIT ignored. Installing a handler would replace that.
+fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
+    let mut handled = Vec::new();
+    for (number, status) in [
+        (libc::SIGINT, 130),
+        (libc::SIGTERM, 143),
+        (libc::SIGHUP, 129),
+        (libc::SIGQUIT, 131),
+    ] {
+        if !is_ignored(number)? {
+            handled.push((number, status));
+        }
+    }
+    Ok(handled)
+}
+
+/// Returns whether the signal `number` is currently ignored
+fn is_ignored(number: c_int) -> Result<bool> {
+    let mut current = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: with a null new action, `sigaction` only writes the current
+    // action into `current`, which is valid for writes.
+    let result = unsafe { libc::sigaction(number, ptr::null(), current.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `sigaction` succeeded, so it initialized `current`.
+    let current = unsafe { current.assume_init() };
+    Ok(current.sa_sigaction == libc::SIG_IGN)
 }
 
 /// Moves `password` into a `SecretString` and clears the original
@@ -290,6 +324,37 @@ fn read_password() -> Result<SecretString> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
+
+    #[test]
+    fn test_is_ignored_reports_ignored_signals() -> Result<()> {
+        // SIGUSR2 is not used by idig or its tests.
+        assert!(!is_ignored(libc::SIGUSR2)?);
+        // SAFETY: changes the disposition of a signal nothing else uses.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
+        let ignored = is_ignored(libc::SIGUSR2);
+        // SAFETY: as above, restoring the default.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
+
+        assert!(ignored?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ignored_signals_stay_ignored() -> Result<()> {
+        // `nohup` starts idig with SIGHUP ignored.
+        // SAFETY: this test binary does not otherwise rely on SIGHUP.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let handled = signals_to_handle();
+        // SAFETY: as above, restoring the default.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+
+        let handled: Vec<i32> = handled?.iter().map(|&(signal, _)| signal).collect();
+        assert!(!handled.contains(&libc::SIGHUP));
+        assert!(handled.contains(&libc::SIGINT));
+        assert!(handled.contains(&libc::SIGTERM));
+        assert!(handled.contains(&libc::SIGQUIT));
+        Ok(())
+    }
 
     #[test]
     fn test_take_password_clears_the_original() {

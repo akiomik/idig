@@ -56,8 +56,9 @@ If a backup is encrypted ("Encrypt local backup" in Finder), `search` and
 seconds.
 
 - idig decrypts the backup's file list (`Manifest.db`) into a file with mode
-  `0600` in your temporary directory (`$TMPDIR`, which on macOS is private to
-  you), and deletes it when it exits, also when you stop it with Ctrl-C. If
+  `0600` in your temporary directory (`$TMPDIR`, which macOS makes private to
+  you unless you set it yourself). It deletes the file when it exits, also when
+  it is stopped with `Ctrl-C`, `Ctrl-\`, `kill`, or by closing the terminal. If
   idig is killed with `kill -9` or crashes, the file can be left in `$TMPDIR`
   as `idig-manifest-*.db`.
 - `extract` writes the files decrypted.
