@@ -1,8 +1,25 @@
 //! Display service for formatting and presenting search results
 
 // BackupEntry is no longer used since ListService only returns Metadata
-use crate::{ExtractResult, File, Metadata};
+use crate::{
+    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, Metadata, PullResult,
+};
 use tabled::{Table, Tabled, settings::Style};
+
+/// Represents a device connection for table display
+#[derive(Tabled)]
+struct DeviceTableRow {
+    #[tabled(rename = "UDID")]
+    udid: String,
+    #[tabled(rename = "Connection")]
+    connection: String,
+    #[tabled(rename = "Name")]
+    name: String,
+    #[tabled(rename = "Model")]
+    product_type: String,
+    #[tabled(rename = "iOS")]
+    product_version: String,
+}
 
 /// Represents a file for table display
 #[derive(Tabled)]
@@ -227,6 +244,135 @@ impl DisplayService {
 
         output
     }
+
+    /// Display connected devices to stdout
+    #[inline]
+    pub fn display_device_list(&self, devices: &[Device]) {
+        println!("{}", self.format_device_list(devices));
+    }
+
+    /// Format connected devices as a string
+    #[must_use]
+    #[inline]
+    pub fn format_device_list(&self, devices: &[Device]) -> String {
+        if devices.is_empty() {
+            return "No devices found.".to_owned();
+        }
+
+        let rows: Vec<DeviceTableRow> = devices
+            .iter()
+            .map(|device| DeviceTableRow {
+                udid: device.udid().to_owned(),
+                connection: device.connection_type().to_string(),
+                name: device.name().unwrap_or("-").to_owned(),
+                product_type: device.product_type().unwrap_or("-").to_owned(),
+                product_version: device.product_version().unwrap_or("-").to_owned(),
+            })
+            .collect();
+        let table = Table::new(rows).with(Style::rounded()).to_string();
+        format!("{table}\n\nFound {} device connection(s)", devices.len())
+    }
+
+    /// Display pull results to stdout
+    #[inline]
+    pub fn display_pull_results(&self, result: &PullResult) {
+        println!("{}", self.format_pull_results(result));
+    }
+
+    /// Format pull results as a string
+    #[must_use]
+    #[inline]
+    pub fn format_pull_results(&self, result: &PullResult) -> String {
+        let mut output = format!("Pull completed ({}):\n", format_bytes(result.total_bytes));
+
+        let stats_rows = vec![
+            ExtractionStatsRow {
+                status: "Pulled".to_owned(),
+                count: result.pulled_count,
+            },
+            ExtractionStatsRow {
+                status: "Skipped".to_owned(),
+                count: result.skipped_count,
+            },
+            ExtractionStatsRow {
+                status: "Errors".to_owned(),
+                count: result.errors.len(),
+            },
+        ];
+        output.push_str(&Table::new(stats_rows).with(Style::rounded()).to_string());
+
+        if !result.errors.is_empty() {
+            output.push_str("\nError details:\n");
+            let error_rows: Vec<ExtractionErrorRow> = result
+                .errors
+                .iter()
+                .map(|error| ExtractionErrorRow {
+                    path: error.path.clone(),
+                    error: error.error.clone(),
+                })
+                .collect();
+            output.push_str(&Table::new(error_rows).with(Style::rounded()).to_string());
+        }
+
+        output
+    }
+
+    /// Format a backup progress line, meant to be redrawn in place on stderr
+    #[must_use]
+    #[inline]
+    pub fn format_backup_progress(&self, update: &BackupProgressUpdate) -> String {
+        let transferred = format_bytes(update.bytes_transferred);
+        update.percent.map_or_else(
+            || format!("Backing up: {transferred} transferred"),
+            |percent| format!("Backing up: {percent:5.1}% ({transferred} transferred)"),
+        )
+    }
+
+    /// Display the result of a successful backup to stdout
+    #[inline]
+    pub fn display_backup_summary(&self, summary: &BackupSummary) {
+        println!("{}", self.format_backup_summary(summary));
+    }
+
+    /// Format the result of a successful backup as a string
+    #[must_use]
+    #[inline]
+    pub fn format_backup_summary(&self, summary: &BackupSummary) -> String {
+        let mut output = format!(
+            "Backup completed: {} ({})\n  {}",
+            summary.device.name,
+            summary.device.udid,
+            summary.backup_dir.display()
+        );
+        if summary.device.will_encrypt {
+            output.push_str(
+                "\n\nNote: this device encrypts its backups. \
+                 `idig search` and `idig extract` support unencrypted backups only.",
+            );
+        }
+        output
+    }
+}
+
+/// Formats a byte count with a binary unit, such as `1.5 GiB`
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Approximate sizes are fine for display"
+)]
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len().saturating_sub(1) {
+        value /= 1024.0;
+        unit = unit.saturating_add(1);
+    }
+    let label = UNITS.get(unit).copied().unwrap_or("B");
+    if unit == 0 {
+        format!("{bytes} {label}")
+    } else {
+        format!("{value:.1} {label}")
+    }
 }
 
 impl Default for DisplayService {
@@ -241,7 +387,10 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::{Domain, ExtractError, FileFlags, FileId, RelativePath};
+    use crate::{
+        BackupDevice, ConnectionType, Domain, ExtractError, FileFlags, FileId, PullError,
+        RelativePath,
+    };
 
     fn create_test_file(id: &str, domain: &str, path: &str) -> Result<File> {
         // Create a valid 40-character SHA1 hash by padding the id
@@ -352,5 +501,124 @@ mod tests {
         assert!(output.contains("Permission denied"));
         assert!(output.contains("Photos/image.jpg"));
         assert!(output.contains("Disk full"));
+    }
+    #[test]
+    fn test_format_device_list() {
+        let service = DisplayService::new();
+        let devices = vec![
+            Device::new(
+                "00008140-001234567890801E".to_owned(),
+                ConnectionType::Usb,
+                Some("My iPhone".to_owned()),
+                Some("iPhone17,5".to_owned()),
+                Some("27.2.1".to_owned()),
+            ),
+            Device::new(
+                "00008140-001234567890801E".to_owned(),
+                ConnectionType::Network,
+                None,
+                None,
+                None,
+            ),
+        ];
+
+        let output = service.format_device_list(&devices);
+
+        assert!(output.contains("00008140-001234567890801E"));
+        assert!(output.contains("USB"));
+        assert!(output.contains("Network"));
+        assert!(output.contains("My iPhone"));
+        assert!(output.contains("iPhone17,5"));
+        assert!(output.contains("27.2.1"));
+        assert!(output.contains("Found 2 device connection(s)"));
+    }
+
+    #[test]
+    fn test_format_device_list_empty() {
+        let service = DisplayService::new();
+
+        assert_eq!(service.format_device_list(&[]), "No devices found.");
+    }
+
+    #[test]
+    fn test_format_pull_results() {
+        let service = DisplayService::new();
+        let result = PullResult {
+            pulled_count: 3,
+            skipped_count: 1,
+            total_bytes: 3 * 1024 * 1024,
+            errors: vec![PullError {
+                path: "/DCIM/100APPLE/IMG_0001.HEIC".to_owned(),
+                error: "Permission denied".to_owned(),
+            }],
+        };
+
+        let output = service.format_pull_results(&result);
+
+        assert!(output.contains("Pull completed (3.0 MiB)"));
+        assert!(output.contains("Pulled"));
+        assert!(output.contains("Error details"));
+        assert!(output.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
+        assert!(output.contains("Permission denied"));
+    }
+
+    #[test]
+    fn test_format_backup_progress() {
+        let service = DisplayService::new();
+
+        let known = service.format_backup_progress(&BackupProgressUpdate {
+            percent: Some(42.25),
+            bytes_transferred: 1536,
+        });
+        let unknown = service.format_backup_progress(&BackupProgressUpdate {
+            percent: None,
+            bytes_transferred: 10,
+        });
+
+        assert_eq!(known, "Backing up:  42.2% (1.5 KiB transferred)");
+        assert_eq!(unknown, "Backing up: 10 B transferred");
+    }
+
+    #[test]
+    fn test_format_backup_summary_warns_about_encryption() {
+        let service = DisplayService::new();
+        let device = BackupDevice {
+            udid: "00008140-001234567890801E".to_owned(),
+            name: "My iPhone".to_owned(),
+            product_type: "iPhone17,5".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            build_version: "24C101".to_owned(),
+            will_encrypt: true,
+        };
+        let summary = BackupSummary {
+            device: device.clone(),
+            backup_dir: "/backups/00008140-001234567890801E".into(),
+        };
+        let unencrypted = BackupSummary {
+            device: BackupDevice {
+                will_encrypt: false,
+                ..device
+            },
+            backup_dir: "/backups/00008140-001234567890801E".into(),
+        };
+
+        let output = service.format_backup_summary(&summary);
+
+        assert!(output.contains("Backup completed: My iPhone (00008140-001234567890801E)"));
+        assert!(output.contains("/backups/00008140-001234567890801E"));
+        assert!(output.contains("unencrypted backups only"));
+        assert!(
+            !service
+                .format_backup_summary(&unencrypted)
+                .contains("unencrypted backups only")
+        );
+    }
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
     }
 }

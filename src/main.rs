@@ -2,11 +2,14 @@
 
 use anyhow::Result;
 use clap::Parser as _;
+use idig::infrastructure::device::backup::ensure_outside_finder_backups;
+use idig::infrastructure::device::provider_for;
 use idig::{
-    Cli, Commands, DatabaseConnection, DisplayService, ExtractService, FileRepositoryImpl,
-    ListService, MetadataRepositoryImpl, SearchParams, SearchService,
+    AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
+    DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
+    ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -98,7 +101,73 @@ async fn main() -> Result<()> {
 
             display_service.display_extract_results(&result);
         }
+        Commands::Device { command } => run_device_command(command, &display_service).await?,
     }
 
     Ok(())
+}
+
+async fn run_device_command(
+    command: DeviceCommands,
+    display_service: &DisplayService,
+) -> Result<()> {
+    match command {
+        DeviceCommands::List => {
+            let device_list_service = DeviceListService::new(DeviceRepositoryImpl::new());
+            let devices = device_list_service.list_devices().await?;
+            display_service.display_device_list(&devices);
+        }
+        DeviceCommands::Pull {
+            path,
+            output,
+            app,
+            udid,
+        } => {
+            let provider = provider_for(udid.as_deref()).await?;
+            let mut file_system = match app.as_deref() {
+                Some(bundle_id) => {
+                    AfcFileSystem::connect_app_documents(&provider, bundle_id).await?
+                }
+                None => AfcFileSystem::connect_media(&provider).await?,
+            };
+
+            let result = PullService::new()
+                .pull(&mut file_system, &path, expand_tilde(&output))
+                .await?;
+            display_service.display_pull_results(&result);
+        }
+        DeviceCommands::Backup { output, udid } => {
+            let output = expand_tilde(&output);
+            ensure_outside_finder_backups(&output)?;
+            let provider = provider_for(udid.as_deref()).await?;
+            let device_backup = DeviceBackup::new();
+            let device = device_backup.device_details(&provider).await?;
+
+            eprintln!(
+                "Backing up {} ({}) to {}",
+                device.name,
+                device.udid,
+                output.display()
+            );
+            eprintln!("Keep the device connected until the backup finishes.");
+
+            let summary = device_backup
+                .run(&provider, device, &output, |update| {
+                    let line = display_service.format_backup_progress(&update);
+                    eprint!("\r{line:<60}");
+                })
+                .await;
+            eprintln!();
+
+            display_service.display_backup_summary(&summary?);
+        }
+    }
+
+    Ok(())
+}
+
+/// Expands a leading `~` in a user-supplied path
+fn expand_tilde(path: &Path) -> PathBuf {
+    let path_str = path.to_string_lossy();
+    PathBuf::from(shellexpand::tilde(&path_str).as_ref())
 }

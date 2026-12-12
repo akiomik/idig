@@ -1,11 +1,15 @@
 //! Application layer containing business logic and services
 
+pub mod device_list_service;
 pub mod display_service;
 pub mod extract_service;
 pub mod list_service;
+pub mod pull_service;
 pub mod search_service;
 
+pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;
 pub use extract_service::{ExtractError, ExtractResult, ExtractService};
 pub use list_service::ListService;
+pub use pull_service::{PullError, PullResult, PullService};
 pub use search_service::{SearchParams, SearchService};

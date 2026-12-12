@@ -16,6 +16,7 @@ bitflags = "2.10"
 chrono = "0.4.43"
 clap = { version = "4.5.53", features = ["derive"] }
 dirs = "7.0"
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "house_arrest", "mobilebackup2"] }
 plist = "1.10.3"
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 serde = { version = "1.0", features = ["derive"] }

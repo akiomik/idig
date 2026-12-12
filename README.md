@@ -9,7 +9,7 @@ A tool for extracting files from iPhone backups.
 ## Limitations
 
 * macOS only
-* Unencrypted backups only
+* `search` and `extract` read unencrypted backups only
 
 ## Installation
 
@@ -50,6 +50,57 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --output extracted-files
 ```
 
+### Working with Connected Devices
+
+idig can also work with an iPhone connected to this Mac over USB or Wi-Fi.
+The device must trust this computer.
+
+1. List connected devices with `idig device ls`. A device connected over both
+   USB and Wi-Fi is listed once for each connection.
+
+```bash
+idig device ls
+```
+
+2. Copy files from the device with `idig device pull`. Without `--app`, paths
+   are in the device's media directory, which holds the camera roll (`/DCIM`),
+   `/Downloads`, `/Books`, and similar. Each file keeps its device path under
+   the output directory, so the example below writes
+   `pulled-files/DCIM/100APPLE/...`.
+
+```bash
+idig device pull /DCIM/100APPLE --output pulled-files
+```
+
+   With `--app`, idig copies from an app's `/Documents` directory instead.
+   This works only for apps that enable file sharing.
+
+```bash
+idig device pull /Documents --app com.example.app --output pulled-files
+```
+
+3. Back up the device with `idig device backup`. The backup is written to
+   `<OUTPUT>/<UDID>`. Running the command again with the same output directory
+   updates that backup incrementally, as Finder does.
+
+```bash
+idig device backup --output ~/idig-backups
+```
+
+   - idig refuses to write into Finder's backup directory
+     (`~/Library/Application Support/MobileSync/Backup`), so that Finder's
+     backups stay untouched.
+   - Only one backup of a device can run at a time. If Finder or another tool
+     is backing up or syncing the device, idig stops with an error.
+   - If backup encryption is turned on for the device, the backup is
+     encrypted, and `search` and `extract` cannot read it.
+   - This command gets you a backup to dig into with idig. It is not a
+     replacement for Finder's backups. It asks the device for a backup the
+     same way Finder does, but the part that receives and stores the backup is
+     a separate, third-party implementation
+     ([idevice](https://github.com/jkcoxson/idevice)). Restoring a device from
+     these backups has not been tested.
+
 ### Command Options
 
 ```
@@ -59,6 +110,7 @@ Commands:
   list     List all available backups [aliases: ls]
   search   Search for files based on various criteria
   extract  Extract files based on search criteria
+  device   Work with devices connected over USB or Wi-Fi
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -111,4 +163,44 @@ Options:
       --path-contains <PATH_CONTAINS>      Partial path match
       --or                                 Use OR logic instead of AND (default is AND)
   -h, --help
+```
+
+#### Device Commands
+
+```
+Work with devices connected over USB or Wi-Fi
+
+Usage: idig device <COMMAND>
+
+Commands:
+  list    List connected devices [alias: ls]
+  pull    Copy files from a device's media directory or an app's documents
+  backup  Create a backup of a device
+  help    Print this message or the help of the given subcommand(s)
+```
+
+```
+Copy files from a device's media directory or an app's documents
+
+Usage: idig device pull [OPTIONS] --output <OUTPUT> <PATH>
+
+Arguments:
+  <PATH>  Path on the device, such as /DCIM or /Downloads (with --app, such as /Documents)
+
+Options:
+  -o, --output <OUTPUT>  Output directory for pulled files
+      --app <APP>        Pull from the documents of the app with this bundle ID instead of the media directory
+  -u, --udid <UDID>      UDID of the device (required when several devices are connected)
+  -h, --help             Print help
+```
+
+```
+Create a backup of a device
+
+Usage: idig device backup [OPTIONS] --output <OUTPUT>
+
+Options:
+  -o, --output <OUTPUT>  Directory to store backups in; each device gets a subdirectory named after its UDID
+  -u, --udid <UDID>      UDID of the device (required when several devices are connected)
+  -h, --help             Print help
 ```

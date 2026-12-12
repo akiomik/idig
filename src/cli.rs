@@ -83,4 +83,50 @@ pub enum Commands {
         #[arg(long)]
         or: bool,
     },
+
+    /// Work with devices connected over USB or Wi-Fi
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommands,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "DeviceCommands enum is intentionally exhaustive for CLI definition"
+)]
+pub enum DeviceCommands {
+    /// List connected devices
+    #[clap(visible_alias = "ls")]
+    List,
+
+    /// Copy files from a device's media directory or an app's documents
+    Pull {
+        /// Path on the device, such as /DCIM or /Downloads (with --app, such as /Documents)
+        path: String,
+
+        /// Output directory for pulled files
+        #[arg(short, long, value_hint = ValueHint::DirPath)]
+        output: PathBuf,
+
+        /// Pull from the documents of the app with this bundle ID instead of the media directory
+        #[arg(long)]
+        app: Option<String>,
+
+        /// UDID of the device (required when several devices are connected)
+        #[arg(short, long)]
+        udid: Option<String>,
+    },
+
+    /// Create a backup of a device
+    Backup {
+        /// Directory to store backups in; each device gets a subdirectory named after its UDID
+        #[arg(short, long, value_hint = ValueHint::DirPath)]
+        output: PathBuf,
+
+        /// UDID of the device (required when several devices are connected)
+        #[arg(short, long)]
+        udid: Option<String>,
+    },
 }
