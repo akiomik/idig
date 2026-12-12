@@ -124,7 +124,7 @@ impl ExtractService {
         output_dir: &Path,
     ) -> Result<bool> {
         // Skip files the backup holds no data for
-        if !source.has_data(file) {
+        if !source.has_data(file)? {
             return Ok(false);
         }
 
@@ -159,8 +159,10 @@ impl UnencryptedBackupFiles {
 }
 
 impl BackupFileSource for UnencryptedBackupFiles {
-    fn has_data(&self, file: &File) -> bool {
-        self.stored_path(file).exists()
+    fn has_data(&self, file: &File) -> Result<bool> {
+        let path = self.stored_path(file);
+        path.try_exists()
+            .with_context(|| format!("Failed to check {}", path.display()))
     }
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
@@ -345,6 +347,36 @@ mod tests {
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 1);
         assert!(result.errors.is_empty());
+        Ok(())
+    }
+
+    /// A file whose data cannot be checked is reported, not skipped as if
+    /// the backup held no data for it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_service_reports_unreadable_backup_data() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let service = ExtractService::new();
+        let test_file = create_test_file()?;
+        let repo = MockFileRepository::new(vec![test_file.clone()]);
+        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
+        let temp_backup = TempDir::new()?;
+        let temp_output = TempDir::new()?;
+        let file_id = test_file.id().to_string();
+        let prefix = temp_backup.child(file_id.get(..2).unwrap_or_default());
+        prefix.child(&file_id).write_str("test file content")?;
+        // Without search permission, the file in it cannot be checked.
+        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
+
+        let result = service
+            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .await;
+        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
+
+        let result = result?;
+        assert_eq!(result.extracted_count, 0);
+        assert_eq!(result.skipped_count, 0);
+        assert_eq!(result.errors.len(), 1);
         Ok(())
     }
 

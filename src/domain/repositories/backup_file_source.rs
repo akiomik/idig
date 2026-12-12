@@ -10,7 +10,11 @@ pub trait BackupFileSource {
     /// Returns whether the backup holds data for `file`
     ///
     /// Directories and some empty files have no data in a backup.
-    fn has_data(&self, file: &File) -> bool;
+    ///
+    /// # Errors
+    /// Returns an error if the backup cannot be checked, for example because
+    /// permission is denied
+    fn has_data(&self, file: &File) -> Result<bool>;
 
     /// Writes the contents of `file` to `destination`, replacing it if it exists
     ///

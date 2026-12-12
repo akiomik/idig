@@ -18,6 +18,10 @@ impl DatabaseConnection {
     /// Returns an error if the database connection fails
     #[inline]
     pub async fn new(database_url: &str) -> Result<Self, DbErr> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "known bug #117; #121 replaces this function"
+        )]
         let connection = Database::connect(database_url).await?;
         Ok(Self { connection })
     }

@@ -1,6 +1,15 @@
 //! idig - A tool for extracting files from iPhone backups
 
-use anyhow::Result;
+// The methods in clippy.toml are disallowed in production code only.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests use them to set up and inspect files"
+    )
+)]
+
+use anyhow::{Context as _, Result};
 use clap::Parser as _;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
@@ -195,7 +204,10 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
-    if !manifest_path.exists() {
+    if !manifest_path
+        .try_exists()
+        .with_context(|| format!("Failed to check {}", manifest_path.display()))?
+    {
         return Err(anyhow::anyhow!(
             "Manifest.db not found in backup directory: {}",
             backup_path.display()
