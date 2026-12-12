@@ -1,7 +1,12 @@
 use std::fmt;
 
-/// `MetadataId` - Value Object representing a unique id of a backup
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// `MetadataId` - Value Object identifying a backup by the name of its folder
+///
+/// Finder names a backup folder after the device's UDID, and adds a date to
+/// the name of an archived backup. Copies can have any name. The folder name
+/// is kept as is, because it is what identifies the backup within the
+/// backups root.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MetadataId(String);
 
 impl MetadataId {
@@ -11,26 +16,25 @@ impl MetadataId {
     ///
     /// Returns an error if:
     /// - The string is empty
-    /// - The string is not exactly 25 characters long
-    /// - The string contains non-alphanumeric characters, except the hyphen (-)
+    /// - The string is `.` or `..`
+    /// - The string contains a path separator (`/`)
     #[inline]
     pub fn new(id: &str) -> anyhow::Result<Self> {
         if id.is_empty() {
             return Err(anyhow::anyhow!("MetadataId cannot be empty"));
         }
 
-        // SHA1 hash is a 25-character hexadecimal string
-        if id.len() != 25 {
-            return Err(anyhow::anyhow!("MetadataId must be 25 characters long"));
+        if id == "." || id == ".." {
+            return Err(anyhow::anyhow!("MetadataId must name a folder: {id}"));
         }
 
-        if !id.chars().all(|c| c.is_alphanumeric() || c == '-') {
+        if id.contains('/') {
             return Err(anyhow::anyhow!(
-                "MetadataId must contain only alphanumeric characters or the hyphen"
+                "MetadataId must not contain a path separator: {id}"
             ));
         }
 
-        Ok(Self(id.to_lowercase()))
+        Ok(Self(id.to_owned()))
     }
 
     /// Returns the string value of the `MetadataId`
@@ -63,26 +67,40 @@ mod tests {
 
     #[test]
     fn test_metadata_id_creation() -> Result<()> {
-        let valid_id = "a1b2c3d4e5f67890123456789";
-        let metadata_id = MetadataId::new(valid_id)?;
+        let metadata_id = MetadataId::new("00008110-000A1B2C3D4E801E")?;
 
-        assert_eq!(metadata_id.value(), "a1b2c3d4e5f67890123456789");
+        assert_eq!(metadata_id.value(), "00008110-000A1B2C3D4E801E");
 
         Ok(())
     }
 
     #[test]
-    fn test_metadata_id_invalid_length() {
-        let invalid_length = "short";
+    fn test_metadata_id_accepts_any_folder_name() -> Result<()> {
+        for name in [
+            "0123456789abcdef0123456789abcdef01234567",
+            "00008110-000A1B2C3D4E801E-20260101-120000",
+            "My backup copy",
+        ] {
+            assert_eq!(MetadataId::new(name)?.value(), name);
+        }
 
-        assert!(MetadataId::new(invalid_length).is_err());
+        Ok(())
     }
 
     #[test]
-    fn test_metadata_id_invalid_characters() {
-        let invalid_chars = "_1b2c3d4e5f67890123456789"; // '_' is not allowed
+    fn test_metadata_id_keeps_case() -> Result<()> {
+        let metadata_id = MetadataId::new("A1B2c3d4")?;
 
-        assert!(MetadataId::new(invalid_chars).is_err());
+        assert_eq!(metadata_id.value(), "A1B2c3d4");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_metadata_id_rejects_paths() {
+        assert!(MetadataId::new(".").is_err());
+        assert!(MetadataId::new("..").is_err());
+        assert!(MetadataId::new("backups/a1b2").is_err());
     }
 
     #[test]
@@ -90,15 +108,5 @@ mod tests {
         let empty_id = "";
 
         assert!(MetadataId::new(empty_id).is_err());
-    }
-
-    #[test]
-    fn test_metadata_id_case_normalization() -> Result<()> {
-        let uppercase_id = "A1B2C3D4E5F67890123456789";
-        let metadata_id = MetadataId::new(uppercase_id)?;
-
-        assert_eq!(metadata_id.value(), "a1b2c3d4e5f67890123456789");
-
-        Ok(())
     }
 }

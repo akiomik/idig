@@ -29,12 +29,12 @@ async fn main() -> Result<()> {
             let backup_list_service = ListService::new(backup_repo);
 
             // List all backups
-            let metadata_list = backup_list_service
+            let listing = backup_list_service
                 .list_backups()
                 .await
                 .map_err(|e| anyhow::anyhow!("Error listing backups: {e}"))?;
 
-            display_service.display_metadata_list(&metadata_list);
+            display_service.display_metadata_listing(&listing);
         }
         Commands::Search {
             backup_dir,

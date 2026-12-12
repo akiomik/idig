@@ -1,8 +1,9 @@
-use crate::domain::entities::Metadata;
+use crate::domain::entities::{Metadata, MetadataListing, MetadataLoadFailure};
 use crate::domain::repositories::MetadataRepository;
 use crate::domain::value_objects::MetadataId;
 use crate::infrastructure::plist::entities::BackupInfo;
 use anyhow::{Context as _, Result};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -27,14 +28,14 @@ impl MetadataRepositoryImpl {
         }
     }
 
-    /// Loads metadata from a plist file content
-    fn load_from_plist_content(plist_content: &[u8]) -> Result<Metadata> {
+    /// Loads the metadata of the backup identified by `id` from a plist file content
+    fn load_from_plist_content(plist_content: &[u8], id: MetadataId) -> Result<Metadata> {
         // Parse the plist content
         let plist_info: BackupInfo =
             plist::from_bytes(plist_content).with_context(|| "Failed to parse plist content")?;
 
         // Convert to domain entity
-        plist_info.to_domain()
+        plist_info.to_domain(id)
     }
 }
 
@@ -61,7 +62,7 @@ impl MetadataRepository for MetadataRepositoryImpl {
     }
 
     #[inline]
-    async fn find_all(&self) -> Result<Vec<Metadata>> {
+    async fn find_all(&self) -> Result<MetadataListing> {
         if !self.backup_root.exists() {
             return Err(anyhow::anyhow!(
                 "Backup root directory does not exist: {}",
@@ -76,23 +77,27 @@ impl MetadataRepository for MetadataRepositoryImpl {
             )
         })?;
 
-        let mut metadata_list = Vec::new();
+        let mut listing = MetadataListing::default();
 
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
 
-            // Skip non-directories
-            if !path.is_dir() {
+            // Folders without Info.plist, such as other tools' data, are not backups.
+            if !path.is_dir() || !path.join("Info.plist").exists() {
                 continue;
             }
 
-            // Try to load metadata from this directory
-            if let Ok(metadata) = self.find_by_backup_directory(&path).await {
-                metadata_list.push(metadata);
+            match self.find_by_backup_directory(&path).await {
+                Ok(metadata) => listing.backups.push(metadata),
+                Err(error) => listing
+                    .failures
+                    .push(MetadataLoadFailure::new(path, format!("{error:#}"))),
             }
         }
 
-        Ok(metadata_list)
+        listing.backups.sort_by(|a, b| a.id().cmp(b.id()));
+        listing.failures.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(listing)
     }
 }
 
@@ -112,6 +117,17 @@ impl MetadataRepositoryImpl {
             ));
         }
 
+        let folder_name = backup_directory
+            .file_name()
+            .and_then(OsStr::to_str)
+            .with_context(|| {
+                format!(
+                    "Backup folder name is not valid UTF-8: {}",
+                    backup_directory.display()
+                )
+            })?;
+        let id = MetadataId::new(folder_name)?;
+
         let info_plist_path = backup_directory.join("Info.plist");
         if !info_plist_path.exists() {
             return Err(anyhow::anyhow!(
@@ -128,7 +144,7 @@ impl MetadataRepositoryImpl {
             )
         })?;
 
-        Self::load_from_plist_content(&plist_content).with_context(|| {
+        Self::load_from_plist_content(&plist_content, id).with_context(|| {
             format!(
                 "Failed to parse Info.plist file: {}",
                 info_plist_path.display()
@@ -199,9 +215,12 @@ mod tests {
     #[test]
     fn test_load_from_plist_content_success() -> Result<()> {
         let plist_content = create_valid_plist_content();
-        let metadata = MetadataRepositoryImpl::load_from_plist_content(plist_content.as_bytes())?;
+        let id = MetadataId::new("backup-folder")?;
+        let metadata =
+            MetadataRepositoryImpl::load_from_plist_content(plist_content.as_bytes(), id)?;
 
-        assert_eq!(metadata.id().value(), "a1b2c3d4e5f67890123456789");
+        assert_eq!(metadata.id().value(), "backup-folder");
+        assert_eq!(metadata.udid(), "a1b2c3d4e5f67890123456789");
         assert_eq!(metadata.device_name(), "iPhone 15 Pro");
         assert_eq!(metadata.product_name(), "iPhone16,1");
 
@@ -209,24 +228,30 @@ mod tests {
     }
 
     #[test]
-    fn test_load_from_plist_content_malformed_plist() {
+    fn test_load_from_plist_content_malformed_plist() -> Result<()> {
         let malformed_content = create_malformed_plist_content();
-        let result = MetadataRepositoryImpl::load_from_plist_content(malformed_content.as_bytes());
+        let id = MetadataId::new("backup-folder")?;
+        let result =
+            MetadataRepositoryImpl::load_from_plist_content(malformed_content.as_bytes(), id);
 
         assert!(result.is_err());
         if let Err(error) = result {
             let error_message = error.to_string();
             assert!(error_message.contains("Failed to parse plist content"));
         }
+        Ok(())
     }
 
     #[test]
-    fn test_load_from_plist_content_invalid_metadata() {
+    fn test_load_from_plist_content_invalid_metadata() -> Result<()> {
         let invalid_content = create_invalid_plist_content();
-        let result = MetadataRepositoryImpl::load_from_plist_content(invalid_content.as_bytes());
+        let id = MetadataId::new("backup-folder")?;
+        let result =
+            MetadataRepositoryImpl::load_from_plist_content(invalid_content.as_bytes(), id);
 
         assert!(result.is_err());
         // The error should come from BackupInfo::to_domain validation
+        Ok(())
     }
 
     #[tokio::test]
@@ -357,16 +382,12 @@ mod tests {
             .write_str(&plist2)?;
 
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let metadata_list = repo.find_all().await?;
+        let listing = repo.find_all().await?;
 
-        assert_eq!(metadata_list.len(), 2);
-
-        // Sort by device name for predictable testing
-        let mut sorted_metadata = metadata_list;
-        sorted_metadata.sort_by(|a, b| a.device_name().cmp(b.device_name()));
-
-        assert_eq!(sorted_metadata[0].device_name(), "iPad Pro");
-        assert_eq!(sorted_metadata[1].device_name(), "iPhone 15 Pro");
+        // Backups are sorted by ID
+        let device_names: Vec<&str> = listing.backups.iter().map(Metadata::device_name).collect();
+        assert_eq!(device_names, vec!["iPhone 15 Pro", "iPad Pro"]);
+        assert!(listing.failures.is_empty());
 
         Ok(())
     }
@@ -397,11 +418,70 @@ mod tests {
             .write_str(&create_malformed_plist_content())?;
 
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let metadata_list = repo.find_all().await?;
+        let listing = repo.find_all().await?;
 
-        // Should only return the valid backup
-        assert_eq!(metadata_list.len(), 1);
-        assert_eq!(metadata_list[0].device_name(), "iPhone 15 Pro");
+        // Should return the valid backup, and report the one with an invalid
+        // plist instead of hiding it. Folders without Info.plist are not backups.
+        let device_names: Vec<&str> = listing.backups.iter().map(Metadata::device_name).collect();
+        assert_eq!(device_names, vec!["iPhone 15 Pro"]);
+        let failed: Vec<PathBuf> = listing.failures.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(failed, vec![temp_dir.path().join("invalid_plist_backup")]);
+        assert!(
+            listing
+                .failures
+                .iter()
+                .all(|f| f.error.contains("Failed to parse Info.plist file"))
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_all_identifies_backups_by_folder() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let plist = create_valid_plist_content()
+            .replace("a1b2c3d4e5f67890123456789", "00008110-000A1B2C3D4E801E");
+        let current = "00008110-000A1B2C3D4E801E";
+        let archived = "00008110-000A1B2C3D4E801E-20260101-120000";
+        for folder in [current, archived] {
+            temp_dir
+                .child(folder)
+                .child("Info.plist")
+                .write_str(&plist)?;
+        }
+
+        let repo = MetadataRepositoryImpl::new(temp_dir.path());
+        let listing = repo.find_all().await?;
+
+        let ids: Vec<&str> = listing.backups.iter().map(|m| m.id().value()).collect();
+        assert_eq!(ids, vec![current, archived]);
+        assert!(
+            listing
+                .backups
+                .iter()
+                .all(|m| m.udid() == "00008110-000A1B2C3D4E801E")
+        );
+
+        // The ID is the folder name, so it finds the backup again.
+        let found = repo.find_by_id(&MetadataId::new(archived)?).await?;
+        assert_eq!(found.id().value(), archived);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_all_lists_40_character_udids() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let udid = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let plist = create_valid_plist_content().replace("a1b2c3d4e5f67890123456789", udid);
+        temp_dir.child(udid).child("Info.plist").write_str(&plist)?;
+
+        let repo = MetadataRepositoryImpl::new(temp_dir.path());
+        let listing = repo.find_all().await?;
+
+        let udids: Vec<&str> = listing.backups.iter().map(Metadata::udid).collect();
+        assert_eq!(udids, vec![udid]);
+        assert!(listing.failures.is_empty());
 
         Ok(())
     }
@@ -411,9 +491,10 @@ mod tests {
         let temp_dir = TempDir::new()?;
 
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let metadata_list = repo.find_all().await?;
+        let listing = repo.find_all().await?;
 
-        assert!(metadata_list.is_empty());
+        assert!(listing.backups.is_empty());
+        assert!(listing.failures.is_empty());
 
         Ok(())
     }

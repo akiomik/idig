@@ -552,6 +552,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::value_objects::MetadataId;
     use crate::infrastructure::plist::entities::BackupInfo;
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
@@ -580,9 +581,9 @@ mod tests {
         let mut bytes = Vec::new();
         plist::to_writer_xml(&mut bytes, &info)?;
         let parsed: BackupInfo = plist::from_bytes(&bytes)?;
-        let metadata = parsed.to_domain()?;
+        let metadata = parsed.to_domain(MetadataId::new("00008140-001234567890801E")?)?;
 
-        assert_eq!(metadata.id().value(), "00008140-001234567890801e");
+        assert_eq!(metadata.udid(), "00008140-001234567890801E");
         assert_eq!(metadata.device_name(), "My iPhone");
         assert_eq!(metadata.product_name(), "iPhone17,5");
         assert_eq!(*metadata.last_backup_date(), date);
