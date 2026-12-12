@@ -253,7 +253,7 @@ impl DeviceBackup {
         let mut client = MobileBackup2Client::connect(provider)
             .await
             .context("Failed to start the backup service on the device")?;
-        let delegate = ProgressDelegate::new(on_progress, backup_dir);
+        let delegate = ProgressDelegate::new(on_progress, backup_dir, finder_backup_root());
         // The backup future is large; keep it on the heap.
         let response =
             Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
@@ -318,9 +318,7 @@ fn finalize_backup(
 
     let info = build_info_plist(device, date);
     let info_path = backup_dir.join("Info.plist");
-    if let Some(root) = protected_root {
-        ensure_outside(&info_path, root)?;
-    }
+    ensure_writable(&info_path, &resolve_path(backup_dir), protected_root)?;
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }
@@ -350,14 +348,19 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 
 /// Copies `src` to `dst`, including the contents of directories
 ///
-/// Every destination must lead inside `device_dir`, checked before it is
+/// Every destination is checked with [`ensure_writable`] before it is
 /// written, because an existing entry inside `dst` may be a link that leads
 /// elsewhere. Backups hold only regular files and directories, so other kinds
 /// of entries are not copied.
-async fn copy_tree(src: &Path, dst: &Path, device_dir: &Path) -> io::Result<()> {
+async fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    device_dir: &Path,
+    protected_root: Option<&Path>,
+) -> io::Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
-        ensure_inside(&to, device_dir)?;
+        ensure_writable(&to, device_dir, protected_root)?;
         let file_type = fs::symlink_metadata(&from).await?.file_type();
         if file_type.is_dir() {
             fs::create_dir_all(&to).await?;
@@ -376,9 +379,9 @@ async fn copy_tree(src: &Path, dst: &Path, device_dir: &Path) -> io::Result<()> 
 /// that moving `from` onto it replaces it, as libimobiledevice does
 ///
 /// A rename fails when `to` is a directory that is not empty, or when `from`
-/// is a directory and `to` is not. Links are not followed: a link at `to` is
-/// removed itself. Nothing is removed if `from` does not exist, or if `to` is
-/// `from` or holds it under any name.
+/// is a directory and `to` is not. Nothing is removed if `from` does not
+/// exist, or if `to` is `from` or holds it under any name. The delegate has
+/// already refused links at either end.
 async fn clear_move_destination(from: &Path, to: &Path) -> io::Result<()> {
     let source = fs::symlink_metadata(from).await?;
     let destination = match fs::symlink_metadata(to).await {
@@ -468,10 +471,10 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
 /// destination directory without copying its contents.
 ///
 /// It refuses every change outside the device's directory, `<OUTPUT>/<UDID>`,
-/// including through a symbolic link inside it. Apple's backup service only
-/// uses paths in that directory, so only a misbehaving device asks for others.
-/// Because the directory itself was checked to be outside Finder's backup
-/// directory, this also keeps Finder's backups untouched.
+/// or inside Finder's backup directory, including through symbolic links.
+/// Apple's backup service only uses paths in the device's directory, so only a
+/// misbehaving device asks for others. It also refuses to move or remove a
+/// link, which a backup never holds, because the device cannot create one.
 ///
 /// Known gap, deliberately left for now: reads are not limited, including the
 /// source of a copy. A real backup has not yet been shown to read only inside
@@ -482,23 +485,65 @@ struct ProgressDelegate<F> {
     last_report: Mutex<Option<Instant>>,
     /// The device's directory, with symbolic links resolved
     device_dir: PathBuf,
+    /// Finder's backup directory, which may even lie inside `device_dir`
+    /// through a link
+    protected_root: Option<PathBuf>,
 }
 
 impl<F> ProgressDelegate<F> {
-    fn new(on_progress: F, device_dir: &Path) -> Self {
+    fn new(on_progress: F, device_dir: &Path, protected_root: Option<PathBuf>) -> Self {
         Self {
             inner: FsBackupDelegate,
             on_progress,
             last_report: Mutex::new(None),
             device_dir: resolve_path(device_dir),
+            protected_root,
         }
     }
 
-    /// Fails unless `path` leads inside the device's directory
-    fn ensure_inside(&self, path: &Path) -> Result<(), IdeviceError> {
-        ensure_inside(path, &self.device_dir)
-            .map_err(|error| IdeviceError::InternalError(error.to_string()))
+    /// Fails unless writing to `path` is allowed; see [`ensure_writable`]
+    fn ensure_writable(&self, path: &Path) -> Result<(), IdeviceError> {
+        ensure_writable(path, &self.device_dir, self.protected_root.as_deref())
+            .map_err(internal_error)
     }
+}
+
+/// Like [`ensure_writable`], and also fails if `path` is a symbolic link, for
+/// operations on the entry itself, such as moving or removing it
+///
+/// A link may sit outside the device's directory while leading into it.
+async fn ensure_movable(
+    path: &Path,
+    device_dir: &Path,
+    protected_root: Option<&Path>,
+) -> io::Result<()> {
+    match fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io::Error::other(format!(
+                "Refusing to change {}: it is a symbolic link, which a backup never holds",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    ensure_writable(path, device_dir, protected_root)
+}
+
+/// Fails unless `path`, with symbolic links followed, leads inside
+/// `device_dir` and outside `protected_root`
+///
+/// `device_dir` must be resolved already.
+fn ensure_writable(
+    path: &Path,
+    device_dir: &Path,
+    protected_root: Option<&Path>,
+) -> io::Result<()> {
+    ensure_inside(path, device_dir)?;
+    protected_root.map_or(Ok(()), |root| {
+        ensure_outside(path, root).map_err(|error| io::Error::other(format!("{error:#}")))
+    })
 }
 
 /// Fails unless `path`, with symbolic links followed, leads inside
@@ -521,6 +566,15 @@ fn ensure_inside(path: &Path, device_dir: &Path) -> io::Result<()> {
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Reports a refused or failed file operation to idevice
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used with `map_err`, which passes the error by value"
+)]
+fn internal_error(error: io::Error) -> IdeviceError {
+    IdeviceError::InternalError(error.to_string())
+}
+
 impl<F> BackupDelegate for ProgressDelegate<F>
 where
     F: Fn(BackupProgressUpdate) + Send + Sync,
@@ -541,7 +595,7 @@ where
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
         Box::pin(async move {
-            self.ensure_inside(path)?;
+            self.ensure_writable(path)?;
             self.inner.create_file_write(path).await
         })
     }
@@ -551,7 +605,7 @@ where
             // The device's directory exists already, so creating it changes
             // nothing. It is the parent of files at the top of the backup.
             if resolve_path(path) != self.device_dir {
-                self.ensure_inside(path)?;
+                self.ensure_writable(path)?;
             }
             self.inner.create_dir_all(path).await
         })
@@ -559,7 +613,9 @@ where
 
     fn remove<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            self.ensure_inside(path)?;
+            ensure_movable(path, &self.device_dir, self.protected_root.as_deref())
+                .await
+                .map_err(internal_error)?;
             self.inner.remove(path).await
         })
     }
@@ -570,8 +626,11 @@ where
         to: &'a Path,
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            self.ensure_inside(from)?;
-            self.ensure_inside(to)?;
+            for path in [from, to] {
+                ensure_movable(path, &self.device_dir, self.protected_root.as_deref())
+                    .await
+                    .map_err(internal_error)?;
+            }
             clear_move_destination(from, to)
                 .await
                 .map_err(|error| IdeviceError::InternalError(error.to_string()))?;
@@ -581,7 +640,7 @@ where
 
     fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            copy_tree(src, dst, &self.device_dir)
+            copy_tree(src, dst, &self.device_dir, self.protected_root.as_deref())
                 .await
                 .map_err(|error| IdeviceError::InternalError(error.to_string()))
         })
@@ -834,7 +893,7 @@ mod tests {
         write(src.join("a.txt"), "a")?;
         write(src.join("nested/deeper/b.txt"), "b")?;
         let dst = temp.path().join("dst");
-        let delegate = ProgressDelegate::new(|_| {}, temp.path());
+        let delegate = ProgressDelegate::new(|_| {}, temp.path(), None);
 
         delegate.copy(&src, &dst).await?;
         delegate
@@ -855,7 +914,7 @@ mod tests {
         write(dir.join("Snapshot/aa/new"), "new")?;
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
@@ -873,7 +932,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa/inner"))?;
         write(dir.join("aa/inner/file"), "kept")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         // Onto its own parent, and onto itself
         drop(
@@ -900,7 +959,7 @@ mod tests {
         create_dir_all(dir.join("aa/sub/inner"))?;
         write(dir.join("aa/sub/inner/file"), "kept")?;
         symlink(dir.join("aa/sub"), dir.join("link"))?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         // `link/inner` is `aa/sub/inner`, so removing `aa` would remove it.
         drop(
@@ -913,27 +972,96 @@ mod tests {
         Ok(())
     }
 
+    /// A backup never holds links, since the device cannot create them, so a
+    /// link is refused at either end of a move or removal: it may lead
+    /// elsewhere, or sit outside the device's directory itself
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_delegate_rename_replaces_link_with_directory() -> anyhow::Result<()> {
-        let temp = assert_fs::TempDir::new()?;
-        let dir = temp.path().join("00008140-001234567890801E");
+    async fn test_delegate_refuses_to_move_or_remove_links() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
         create_dir_all(dir.join("Snapshot/aa"))?;
         write(dir.join("Snapshot/aa/new"), "new")?;
         create_dir_all(dir.join("target"))?;
         write(dir.join("target/old"), "old")?;
-        symlink(dir.join("target"), dir.join("aa"))?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        symlink(dir.join("target"), dir.join("link"))?;
+        // Outside the device's directory, leading into it
+        symlink(dir.join("target"), ws.output.join("shortcut"))?;
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+
+        for link in [dir.join("link"), ws.output.join("shortcut")] {
+            let shown = link.display();
+            assert!(
+                delegate
+                    .rename(&dir.join("Snapshot/aa"), &link)
+                    .await
+                    .is_err(),
+                "onto {shown}"
+            );
+            assert!(
+                delegate.rename(&link, &dir.join("moved")).await.is_err(),
+                "from {shown}"
+            );
+            assert!(delegate.remove(&link).await.is_err(), "remove {shown}");
+            assert!(link.is_symlink(), "{shown}");
+        }
+        assert_eq!(read_to_string(dir.join("Snapshot/aa/new"))?, "new");
+        assert_eq!(read_to_string(dir.join("target/old"))?, "old");
+        Ok(())
+    }
+
+    /// Finder's directory may itself be a link into the device's directory
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_finder_directory_inside_device_directory() -> anyhow::Result<()>
+    {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(dir.join("archive"))?;
+        write(dir.join("archive/Info.plist"), "Finder's")?;
+        write(dir.join("file"), "data")?;
+        create_dir_all(temp.path().join("MobileSync"))?;
+        let finder = temp.path().join("MobileSync/Backup");
+        symlink(dir.join("archive"), &finder)?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(finder));
+
+        assert!(
+            delegate
+                .create_file_write(&dir.join("archive/new"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .remove(&dir.join("archive/Info.plist"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .rename(&dir.join("file"), &dir.join("archive/Info.plist"))
+                .await
+                .is_err()
+        );
+        assert_eq!(read_dir(dir.join("archive"))?.count(), 1);
+        assert_eq!(read_to_string(dir.join("archive/Info.plist"))?, "Finder's");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_rename_replaces_file_with_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("Snapshot/aa"))?;
+        write(dir.join("Snapshot/aa/new"), "new")?;
+        write(dir.join("aa"), "old file")?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
             .await?;
 
-        assert!(metadata(dir.join("aa"))?.is_dir());
-        assert!(!dir.join("aa").is_symlink());
         assert_eq!(read_to_string(dir.join("aa/new"))?, "new");
-        // The link is replaced, not followed.
-        assert_eq!(read_to_string(dir.join("target/old"))?, "old");
         Ok(())
     }
 
@@ -943,7 +1071,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         let result = delegate
             .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
@@ -995,7 +1123,7 @@ mod tests {
         let dir = &ws.device_dir;
         write(dir.join("file"), "data")?;
         write(ws.output.join("other"), "other")?;
-        let delegate = ProgressDelegate::new(|_| {}, dir);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
         let outside = [
             ws.output.join("new"),
             ws.output.join("other"),
@@ -1059,7 +1187,7 @@ mod tests {
         write(dir.join("src/Snapshot/x"), "x")?;
         create_dir_all(dir.join("dst"))?;
         symlink(&ws.finder, dir.join("dst/Snapshot"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
 
         assert!(
             delegate
@@ -1114,7 +1242,7 @@ mod tests {
     async fn test_delegate_works_inside_device_directory() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
-        let delegate = ProgressDelegate::new(|_| {}, &dir);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         // The device's directory itself may only be created.
         delegate.create_dir_all(&dir).await?;
@@ -1179,6 +1307,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_finalize_refuses_info_plist_linked_out_of_device_directory() -> anyhow::Result<()> {
+        let (temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let elsewhere = temp.path().join("idig-backups/local-info");
+        write(&elsewhere, "mine")?;
+        symlink("../local-info", device_dir.join("Info.plist"))?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(elsewhere)?, "mine");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_finalize_refuses_info_plist_linked_into_protected_directory() -> anyhow::Result<()> {
         let (_temp, device_dir, finder) = finalize_fixture()?;
         write_status(&device_dir, "finished")?;
@@ -1205,6 +1354,7 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
             },
             &env::temp_dir(),
+            None,
         );
 
         for _ in 0..10 {
@@ -1225,6 +1375,7 @@ mod tests {
                 }
             },
             &env::temp_dir(),
+            None,
         );
 
         delegate.on_progress(BackupProgress {
