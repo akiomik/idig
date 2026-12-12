@@ -483,8 +483,9 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 ///
 /// A change must also stay clear of Finder's backup directory: it may neither
 /// lie inside that directory nor hold it, because Finder's directory can be a
-/// link that leads into the device's directory. The same holds for that link
-/// itself.
+/// link that leads into the device's directory. Nor may it hold any entry on
+/// the way to Finder's directory, because any of them may be a link that lies
+/// in the device's directory.
 struct BackupArea {
     /// The device's directory, as idevice spells it
     device_dir: PathBuf,
@@ -568,28 +569,30 @@ impl BackupArea {
     }
 
     /// Fails if `path` lies inside Finder's backup directory or holds it, or
-    /// does either to the link that Finder's directory may be
+    /// holds any entry on the way to it, such as a link
     fn ensure_clear_of_finder(&self, path: &Path) -> io::Result<()> {
         let Some(root) = &self.protected_root else {
             return Ok(());
         };
-        // Where the link itself lies: its parent resolved, but not the link
-        let entry = match (root.parent(), root.file_name()) {
-            (Some(parent), Some(name)) => resolve_path(parent).join(name),
-            _ => root.clone(),
-        };
         // macOS resolves names to the way they are stored, so names that
         // differ only in case match once resolved.
         let resolved = resolve_path(path);
-        for protected in [resolve_path(root), entry] {
-            if resolved.starts_with(&protected) || protected.starts_with(&resolved) {
-                return Err(io::Error::other(format!(
-                    "Refusing to change {}: it would change Finder's backup directory ({}). \
-                     Choose another output directory so Finder's backups stay untouched.",
-                    path.display(),
-                    protected.display()
-                )));
-            }
+        let target = resolve_path(root);
+        // Where each entry on the way lies: its parent resolved, but not the
+        // entry itself, which may be a link
+        let mut entries = root.ancestors().filter_map(|ancestor| {
+            Some(resolve_path(ancestor.parent()?).join(ancestor.file_name()?))
+        });
+        if resolved.starts_with(&target)
+            || target.starts_with(&resolved)
+            || entries.any(|entry| entry.starts_with(&resolved))
+        {
+            return Err(io::Error::other(format!(
+                "Refusing to change {}: it would change Finder's backup directory ({}). \
+                 Choose another output directory so Finder's backups stay untouched.",
+                path.display(),
+                root.display()
+            )));
         }
         Ok(())
     }
@@ -1288,6 +1291,34 @@ mod tests {
         let created = delegate.create_dir_all(&other_case.join("Snapshot")).await;
 
         assert_eq!(created.is_ok(), same_dir);
+        Ok(())
+    }
+
+    /// Any directory on the way to Finder's directory may be a link that lies
+    /// in the device's directory, and must not be removed either
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_to_remove_links_on_the_way_to_finder_directory()
+    -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let external = temp.path().join("external");
+        create_dir_all(external.join("Backup"))?;
+        write(external.join("Backup/Info.plist"), "Finder's")?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(dir.join("Support"))?;
+        create_dir_all(dir.join("Staging"))?;
+        symlink(&external, dir.join("Support/MobileSync"))?;
+        let finder = dir.join("Support/MobileSync/Backup");
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
+
+        let moved = delegate
+            .rename(&dir.join("Staging"), &dir.join("Support"))
+            .await;
+        let removed = delegate.remove(&dir.join("Support")).await;
+
+        assert!(moved.is_err());
+        assert!(removed.is_err());
+        assert_eq!(read_to_string(finder.join("Info.plist"))?, "Finder's");
         Ok(())
     }
 
