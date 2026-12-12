@@ -4,8 +4,13 @@ use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process;
+
+/// How many temporary names to try before giving up on a file
+const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -93,7 +98,7 @@ impl PullService {
 
     /// Copies a single file, returning the number of bytes copied
     ///
-    /// The file is written next to its destination under a temporary name and
+    /// The file is written to a new temporary file next to its destination and
     /// moved into place only once it is complete.
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
@@ -107,7 +112,7 @@ impl PullService {
             })?;
         }
 
-        let partial = partial_path(&destination);
+        let partial = create_partial_file(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
             Ok(bytes) => fs::rename(&partial, &destination)
                 .map(|()| bytes)
@@ -115,7 +120,7 @@ impl PullService {
             Err(error) => Err(error),
         };
         if copied.is_err() {
-            // Best effort: a leftover partial file is visible but harmless.
+            // Best effort: this pull created the file, and a leftover is harmless.
             drop(fs::remove_file(&partial));
         }
         copied
@@ -231,11 +236,36 @@ fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
-/// Returns the temporary path a file is written to before it is moved to `destination`
-fn partial_path(destination: &Path) -> PathBuf {
+/// Creates an empty temporary file next to `destination` and returns its path
+///
+/// The file is created exclusively, so it never replaces an existing file,
+/// and only this pull writes to it.
+fn create_partial_file(destination: &Path) -> Result<PathBuf> {
+    let pid = process::id();
+    for attempt in 0..PARTIAL_NAME_ATTEMPTS {
+        let path = partial_path(destination, pid, attempt);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to create temporary file: {}", path.display())
+                });
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Failed to find a free temporary name next to {}",
+        destination.display()
+    ))
+}
+
+/// Returns a temporary path next to `destination`, unique to process `pid`
+/// and `attempt`
+fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(destination.file_name().unwrap_or_default());
-    name.push(".idig-partial");
+    name.push(format!(".{pid}-{attempt}.idig-partial"));
     destination.with_file_name(name)
 }
 
@@ -516,12 +546,10 @@ mod tests {
         assert_eq!(result.errors.len(), 2);
         output.child("Media/movie.mov").assert("old contents");
         output.child("Media/new.mov").assert(path::missing());
-        output
-            .child("Media/.movie.mov.idig-partial")
-            .assert(path::missing());
-        output
-            .child("Media/.new.mov.idig-partial")
-            .assert(path::missing());
+        assert_eq!(
+            partial_files(&output.path().join("Media"))?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -539,10 +567,50 @@ mod tests {
 
         assert_eq!(result.pulled_count, 1);
         output.child("Media/movie.mov").assert("new contents");
-        output
-            .child("Media/.movie.mov.idig-partial")
-            .assert(path::missing());
+        assert_eq!(
+            partial_files(&output.path().join("Media"))?,
+            Vec::<String>::new()
+        );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pull_leaves_existing_temporary_names_alone() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents")
+            .file("/Media/other.mov", "other")
+            .failing_read("/Media/other.mov");
+        let output = TempDir::new()?;
+        let taken = partial_path(&output.path().join("Media/movie.mov"), process::id(), 0);
+        let taken_other = partial_path(&output.path().join("Media/other.mov"), process::id(), 0);
+        for path in [&taken, &taken_other] {
+            fs::create_dir_all(output.path().join("Media"))?;
+            fs::write(path, "unrelated")?;
+        }
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        output.child("Media/movie.mov").assert("new contents");
+        assert_eq!(fs::read_to_string(&taken)?, "unrelated");
+        assert_eq!(fs::read_to_string(&taken_other)?, "unrelated");
+        assert_eq!(partial_files(&output.path().join("Media"))?.len(), 2);
+        Ok(())
+    }
+
+    /// Names of the temporary files left in `dir`
+    fn partial_files(dir: &Path) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".idig-partial") {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     #[tokio::test]
@@ -645,8 +713,8 @@ mod tests {
     #[test]
     fn test_partial_path() {
         assert_eq!(
-            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC")),
-            PathBuf::from("/tmp/out/DCIM/.IMG_0001.HEIC.idig-partial")
+            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
+            PathBuf::from("/tmp/out/DCIM/.IMG_0001.HEIC.42-3.idig-partial")
         );
     }
 

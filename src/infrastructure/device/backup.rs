@@ -48,15 +48,18 @@ const FINDER_BACKUP_ROOT: &str = "Library/Application Support/MobileSync/Backup"
 /// including through a symbolic link
 #[inline]
 pub fn ensure_outside_finder_backups(path: &Path) -> Result<()> {
-    dirs::home_dir().map_or(Ok(()), |home| {
-        ensure_outside(path, &home.join(FINDER_BACKUP_ROOT))
-    })
+    finder_backup_root().map_or(Ok(()), |root| ensure_outside(path, &root))
 }
 
-fn ensure_outside(output_root: &Path, protected_root: &Path) -> Result<()> {
-    let output = resolve_path(output_root);
+/// Finder's backup directory, if the home directory is known
+fn finder_backup_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(FINDER_BACKUP_ROOT))
+}
+
+fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
+    let resolved = resolve_path(path);
     let protected = resolve_path(protected_root);
-    if output.starts_with(&protected) {
+    if resolved.starts_with(&protected) {
         return Err(anyhow::anyhow!(
             "Refusing to write into Finder's backup directory ({}). \
              Choose another output directory so Finder's backups stay untouched.",
@@ -192,21 +195,45 @@ impl DeviceBackup {
                      (for example, from Finder). Try again after it finishes.",
                 )?;
 
-        let transferred = match prepare_backup_dir(&backup_dir).await {
-            Ok(()) => Self::transfer(provider, &device, output_root, on_progress).await,
-            Err(error) => Err(error),
-        };
+        let finished = Box::pin(Self::back_up(
+            provider,
+            &device,
+            output_root,
+            &backup_dir,
+            on_progress,
+        ))
+        .await;
+        // Keep the lock until the backup is checked and Info.plist is written,
+        // so that another backup of the device cannot change the directory first.
         // Best effort: closing the connection frees the lock even if this fails.
         drop(sync_lock.release().await);
-        transferred?;
-        ensure_snapshot_finished(&backup_dir)?;
-
-        let info = build_info_plist(&device, whole_seconds(SystemTime::now()));
-        let info_path = backup_dir.join("Info.plist");
-        plist::to_file_xml(&info_path, &info)
-            .with_context(|| format!("Failed to write {}", info_path.display()))?;
+        finished?;
 
         Ok(BackupSummary { device, backup_dir })
+    }
+
+    /// Transfers the backup into `backup_dir`, checks that the device finished
+    /// it, and writes `Info.plist`
+    async fn back_up<F>(
+        provider: &UsbmuxdProvider,
+        device: &BackupDevice,
+        output_root: &Path,
+        backup_dir: &Path,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: Fn(BackupProgressUpdate) + Send + Sync,
+    {
+        prepare_backup_dir(backup_dir).await?;
+        Self::transfer(provider, device, output_root, on_progress).await?;
+        ensure_snapshot_finished(backup_dir)?;
+
+        let info = build_info_plist(device, whole_seconds(SystemTime::now()));
+        let info_path = backup_dir.join("Info.plist");
+        // An existing Info.plist may be a link into Finder's directory.
+        ensure_outside_finder_backups(&info_path)?;
+        plist::to_file_xml(&info_path, &info)
+            .with_context(|| format!("Failed to write {}", info_path.display()))
     }
 
     /// Runs the mobilebackup2 exchange that copies the backup to the host
@@ -222,7 +249,7 @@ impl DeviceBackup {
         let mut client = MobileBackup2Client::connect(provider)
             .await
             .context("Failed to start the backup service on the device")?;
-        let delegate = ProgressDelegate::new(on_progress);
+        let delegate = ProgressDelegate::new(on_progress, finder_backup_root());
         // The backup future is large; keep it on the heap.
         let response =
             Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
@@ -363,20 +390,32 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
 /// throttled progress
 ///
 /// It copies directories itself, because [`FsBackupDelegate`] only creates the
-/// destination directory without copying its contents.
+/// destination directory without copying its contents. It also refuses every
+/// write that would land in `protected_root`, for example through a symbolic
+/// link inside the output directory.
 struct ProgressDelegate<F> {
     inner: FsBackupDelegate,
     on_progress: F,
     last_report: Mutex<Option<Instant>>,
+    protected_root: Option<PathBuf>,
 }
 
 impl<F> ProgressDelegate<F> {
-    const fn new(on_progress: F) -> Self {
+    const fn new(on_progress: F, protected_root: Option<PathBuf>) -> Self {
         Self {
             inner: FsBackupDelegate,
             on_progress,
             last_report: Mutex::new(None),
+            protected_root,
         }
+    }
+
+    /// Fails if writing to `path` would modify `protected_root`
+    fn ensure_writable(&self, path: &Path) -> Result<(), IdeviceError> {
+        self.protected_root.as_deref().map_or(Ok(()), |root| {
+            ensure_outside(path, root)
+                .map_err(|error| IdeviceError::InternalError(format!("{error:#}")))
+        })
     }
 }
 
@@ -401,15 +440,24 @@ where
         &'a self,
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
-        self.inner.create_file_write(path)
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.create_file_write(path).await
+        })
     }
 
     fn create_dir_all<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        self.inner.create_dir_all(path)
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.create_dir_all(path).await
+        })
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        self.inner.remove(path)
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.remove(path).await
+        })
     }
 
     fn rename<'a>(
@@ -417,11 +465,16 @@ where
         from: &'a Path,
         to: &'a Path,
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        self.inner.rename(from, to)
+        Box::pin(async move {
+            self.ensure_writable(from)?;
+            self.ensure_writable(to)?;
+            self.inner.rename(from, to).await
+        })
     }
 
     fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
+            self.ensure_writable(dst)?;
             copy_tree(src, dst)
                 .await
                 .map_err(|error| IdeviceError::InternalError(error.to_string()))
@@ -674,7 +727,7 @@ mod tests {
         write(src.join("a.txt"), "a")?;
         write(src.join("nested/deeper/b.txt"), "b")?;
         let dst = temp.path().join("dst");
-        let delegate = ProgressDelegate::new(|_| {});
+        let delegate = ProgressDelegate::new(|_| {}, None);
 
         delegate.copy(&src, &dst).await?;
         delegate
@@ -687,13 +740,75 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_writes_into_protected_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+        write(protected.join("Info.plist"), "Finder's")?;
+        let device_dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(&device_dir)?;
+        symlink(&protected, device_dir.join("Snapshot"))?;
+        symlink(
+            protected.join("Info.plist"),
+            device_dir.join("Manifest.plist"),
+        )?;
+        let delegate = ProgressDelegate::new(|_| {}, Some(protected.clone()));
+
+        assert!(
+            delegate
+                .create_file_write(&device_dir.join("Snapshot/new"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_file_write(&device_dir.join("Manifest.plist"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_dir_all(&device_dir.join("Snapshot/aa"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .remove(&device_dir.join("Snapshot/Info.plist"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .rename(&device_dir.join("a"), &device_dir.join("Snapshot/a"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .copy(&device_dir.join("a"), &device_dir.join("Snapshot/a"))
+                .await
+                .is_err()
+        );
+        assert_eq!(read_to_string(protected.join("Info.plist"))?, "Finder's");
+
+        delegate.create_dir_all(&device_dir.join("aa")).await?;
+        assert!(device_dir.join("aa").is_dir());
+        Ok(())
+    }
+
     #[test]
     fn test_progress_is_throttled() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let delegate = ProgressDelegate::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
+        let delegate = ProgressDelegate::new(
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+            None,
+        );
 
         for _ in 0..10 {
             delegate.on_progress(BackupProgress::default());
@@ -706,11 +821,14 @@ mod tests {
     fn test_progress_hides_unknown_percent() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let delegate = ProgressDelegate::new(move |update: BackupProgressUpdate| {
-            if let Ok(mut updates) = sink.lock() {
-                updates.push(update);
-            }
-        });
+        let delegate = ProgressDelegate::new(
+            move |update: BackupProgressUpdate| {
+                if let Ok(mut updates) = sink.lock() {
+                    updates.push(update);
+                }
+            },
+            None,
+        );
 
         delegate.on_progress(BackupProgress {
             overall_progress: -1.0,
