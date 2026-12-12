@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
+use unicode_normalization::UnicodeNormalization as _;
 
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
@@ -114,7 +115,7 @@ impl PullService {
         if let Some(parent) = destination.parent() {
             create_dirs_below(output_dir, parent)?;
         }
-        if let Some(earlier) = written.pulled_to(&destination)? {
+        if let Some(earlier) = written.pulled_to(&destination, path) {
             anyhow::bail!(
                 "{} already holds {earlier} from this pull; the names differ only in case \
                  or in Unicode form, which this volume does not distinguish",
@@ -128,8 +129,10 @@ impl PullService {
             // shares without file IDs, derive the inode from the name.
             Ok(bytes) => fs::rename(&partial, &destination)
                 .with_context(|| format!("Failed to move {} into place", destination.display()))
-                .and_then(|()| written.record(&destination, path))
-                .map(|()| bytes),
+                .map(|()| {
+                    written.record(&destination, path);
+                    bytes
+                }),
             Err(error) => Err(error),
         };
         if copied.is_err() {
@@ -299,36 +302,57 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 /// The local files written by one pull, by file identity, with the device
-/// path each came from
+/// paths written to each
+///
+/// The checks are best effort. A file whose attributes cannot be read is
+/// neither recorded nor checked, so it is copied as it was before these
+/// checks existed. A match also needs the device paths to differ only in case
+/// or Unicode form, because a file identity is not always unique: SMB shares
+/// without file IDs derive the inode from the names along the path.
 #[derive(Default)]
 struct WrittenFiles {
-    paths: HashMap<FileIdentity, String>,
+    paths: HashMap<FileIdentity, Vec<String>>,
 }
 
 impl WrittenFiles {
     /// Records that `local` now holds the device file `remote_path`
-    fn record(&mut self, local: &Path, remote_path: &str) -> Result<()> {
-        let metadata = fs::symlink_metadata(local)
-            .with_context(|| format!("Failed to check {}", local.display()))?;
-        self.paths
-            .insert(FileIdentity::of(&metadata), remote_path.to_owned());
-        Ok(())
-    }
-
-    /// Returns the device path of the file this pull already wrote to
-    /// `local`, if any
-    fn pulled_to(&self, local: &Path) -> Result<Option<&str>> {
-        match fs::symlink_metadata(local) {
-            Ok(metadata) => Ok(self
-                .paths
-                .get(&FileIdentity::of(&metadata))
-                .map(String::as_str)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to check {}", local.display()))
-            }
+    fn record(&mut self, local: &Path, remote_path: &str) {
+        if let Some(identity) = FileIdentity::of(local) {
+            self.insert(identity, remote_path);
         }
     }
+
+    fn insert(&mut self, identity: FileIdentity, remote_path: &str) {
+        self.paths
+            .entry(identity)
+            .or_default()
+            .push(remote_path.to_owned());
+    }
+
+    /// Returns the device path of a file this pull already wrote to `local`,
+    /// if `local` exists and that path differs from `remote_path` only in case
+    /// or Unicode form
+    fn pulled_to(&self, local: &Path, remote_path: &str) -> Option<&str> {
+        FileIdentity::of(local).and_then(|identity| self.earlier(identity, remote_path))
+    }
+
+    fn earlier(&self, identity: FileIdentity, remote_path: &str) -> Option<&str> {
+        self.paths
+            .get(&identity)?
+            .iter()
+            .map(String::as_str)
+            .find(|earlier| folded(earlier).eq(folded(remote_path)))
+    }
+}
+
+/// `name` with case and Unicode form removed, to compare names the way
+/// case-insensitive APFS and HFS+ volumes do
+///
+/// This is an approximation. Names that it keeps apart but the volume treats
+/// as one are not reported as collisions, so the later file replaces the
+/// earlier one, as it did before these checks existed.
+fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.nfd().flat_map(char::to_lowercase).nfd()
 }
 
 /// Identifies a local file independently of the name used to reach it
@@ -339,11 +363,14 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(metadata: &fs::Metadata) -> Self {
-        Self {
+    /// The identity of the file at `path`, or `None` if it does not exist or
+    /// its attributes cannot be read
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
-        }
+        })
     }
 }
 
@@ -561,6 +588,49 @@ mod tests {
         assert_eq!(result.pulled_count, 1);
         assert_eq!(result.total_bytes, 3);
         output.child("Downloads/report.pdf").assert("pdf");
+        Ok(())
+    }
+
+    /// Collision checks are best effort: a file whose attributes cannot be
+    /// read is still pulled, as it was before the checks existed
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_copes_with_unreadable_file_attributes() -> Result<()> {
+        use std::process::Command;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Downloads")
+            .file("/Downloads/report.pdf", "pdf");
+        let output = TempDir::new()?;
+        let downloads = output.child("Downloads");
+        downloads.create_dir_all()?;
+        // Files created in Downloads deny reading their attributes, even to
+        // their owner. Downloads itself stays readable.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(downloads.path())
+            .status()?;
+        assert!(denied.success());
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(
+                PullService::new()
+                    .pull(&mut file_system, "Downloads/report.pdf", output.path())
+                    .await,
+            );
+        }
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(output.path())
+            .status()?;
+        assert!(allowed.success());
+
+        for result in results {
+            let result = result?;
+            assert_eq!(result.errors, Vec::new());
+            assert_eq!(result.pulled_count, 1);
+        }
+        downloads.child("report.pdf").assert("pdf");
         Ok(())
     }
 
@@ -1016,5 +1086,68 @@ mod tests {
             output.child("Docs/Report.pdf").assert("upper");
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pull_never_silently_overwrites_unicode_variants() -> Result<()> {
+        let composed = "/Docs/\u{e9}.txt";
+        let decomposed = "/Docs/e\u{301}.txt";
+        let mut file_system = MockFileSystem::new()
+            .dir("/Docs")
+            .file(composed, "composed")
+            .file(decomposed, "decomposed");
+        let output = TempDir::new()?;
+        // Probed separately, so a wrong result cannot pick the branch that
+        // accepts it.
+        output.child("\u{e9}").touch()?;
+        let form_sensitive = fs::symlink_metadata(output.path().join("e\u{301}"))
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Docs", output.path())
+            .await?;
+
+        let entries = fs::read_dir(output.path().join("Docs"))?.count();
+        if form_sensitive {
+            assert_eq!(entries, 2);
+            assert_eq!(result.pulled_count, 2);
+            assert!(result.errors.is_empty());
+        } else {
+            // The device lists the decomposed name first, as it sorts first.
+            assert_eq!(entries, 1);
+            assert_eq!(result.pulled_count, 1);
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(failed, vec![composed]);
+            output.child("Docs/e\u{301}.txt").assert("decomposed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_written_files_match_only_names_that_differ_in_case_or_form() {
+        let photo = FileIdentity {
+            device: 1,
+            inode: 42,
+        };
+        let accented = FileIdentity {
+            device: 1,
+            inode: 43,
+        };
+        let mut written = WrittenFiles::default();
+        written.insert(photo, "/A/B/Photo.jpg");
+        written.insert(accented, "/\u{e9}.txt");
+
+        assert_eq!(
+            written.earlier(photo, "/a/b/PHOTO.JPG"),
+            Some("/A/B/Photo.jpg")
+        );
+        assert_eq!(
+            written.earlier(accented, "/E\u{301}.TXT"),
+            Some("/\u{e9}.txt")
+        );
+        // SMB shares without file IDs derive the inode from the names along
+        // the path, so these distinct files can share one.
+        assert_eq!(written.earlier(photo, "/B/A/Photo.jpg"), None);
+        assert_eq!(written.earlier(photo, "/A/B/Photo.jpeg"), None);
     }
 }

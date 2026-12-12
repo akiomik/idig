@@ -19,8 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   which could redirect writes outside it
   ([#123](https://github.com/akiomik/idig/pull/123)).
 - `device pull` reports a device file whose name differs from an earlier one
-  only in case, instead of overwriting the earlier file on a case-insensitive
-  volume and counting both as pulled
+  only in case or in Unicode form, instead of overwriting the earlier file on
+  a volume that does not tell such names apart and counting both as pulled
   ([#123](https://github.com/akiomik/idig/pull/123)).
 
 ## [0.3.0] - 2026-12-13

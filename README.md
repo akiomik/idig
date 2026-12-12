@@ -83,9 +83,10 @@ idig device ls
    `/Downloads`, `/Books`, and similar. Each file keeps its device path under
    the output directory, so the example below writes
    `pulled-files/DCIM/100APPLE/...`. idig does not follow symbolic links inside
-   the output directory. Two device files whose names differ only in case
-   cannot both be kept on a case-insensitive volume, the macOS default, so
-   idig keeps the first and reports the second as an error.
+   the output directory. Two device files whose names differ only in case, or
+   only in Unicode form (such as a composed and a decomposed `é`), cannot both
+   be kept on a volume that does not tell such names apart, as macOS volumes
+   by default do not. idig keeps the first and reports the second as an error.
 
 ```bash
 idig device pull /DCIM/100APPLE --output pulled-files
