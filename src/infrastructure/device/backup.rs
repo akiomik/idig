@@ -254,7 +254,8 @@ impl DeviceBackup {
             .await
             .context("Failed to start the backup service on the device")?;
         let delegate =
-            ProgressDelegate::new(on_progress, backup_dir, finder_backup_root().as_deref());
+            ProgressDelegate::new(on_progress, backup_dir, finder_backup_root().as_deref())
+                .with_context(|| format!("Failed to read {}", backup_dir.display()))?;
         // The backup future is large; keep it on the heap.
         let response =
             Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
@@ -319,7 +320,7 @@ fn finalize_backup(
 
     let info = build_info_plist(device, date);
     let info_path = backup_dir.join("Info.plist");
-    BackupArea::new(backup_dir, protected_root).ensure_changeable(&info_path)?;
+    BackupArea::new(backup_dir, protected_root)?.ensure_changeable(&info_path)?;
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }
@@ -473,23 +474,39 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 /// uses paths in the device's directory, so only a misbehaving device asks for
 /// others.
 ///
+/// The device's directory may itself be a link, for example to another
+/// volume. It is recognized by the identity of that entry, so a name that
+/// differs only in case still matches on a case-insensitive volume, while a
+/// path that reaches the link's target some other way does not. It must also
+/// lead where it did when the area was created, so that nothing can make it
+/// lead elsewhere during the backup.
+///
 /// A change must also stay clear of Finder's backup directory: it may neither
 /// lie inside that directory nor hold it, because Finder's directory can be a
-/// link that leads into the device's directory.
+/// link that leads into the device's directory. The same holds for that link
+/// itself.
 struct BackupArea {
     /// The device's directory, as idevice spells it
     device_dir: PathBuf,
+    /// The entry of the device's directory, which may be a link
+    device_entry: (u64, u64),
+    /// Where the device's directory leads
+    device_target: (u64, u64),
     /// Finder's backup directory, looked up again for every change because
     /// it may be a link to a directory that the backup creates
     protected_root: Option<PathBuf>,
 }
 
 impl BackupArea {
-    fn new(device_dir: &Path, protected_root: Option<&Path>) -> Self {
-        Self {
+    /// # Errors
+    /// Returns an error if the device's directory cannot be read
+    fn new(device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
+        Ok(Self {
             device_dir: device_dir.to_path_buf(),
+            device_entry: identity(&std_fs::symlink_metadata(device_dir)?),
+            device_target: identity(&std_fs::metadata(device_dir)?),
             protected_root: protected_root.map(Path::to_path_buf),
-        }
+        })
     }
 
     /// Fails unless the device may change `path`, which must lie strictly
@@ -505,47 +522,43 @@ impl BackupArea {
     }
 
     /// Walks up from `path` to the device's directory
-    ///
-    /// The device's directory is recognized by its name, because it may
-    /// itself be a link, for example to another volume. Below it, file
-    /// identities are compared, so that a name that differs only in case
-    /// still matches on a case-insensitive volume.
     fn check(&self, path: &Path, allow_device_dir: bool) -> io::Result<()> {
         let refuse =
             |why: String| io::Error::other(format!("Refusing to change {}: {why}", path.display()));
-        let device_dir = identity(&std_fs::metadata(&self.device_dir)?);
         for (depth, ancestor) in path.ancestors().enumerate() {
             if ancestor.as_os_str().is_empty() {
                 break;
             }
-            let is_device_dir = if ancestor == self.device_dir {
-                true
-            } else {
-                let entry = match std_fs::symlink_metadata(ancestor) {
-                    Ok(entry) => entry,
-                    // Not created yet, so nothing that a backup cannot hold
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let file_type = entry.file_type();
-                if !file_type.is_file() && !file_type.is_dir() {
-                    let kind = if file_type.is_symlink() {
-                        "a symbolic link"
-                    } else {
-                        "neither a regular file nor a directory"
-                    };
+            let entry = match std_fs::symlink_metadata(ancestor) {
+                Ok(entry) => entry,
+                // Not created yet, so nothing that a backup cannot hold
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if identity(&entry) == self.device_entry {
+                if identity(&std_fs::metadata(ancestor)?) != self.device_target {
                     return Err(refuse(format!(
-                        "{} is {kind}, which a backup never holds",
-                        ancestor.display()
+                        "the device's backup directory ({}) no longer leads where it did \
+                         when the backup started",
+                        self.device_dir.display()
                     )));
                 }
-                identity(&entry) == device_dir
-            };
-            if is_device_dir {
                 if depth == 0 && !allow_device_dir {
                     return Err(refuse("it is the device's backup directory".to_owned()));
                 }
                 return self.ensure_clear_of_finder(path);
+            }
+            let file_type = entry.file_type();
+            if !file_type.is_file() && !file_type.is_dir() {
+                let kind = if file_type.is_symlink() {
+                    "a symbolic link"
+                } else {
+                    "neither a regular file nor a directory"
+                };
+                return Err(refuse(format!(
+                    "{} is {kind}, which a backup never holds",
+                    ancestor.display()
+                )));
             }
         }
         Err(refuse(format!(
@@ -554,22 +567,29 @@ impl BackupArea {
         )))
     }
 
-    /// Fails if `path` lies inside Finder's backup directory or holds it
+    /// Fails if `path` lies inside Finder's backup directory or holds it, or
+    /// does either to the link that Finder's directory may be
     fn ensure_clear_of_finder(&self, path: &Path) -> io::Result<()> {
         let Some(root) = &self.protected_root else {
             return Ok(());
         };
+        // Where the link itself lies: its parent resolved, but not the link
+        let entry = match (root.parent(), root.file_name()) {
+            (Some(parent), Some(name)) => resolve_path(parent).join(name),
+            _ => root.clone(),
+        };
         // macOS resolves names to the way they are stored, so names that
         // differ only in case match once resolved.
-        let root = resolve_path(root);
         let resolved = resolve_path(path);
-        if resolved.starts_with(&root) || root.starts_with(&resolved) {
-            return Err(io::Error::other(format!(
-                "Refusing to change {}: it would change Finder's backup directory ({}). \
-                 Choose another output directory so Finder's backups stay untouched.",
-                path.display(),
-                root.display()
-            )));
+        for protected in [resolve_path(root), entry] {
+            if resolved.starts_with(&protected) || protected.starts_with(&resolved) {
+                return Err(io::Error::other(format!(
+                    "Refusing to change {}: it would change Finder's backup directory ({}). \
+                     Choose another output directory so Finder's backups stay untouched.",
+                    path.display(),
+                    protected.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -593,13 +613,15 @@ struct ProgressDelegate<F> {
 }
 
 impl<F> ProgressDelegate<F> {
-    fn new(on_progress: F, device_dir: &Path, protected_root: Option<&Path>) -> Self {
-        Self {
+    /// # Errors
+    /// Returns an error if the device's directory cannot be read
+    fn new(on_progress: F, device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
+        Ok(Self {
             inner: FsBackupDelegate,
             on_progress,
             last_report: Mutex::new(None),
-            area: BackupArea::new(device_dir, protected_root),
-        }
+            area: BackupArea::new(device_dir, protected_root)?,
+        })
     }
 }
 
@@ -931,7 +953,7 @@ mod tests {
         write(src.join("a.txt"), "a")?;
         write(src.join("nested/deeper/b.txt"), "b")?;
         let dst = temp.path().join("dst");
-        let delegate = ProgressDelegate::new(|_| {}, temp.path(), None);
+        let delegate = ProgressDelegate::new(|_| {}, temp.path(), None)?;
 
         delegate.copy(&src, &dst).await?;
         delegate
@@ -952,7 +974,7 @@ mod tests {
         write(dir.join("Snapshot/aa/new"), "new")?;
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
@@ -970,7 +992,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa/inner"))?;
         write(dir.join("aa/inner/file"), "kept")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         // Onto its own parent, and onto itself
         drop(
@@ -997,7 +1019,7 @@ mod tests {
         create_dir_all(dir.join("aa/sub/inner"))?;
         write(dir.join("aa/sub/inner/file"), "kept")?;
         symlink(dir.join("aa/sub"), dir.join("link"))?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         // `link/inner` is `aa/sub/inner`, so removing `aa` would remove it.
         drop(
@@ -1025,7 +1047,7 @@ mod tests {
         symlink(dir.join("target"), dir.join("link"))?;
         // Outside the device's directory, leading into it
         symlink(dir.join("target"), ws.output.join("shortcut"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         for link in [dir.join("link"), ws.output.join("shortcut")] {
             let shown = link.display();
@@ -1059,7 +1081,7 @@ mod tests {
         create_dir_all(temp.path().join("idig-backups"))?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         symlink(&elsewhere, &dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         delegate.create_dir_all(&dir.join("Snapshot")).await?;
         drop(
@@ -1084,7 +1106,7 @@ mod tests {
         let dir = &ws.device_dir;
         let other_case = ws.output.join("00008140-001234567890801e");
         let same_dir = metadata(&other_case).is_ok();
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         let result = delegate.create_dir_all(&other_case.join("Snapshot")).await;
 
@@ -1104,7 +1126,7 @@ mod tests {
         // Relative links to a path that does not exist
         symlink("../dangling-file", dir.join("dangling"))?;
         symlink("../dangling-dir", dir.join("dangling-dir"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         // The device removes an upload's destination, then writes it.
         drop(delegate.remove(&dir.join("upload")).await);
@@ -1148,7 +1170,7 @@ mod tests {
             .arg(&link)
             .status()?;
         assert!(denied.success());
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         let result = delegate.create_file_write(&link.join("new")).await;
         let allowed = Command::new("chmod")
@@ -1171,7 +1193,7 @@ mod tests {
         let dir = &ws.device_dir;
         write(dir.join("Manifest.db"), "manifest")?;
         symlink(dir, dir.join("shortcut"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         let removed = delegate.remove(&dir.join("shortcut/Manifest.db")).await;
         let written = delegate
@@ -1185,35 +1207,114 @@ mod tests {
     }
 
     /// A move cannot make the device's directory lead elsewhere when it leads
-    /// through a link inside itself: replacing a directory removes it first,
-    /// and then the device's directory leads nowhere
+    /// through a link inside itself, whichever path the move uses
     #[cfg(unix)]
     #[tokio::test]
     async fn test_delegate_never_redirects_device_directory() -> anyhow::Result<()> {
+        for through_device_dir in [true, false] {
+            let temp = assert_fs::TempDir::new()?;
+            let output = temp.path().join("idig-backups");
+            let primary = output.join("primary");
+            let secondary = temp.path().join("secondary");
+            create_dir_all(primary.join("slot"))?;
+            create_dir_all(primary.join("staging"))?;
+            create_dir_all(&secondary)?;
+            // The device's directory leads to `primary` through `slot/current`.
+            symlink(&primary, primary.join("slot/current"))?;
+            symlink(&secondary, primary.join("staging/current"))?;
+            let dir = output.join("00008140-001234567890801E");
+            symlink(primary.join("slot/current"), &dir)?;
+            let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+            // Replacing `slot` with `staging` would make the device's
+            // directory lead to `secondary`. Through the device's directory,
+            // the move removes the link it leads through and then fails.
+            let parent = if through_device_dir { &dir } else { &primary };
+            let moved = delegate
+                .rename(&parent.join("staging"), &parent.join("slot"))
+                .await;
+            drop(delegate.create_dir_all(&dir.join("new")).await);
+
+            assert!(
+                moved.is_err(),
+                "through the device's directory: {through_device_dir}"
+            );
+            assert_eq!(read_dir(&secondary)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    /// The device's directory must lead where it did when the backup started
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_device_directory_that_leads_elsewhere() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let primary = temp.path().join("primary");
         let secondary = temp.path().join("secondary");
-        create_dir_all(primary.join("slot"))?;
-        create_dir_all(primary.join("staging"))?;
+        create_dir_all(&primary)?;
         create_dir_all(&secondary)?;
-        // The device's directory leads to `primary` through `slot/current`.
-        symlink(&primary, primary.join("slot/current"))?;
-        symlink(&secondary, primary.join("staging/current"))?;
+        let hop = temp.path().join("hop");
+        symlink(&primary, &hop)?;
         create_dir_all(temp.path().join("idig-backups"))?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
-        symlink(primary.join("slot/current"), &dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        symlink(&hop, &dir)?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        // Something else changes where the device's directory leads.
+        remove_file(&hop)?;
+        symlink(&secondary, &hop)?;
 
-        // Replacing `slot` with `staging` would make the device's directory
-        // lead to `secondary`.
+        let created = delegate.create_dir_all(&dir.join("new")).await;
+
+        assert!(created.is_err());
+        assert_eq!(read_dir(&secondary)?.count(), 0);
+        Ok(())
+    }
+
+    /// A name that differs from the device's directory only in case reaches
+    /// it on a case-insensitive volume, also when that directory is a link
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_matches_linked_device_directory_in_any_case() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let elsewhere = temp.path().join("external/00008140-001234567890801E");
+        create_dir_all(&elsewhere)?;
+        create_dir_all(temp.path().join("idig-backups"))?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        symlink(&elsewhere, &dir)?;
+        let other_case = temp.path().join("idig-backups/00008140-001234567890801e");
+        let same_dir = symlink_metadata(&other_case).is_ok();
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+        let created = delegate.create_dir_all(&other_case.join("Snapshot")).await;
+
+        assert_eq!(created.is_ok(), same_dir);
+        Ok(())
+    }
+
+    /// Finder's directory may be a link that lies in the device's directory.
+    /// Neither that link nor where it leads may change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_to_remove_link_to_finder_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let external = temp.path().join("external");
+        create_dir_all(&external)?;
+        write(external.join("Info.plist"), "Finder's")?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(dir.join("MobileSync"))?;
+        create_dir_all(dir.join("Staging"))?;
+        let finder = dir.join("MobileSync/Backup");
+        symlink(&external, &finder)?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
+
         let moved = delegate
-            .rename(&dir.join("staging"), &dir.join("slot"))
+            .rename(&dir.join("Staging"), &dir.join("MobileSync"))
             .await;
-        let written = delegate.create_file_write(&dir.join("file")).await;
+        let removed = delegate.remove(&dir.join("MobileSync")).await;
 
         assert!(moved.is_err());
-        assert!(written.is_err());
-        assert_eq!(read_dir(&secondary)?.count(), 0);
+        assert!(removed.is_err());
+        assert!(symlink_metadata(&finder)?.file_type().is_symlink());
         Ok(())
     }
 
@@ -1229,7 +1330,7 @@ mod tests {
         write(dir.join("data/file"), "data")?;
         let made = Command::new("mkfifo").arg(dir.join("pipe")).status()?;
         assert!(made.success());
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         let moved = delegate.rename(&dir.join("pipe"), &dir.join("data")).await;
         let removed = delegate.remove(&dir.join("pipe")).await;
@@ -1251,7 +1352,7 @@ mod tests {
         create_dir_all(temp.path().join("MobileSync"))?;
         let finder = temp.path().join("MobileSync/Backup");
         symlink(dir.join("archive"), &finder)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
 
         delegate.create_dir_all(&dir.join("archive")).await?;
         let written = delegate.create_file_write(&dir.join("archive/file")).await;
@@ -1273,7 +1374,7 @@ mod tests {
         let finder = temp.path().join("MobileSync/Backup");
         symlink(dir.join("archive"), &finder)?;
         let same_dir = metadata(dir.join("ARCHIVE")).is_ok();
-        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
 
         let created = delegate.create_dir_all(&dir.join("ARCHIVE/new")).await;
 
@@ -1294,7 +1395,7 @@ mod tests {
         create_dir_all(temp.path().join("MobileSync"))?;
         let finder = temp.path().join("MobileSync/Backup");
         symlink(dir.join("archive/finder"), &finder)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
 
         assert!(
             delegate
@@ -1324,7 +1425,7 @@ mod tests {
         create_dir_all(temp.path().join("MobileSync"))?;
         let finder = temp.path().join("MobileSync/Backup");
         symlink(dir.join("archive"), &finder)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder))?;
 
         assert!(
             delegate
@@ -1356,7 +1457,7 @@ mod tests {
         create_dir_all(dir.join("Snapshot/aa"))?;
         write(dir.join("Snapshot/aa/new"), "new")?;
         write(dir.join("aa"), "old file")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
@@ -1372,7 +1473,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         let result = delegate
             .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
@@ -1444,7 +1545,7 @@ mod tests {
         let dir = &ws.device_dir;
         write(dir.join("file"), "data")?;
         write(ws.output.join("other"), "other")?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
         let outside = [
             ws.output.join("new"),
             ws.output.join("other"),
@@ -1508,7 +1609,7 @@ mod tests {
         write(dir.join("src/Snapshot/x"), "x")?;
         create_dir_all(dir.join("dst"))?;
         symlink(&ws.finder, dir.join("dst/Snapshot"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
 
         assert!(
             delegate
@@ -1565,7 +1666,7 @@ mod tests {
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         // The backup creates the device's directory before the device starts.
         create_dir_all(&dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
 
         // The device's directory itself may only be created.
         delegate.create_dir_all(&dir).await?;
@@ -1684,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn test_progress_is_throttled() {
+    fn test_progress_is_throttled() -> anyhow::Result<()> {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let delegate = ProgressDelegate::new(
@@ -1693,17 +1794,18 @@ mod tests {
             },
             &env::temp_dir(),
             None,
-        );
+        )?;
 
         for _ in 0..10 {
             delegate.on_progress(BackupProgress::default());
         }
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
-    fn test_progress_hides_unknown_percent() {
+    fn test_progress_hides_unknown_percent() -> anyhow::Result<()> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let delegate = ProgressDelegate::new(
@@ -1714,7 +1816,7 @@ mod tests {
             },
             &env::temp_dir(),
             None,
-        );
+        )?;
 
         delegate.on_progress(BackupProgress {
             overall_progress: -1.0,
@@ -1730,5 +1832,6 @@ mod tests {
                 bytes_transferred: 42,
             }]
         );
+        Ok(())
     }
 }
