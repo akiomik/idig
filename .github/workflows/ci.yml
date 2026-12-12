@@ -22,6 +22,60 @@ jobs:
           CLICOLOR_FORCE: true
           TZ: 'Asia/Tokyo'
 
+  # idig only supports macOS. Its volumes do not tell apart names that differ
+  # only in case or Unicode form, and some tests only run there.
+  test-macos:
+    name: Test Suite (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - name: Run tests
+        run: cargo test --all-features --workspace
+        env:
+          CLICOLOR_FORCE: true
+          TZ: 'Asia/Tokyo'
+
+  # Mutates the code a pull request changes and fails if the tests still
+  # pass, which shows the change is not really tested. Settings are in
+  # .cargo/mutants.toml.
+  mutants:
+    name: Mutation Testing
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2.90.12
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Mutate the changed code
+        run: |
+          git diff "origin/${BASE_REF}...HEAD" > pr.diff
+          cargo mutants --in-place --in-diff pr.diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          TZ: 'Asia/Tokyo'
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mutants.out
+          path: mutants.out
+          if-no-files-found: ignore
+          retention-days: 7
+
   rustfmt:
     name: Rustfmt
     runs-on: ubuntu-latest

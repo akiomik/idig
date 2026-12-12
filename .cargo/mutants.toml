@@ -1,0 +1,17 @@
+# Settings for cargo-mutants, run on pull requests by ci.yml.
+# https://mutants.rs/
+
+exclude_globs = [
+    # Only runs against a connected device, which CI does not have (#128)
+    "src/infrastructure/device/afc_file_system.rs",
+    "src/infrastructure/device/device_repository_impl.rs",
+    "src/infrastructure/device/sync_lock.rs",
+    # Wires the commands together; end-to-end tests are to cover it (#129)
+    "src/main.rs",
+]
+
+exclude_re = [
+    # The parts of other files that talk to a connected device
+    "replace DeviceBackup::(run|back_up|transfer) ",
+    "replace (connected_devices|provider_for) ",
+]
