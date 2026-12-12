@@ -124,13 +124,11 @@ impl PullService {
 
         let partial = create_partial_file(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
-            Ok(bytes) => written
-                .record(&partial, path)
-                .and_then(|()| {
-                    fs::rename(&partial, &destination).with_context(|| {
-                        format!("Failed to move {} into place", destination.display())
-                    })
-                })
+            // Recorded under its final name: some file systems, such as SMB
+            // shares without file IDs, derive the inode from the name.
+            Ok(bytes) => fs::rename(&partial, &destination)
+                .with_context(|| format!("Failed to move {} into place", destination.display()))
+                .and_then(|()| written.record(&destination, path))
                 .map(|()| bytes),
             Err(error) => Err(error),
         };
@@ -262,22 +260,40 @@ fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
     for component in relative.components() {
         current.push(component);
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => anyhow::bail!(
-                "Refusing to follow a symbolic link in the output directory: {}",
-                current.display()
-            ),
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => anyhow::bail!("Not a directory: {}", current.display()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&current).with_context(|| {
-                    format!("Failed to create directory: {}", current.display())
-                })?;
-            }
+            Ok(metadata) => ensure_real_dir(&current, &metadata)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
+                Ok(()) => {}
+                // Another pull into the same output created it in the meantime.
+                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&current)
+                        .with_context(|| format!("Failed to check {}", current.display()))?;
+                    ensure_real_dir(&current, &metadata)?;
+                }
+                Err(create_error) => {
+                    return Err(create_error).with_context(|| {
+                        format!("Failed to create directory: {}", current.display())
+                    });
+                }
+            },
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("Failed to check {}", current.display()));
             }
         }
+    }
+    Ok(())
+}
+
+/// Fails unless `metadata`, read without following links, is a directory's
+fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to follow a symbolic link in the output directory: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("Not a directory: {}", path.display());
     }
     Ok(())
 }
@@ -933,6 +949,39 @@ mod tests {
         Ok(())
     }
 
+    /// Two pulls into the same output may create the same new directory at
+    /// once; neither may fail because the other got there first
+    #[test]
+    fn test_create_dirs_below_tolerates_a_concurrent_creator() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        let output = TempDir::new()?;
+        for round in 0..200 {
+            let dir = output.path().join(format!("round-{round}/DCIM/100APPLE"));
+            let barrier = Arc::new(Barrier::new(2));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (output, dir, barrier) = (
+                        output.path().to_path_buf(),
+                        dir.clone(),
+                        Arc::clone(&barrier),
+                    );
+                    thread::spawn(move || {
+                        barrier.wait();
+                        create_dirs_below(&output, &dir).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let created = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker panicked"))?;
+                assert_eq!(created, Ok(()), "round {round}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_pull_never_silently_overwrites_case_variants() -> Result<()> {
         let mut file_system = MockFileSystem::new()
@@ -940,13 +989,18 @@ mod tests {
             .file("/Docs/Report.pdf", "upper")
             .file("/Docs/report.pdf", "lower");
         let output = TempDir::new()?;
+        // Probed separately, so a wrong result cannot pick the branch that
+        // accepts it.
+        output.child("case-probe").touch()?;
+        let case_sensitive = fs::symlink_metadata(output.path().join("CASE-PROBE"))
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
 
         let result = PullService::new()
             .pull(&mut file_system, "/Docs", output.path())
             .await?;
 
         let entries = fs::read_dir(output.path().join("Docs"))?.count();
-        if entries == 2 {
+        if case_sensitive {
             // Case-sensitive volume: both files are kept.
             assert_eq!(result.pulled_count, 2);
             assert!(result.errors.is_empty());
