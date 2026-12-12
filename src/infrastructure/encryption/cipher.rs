@@ -7,6 +7,7 @@
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecryptMut as _, KeyIvInit as _};
 use anyhow::{Context as _, Result, bail};
+use secrecy::ExposeSecret as _;
 use std::io::{Read, Write};
 
 use super::keybag::Key;
@@ -47,7 +48,7 @@ pub fn decrypt(
     }
 
     let mut decryptor = Decryptor::new(
-        GenericArray::from_slice(key.as_ref()),
+        GenericArray::from_slice(key.expose_secret()),
         &GenericArray::default(),
     );
     let mut buffer = vec![0; CHUNK_LEN];
@@ -83,8 +84,8 @@ pub fn decrypt(
 pub(super) mod tests {
     use super::*;
     use aes::cipher::BlockEncryptMut as _;
+    use secrecy::SecretBox;
     use std::iter;
-    use zeroize::Zeroizing;
 
     /// Encrypts `plaintext` the way a backup does, with PKCS #7 padding
     pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
@@ -107,7 +108,7 @@ pub(super) mod tests {
         decrypt(
             &mut &ciphertext[..],
             &mut output,
-            &Zeroizing::new(*key),
+            &SecretBox::new(Box::new(*key)),
             u64::try_from(ciphertext.len())?,
             plaintext_len,
         )?;
@@ -160,7 +161,7 @@ pub(super) mod tests {
         let result = decrypt(
             &mut &ciphertext[..],
             &mut output,
-            &Zeroizing::new([7; 32]),
+            &SecretBox::new(Box::new([7; 32])),
             32,
             20,
         );

@@ -13,12 +13,12 @@ use idig::{
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
+use secrecy::SecretString;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
-use zeroize::Zeroizing;
 
 /// Environment variable that supplies the password of an encrypted backup
 /// instead of a prompt
@@ -211,7 +211,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         // would leave it off if idig exited from the handler.
         remove_decrypted_manifests_on_signal()?;
         eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
-        let encrypted = EncryptedBackup::unlock(&backup_path, password.as_bytes())?;
+        let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
         let db_url = format!("sqlite://{}", manifest.path().display());
         let db = DatabaseConnection::new(&db_url).await?;
@@ -258,12 +258,12 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
 
 /// Reads the password of an encrypted backup from `IDIG_BACKUP_PASSWORD`, or
 /// asks for it on the terminal without echoing it
-fn read_password() -> Result<Zeroizing<String>> {
+fn read_password() -> Result<SecretString> {
     if let Ok(password) = env::var(PASSWORD_VARIABLE) {
-        return Ok(Zeroizing::new(password));
+        return Ok(SecretString::from(password));
     }
     rpassword::prompt_password("Password for the encrypted backup: ")
-        .map(Zeroizing::new)
+        .map(SecretString::from)
         .map_err(|error| {
             anyhow::anyhow!(
                 "Failed to read the backup password ({error}). Run idig in a terminal, \

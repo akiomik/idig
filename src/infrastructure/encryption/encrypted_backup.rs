@@ -2,6 +2,7 @@
 
 use anyhow::{Context as _, Result, bail};
 use plist::Value;
+use secrecy::SecretString;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter};
@@ -55,7 +56,7 @@ impl EncryptedBackup {
     /// Returns an error if Manifest.plist cannot be read or lacks the keys, or
     /// the password is wrong
     #[inline]
-    pub fn unlock(backup_dir: &Path, password: &[u8]) -> Result<Self> {
+    pub fn unlock(backup_dir: &Path, password: &SecretString) -> Result<Self> {
         let manifest_path = backup_dir.join("Manifest.plist");
         let manifest = Value::from_file(&manifest_path)
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
@@ -264,7 +265,7 @@ fn remove_database_files(path: &Path) {
 mod tests {
     use super::super::cipher::tests::encrypt;
     use super::super::file_key::tests::archive;
-    use super::super::keybag::tests::{PASSWORD, keybag_bytes, wrap};
+    use super::super::keybag::tests::{PASSWORD, keybag_bytes, secret, wrap};
     use super::*;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
     use plist::Dictionary;
@@ -327,7 +328,7 @@ mod tests {
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &manifest_db, id, b"secret contents")?;
 
-        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let manifest = backup.decrypt_manifest()?;
         let file = backup_file(id, metadata)?;
         let destination = temp.path().join("out.txt");
@@ -346,7 +347,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         write_backup(temp.path(), &[0; 1024], id, b"x")?;
-        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
 
         let manifest = backup.decrypt_manifest()?;
         let path = manifest.path().to_path_buf();
@@ -395,7 +396,7 @@ mod tests {
         fs::create_dir_all(&backup_dir)?;
         write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;
 
-        let backup = EncryptedBackup::unlock(&backup_dir, PASSWORD)?;
+        let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
         let manifest = backup.decrypt_manifest()?;
         let db =
             DatabaseConnection::new(&format!("sqlite://{}", manifest.path().display())).await?;
@@ -462,7 +463,7 @@ mod tests {
             b"x",
         )?;
 
-        let error = EncryptedBackup::unlock(temp.path(), b"wrong")
+        let error = EncryptedBackup::unlock(temp.path(), &secret("wrong"))
             .err()
             .context("unlocked")?;
 
@@ -475,7 +476,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         write_backup(temp.path(), &[0; 1024], id, b"x")?;
-        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, archive(None, 1)?)?;
 
         assert!(backup.write_file(&file, &temp.path().join("out")).is_err());

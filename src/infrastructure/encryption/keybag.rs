@@ -9,9 +9,9 @@ use aes::cipher::generic_array::GenericArray;
 use aes_kw::KekAes256;
 use anyhow::{Context as _, Result, bail};
 use ring::pbkdf2;
+use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox, SecretString};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use zeroize::Zeroizing;
 
 /// Length of the AES-256 keys in a backup
 pub const KEY_LEN: usize = 32;
@@ -25,8 +25,14 @@ const WRAP_PASSCODE: u32 = 2;
 /// `KTYP` of class keys that are AES keys
 const KEY_TYPE_AES: u32 = 0;
 
-/// An AES-256 key that is cleared from memory when dropped
-pub type Key = Zeroizing<[u8; KEY_LEN]>;
+/// An AES-256 key that is cleared from memory when dropped and hidden from
+/// `Debug` output
+pub type Key = SecretBox<[u8; KEY_LEN]>;
+
+/// Returns a new all-zero key to fill in
+fn new_key() -> Key {
+    SecretBox::new(Box::new([0; KEY_LEN]))
+}
 
 /// A backup keybag whose class keys are still wrapped
 #[derive(Debug)]
@@ -103,24 +109,25 @@ impl Keybag {
     /// Returns an error if the password is wrong or the keybag has no class
     /// keys that a password unlocks
     #[inline]
-    pub fn unlock(&self, password: &[u8]) -> Result<UnlockedKeybag> {
-        let mut password_key: Key = Zeroizing::new([0; KEY_LEN]);
+    pub fn unlock(&self, password: &SecretString) -> Result<UnlockedKeybag> {
+        let password = password.expose_secret().as_bytes();
+        let mut password_key = new_key();
         match &self.first_step {
             Some((salt, iterations)) => {
-                let mut first: Key = Zeroizing::new([0; KEY_LEN]);
+                let mut first = new_key();
                 pbkdf2::derive(
                     pbkdf2::PBKDF2_HMAC_SHA256,
                     *iterations,
                     salt,
                     password,
-                    first.as_mut(),
+                    first.expose_secret_mut(),
                 );
                 pbkdf2::derive(
                     pbkdf2::PBKDF2_HMAC_SHA1,
                     self.iterations,
                     &self.salt,
-                    first.as_ref(),
-                    password_key.as_mut(),
+                    first.expose_secret(),
+                    password_key.expose_secret_mut(),
                 );
             }
             None => pbkdf2::derive(
@@ -128,7 +135,7 @@ impl Keybag {
                 self.iterations,
                 &self.salt,
                 password,
-                password_key.as_mut(),
+                password_key.expose_secret_mut(),
             ),
         }
 
@@ -202,9 +209,9 @@ fn unwrap(key_encryption_key: &Key, wrapped: &[u8]) -> Result<Key> {
             wrapped.len()
         );
     }
-    let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key.as_ref()));
-    let mut key: Key = Zeroizing::new([0; KEY_LEN]);
-    kek.unwrap(wrapped, key.as_mut())
+    let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key.expose_secret()));
+    let mut key = new_key();
+    kek.unwrap(wrapped, key.expose_secret_mut())
         .map_err(|_| anyhow::anyhow!("The key failed its integrity check"))?;
     Ok(key)
 }
@@ -262,7 +269,12 @@ fn read_count(tag: [u8; 4], value: &[u8]) -> Result<NonZeroU32> {
 pub(super) mod tests {
     use super::*;
 
-    pub const PASSWORD: &[u8] = b"correct horse";
+    pub const PASSWORD: &str = "correct horse";
+
+    /// `text` as a password
+    pub fn secret(text: &str) -> SecretString {
+        SecretString::from(text)
+    }
 
     /// Wraps `key` with `key_encryption_key` (RFC 3394)
     pub fn wrap(key_encryption_key: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
@@ -289,7 +301,7 @@ pub(super) mod tests {
                 pbkdf2::PBKDF2_HMAC_SHA256,
                 NonZeroU32::MIN.saturating_add(2),
                 b"first salt",
-                PASSWORD,
+                PASSWORD.as_bytes(),
                 &mut first,
             );
             pbkdf2::derive(
@@ -304,7 +316,7 @@ pub(super) mod tests {
                 pbkdf2::PBKDF2_HMAC_SHA1,
                 NonZeroU32::MIN.saturating_add(1),
                 b"salt",
-                PASSWORD,
+                PASSWORD.as_bytes(),
                 &mut key,
             );
         }
@@ -343,11 +355,11 @@ pub(super) mod tests {
     fn test_unlock_with_both_derivation_steps() -> Result<()> {
         let keybag = Keybag::parse(&keybag_bytes(true, &[1, 3])?)?;
 
-        let unlocked = keybag.unlock(PASSWORD)?;
+        let unlocked = keybag.unlock(&secret(PASSWORD))?;
 
         let file_key = [7; KEY_LEN];
         let wrapped = wrap(&[3; KEY_LEN], &file_key)?;
-        assert_eq!(*unlocked.unwrap_key(3, &wrapped)?, file_key);
+        assert_eq!(*unlocked.unwrap_key(3, &wrapped)?.expose_secret(), file_key);
         Ok(())
     }
 
@@ -355,10 +367,13 @@ pub(super) mod tests {
     fn test_unlock_with_one_derivation_step() -> Result<()> {
         let keybag = Keybag::parse(&keybag_bytes(false, &[1])?)?;
 
-        let unlocked = keybag.unlock(PASSWORD)?;
+        let unlocked = keybag.unlock(&secret(PASSWORD))?;
 
         let wrapped = wrap(&[1; KEY_LEN], &[9; KEY_LEN])?;
-        assert_eq!(*unlocked.unwrap_key(1, &wrapped)?, [9; KEY_LEN]);
+        assert_eq!(
+            *unlocked.unwrap_key(1, &wrapped)?.expose_secret(),
+            [9; KEY_LEN]
+        );
         Ok(())
     }
 
@@ -366,7 +381,7 @@ pub(super) mod tests {
     fn test_unlock_rejects_wrong_password() -> Result<()> {
         let keybag = Keybag::parse(&keybag_bytes(true, &[1, 3])?)?;
 
-        let error = keybag.unlock(b"wrong").err().context("unlocked")?;
+        let error = keybag.unlock(&secret("wrong")).err().context("unlocked")?;
 
         assert_eq!(error.to_string(), "The backup password is incorrect");
         Ok(())
@@ -374,11 +389,14 @@ pub(super) mod tests {
 
     #[test]
     fn test_unwrap_class_prefixed_key() -> Result<()> {
-        let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(PASSWORD)?;
+        let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(&secret(PASSWORD))?;
         let mut data = 3_u32.to_le_bytes().to_vec();
         data.extend(wrap(&[3; KEY_LEN], &[5; KEY_LEN])?);
 
-        assert_eq!(*unlocked.unwrap_class_prefixed_key(&data)?, [5; KEY_LEN]);
+        assert_eq!(
+            *unlocked.unwrap_class_prefixed_key(&data)?.expose_secret(),
+            [5; KEY_LEN]
+        );
         // A class the keybag has no key for
         let mut other = 4_u32.to_le_bytes().to_vec();
         other.extend(wrap(&[4; KEY_LEN], &[5; KEY_LEN])?);
@@ -387,6 +405,16 @@ pub(super) mod tests {
         let mut tampered = 3_u32.to_le_bytes().to_vec();
         tampered.extend(wrap(&[1; KEY_LEN], &[5; KEY_LEN])?);
         assert!(unlocked.unwrap_class_prefixed_key(&tampered).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_debug_output_hides_keys() -> Result<()> {
+        let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(&secret(PASSWORD))?;
+
+        let output = format!("{unlocked:?}");
+
+        assert!(!output.contains("3, 3, 3"), "{output}");
         Ok(())
     }
 
