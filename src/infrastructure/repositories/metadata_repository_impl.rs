@@ -136,15 +136,10 @@ impl MetadataRepositoryImpl {
     ) -> Result<Metadata> {
         let backup_directory = backup_directory.as_ref();
 
-        let is_dir = match fs::metadata(backup_directory).await {
-            Ok(metadata) => metadata.is_dir(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to check {}", backup_directory.display()));
-            }
-        };
-        if !is_dir {
+        let metadata = fs::metadata(backup_directory)
+            .await
+            .with_context(|| format!("Failed to check {}", backup_directory.display()))?;
+        if !metadata.is_dir() {
             return Err(anyhow::anyhow!(
                 "Path is not a directory: {}",
                 backup_directory.display()

@@ -371,6 +371,31 @@ mod tests {
         Ok(())
     }
 
+    /// Data that is missing is reported as missing, and data that cannot be
+    /// checked as an error
+    #[cfg(unix)]
+    #[test]
+    fn test_has_data_tells_missing_from_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let metadata = write_backup(temp.path(), &[0; 1024], id, b"x")?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let file = backup_file(id, metadata.clone())?;
+        let missing = backup_file("b1b2c3d4e5f60718293a4b5c6d7e8f9012345678", metadata)?;
+        let prefix = temp.path().join("a1");
+
+        let missing_data = backup.has_data(&missing)?;
+        // Without search permission, the file in it cannot be checked.
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o600))?;
+        let unreadable = backup.has_data(&file);
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+
+        assert!(!missing_data);
+        assert!(unreadable.is_err());
+        Ok(())
+    }
+
     // Damages the file into a partial block only; a check for whole blocks
     // alone would also pass (#119).
     #[test]
