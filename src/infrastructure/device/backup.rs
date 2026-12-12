@@ -182,6 +182,9 @@ impl DeviceBackup {
     where
         F: Fn(BackupProgressUpdate) + Send + Sync,
     {
+        // idevice joins the device's paths to `output_root`. Resolved, it adds
+        // no `..` to them, which the area check refuses.
+        let output_root = &resolve_path(output_root);
         let backup_dir = output_root.join(&device.udid);
         ensure_outside_finder_backups(output_root)?;
         // The device's directory may itself be a link into Finder's directory.
@@ -491,10 +494,15 @@ fn push_steps(pending: &mut Vec<Step>, path: &Path) {
 
 /// Every entry that resolving `path` visits, in order
 ///
-/// Each entry is where it lies: its parent resolved, joined with its name,
-/// without following it. An entry that is a link is followed by the entries
-/// that resolving its target visits. Entries that do not exist are listed by
-/// name, so that a link that leads nowhere yet still shows where it leads.
+/// Each entry is where it lies, without following it: the steps that lead to
+/// it with every link on the way replaced by its target. An entry that is a
+/// link is followed by the entries that resolving its target visits. Entries
+/// that do not exist are listed by name, so that a link that leads nowhere yet
+/// still shows where it leads.
+///
+/// `..` stays in the entries for macOS to resolve. Across a firmlink, such as
+/// `/System/Volumes/Data/private`, it does not lead where removing the last
+/// name would.
 ///
 /// # Errors
 /// Returns an error if an entry cannot be read, or if resolving `path` follows
@@ -508,9 +516,7 @@ fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     while let Some(step) = pending.pop() {
         match step {
             Step::Root => current = PathBuf::from("/"),
-            Step::Parent => {
-                current.pop();
-            }
+            Step::Parent => current.push(".."),
             Step::Name(name) => {
                 let entry = current.join(name);
                 let is_link = match std_fs::symlink_metadata(&entry) {
@@ -537,11 +543,12 @@ fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-/// Whether `path` lies inside the directory with the identity `dir`, or is
-/// that directory itself if `including_itself`
+/// Whether resolving `path` passes through the directory with the identity
+/// `dir`, or ends there if `including_itself`
 ///
-/// Identities are compared rather than names, so names that differ only in
-/// case match on a case-insensitive volume.
+/// Each part of `path` that ends before its last name is a directory that
+/// resolving it passes through. Identities are compared rather than names, so
+/// names that differ only in case match on a case-insensitive volume.
 fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Result<bool> {
     for ancestor in path.ancestors().skip(usize::from(!including_itself)) {
         match std_fs::symlink_metadata(ancestor) {
@@ -665,6 +672,15 @@ impl BackupArea {
     fn check(&self, path: &Path, allow_device_dir: bool) -> io::Result<()> {
         let refuse =
             |why: String| io::Error::other(format!("Refusing to change {}: {why}", path.display()));
+        // Walking up by name is only sound without `..`.
+        if path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(refuse(
+                "it contains `..`, which may lead anywhere".to_owned(),
+            ));
+        }
         for (depth, ancestor) in path.ancestors().enumerate() {
             if ancestor.as_os_str().is_empty() {
                 break;
@@ -1386,6 +1402,27 @@ mod tests {
         Ok(())
     }
 
+    /// A path with `..` may lead anywhere below where it is spelled, so it is
+    /// refused
+    #[tokio::test]
+    async fn test_delegate_refuses_paths_with_parent_directories() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("file"), "data")?;
+        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+
+        let created = delegate.create_dir_all(&dir.join("../new")).await;
+        let moved = delegate
+            .rename(&dir.join("file"), &dir.join("../moved"))
+            .await;
+
+        assert!(created.is_err());
+        assert!(moved.is_err());
+        assert!(!ws.output.join("new").exists());
+        assert_eq!(read_to_string(dir.join("file"))?, "data");
+        Ok(())
+    }
+
     /// Only regular files and directories are changed, because a backup holds
     /// nothing else
     #[cfg(unix)]
@@ -1478,20 +1515,16 @@ mod tests {
     }
 
     /// Finder's directory may lead through links, as long as none lies in the
-    /// device's directory. Passing through the device's directory itself is
-    /// harmless, because the device cannot change it.
+    /// device's directory
     #[cfg(unix)]
     #[test]
     fn test_area_allows_finder_directory_elsewhere() -> anyhow::Result<()> {
         let ws = workspace()?;
         let linked = ws.mobile_sync().join("Linked");
         symlink(&ws.finder, &linked)?;
-        let through = ws.mobile_sync().join("Through");
-        symlink(ws.device_dir.join("../../MobileSync/Backup"), &through)?;
 
         BackupArea::new(&ws.device_dir, Some(&ws.finder))?;
         BackupArea::new(&ws.device_dir, Some(&linked))?;
-        BackupArea::new(&ws.device_dir, Some(&through))?;
         BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("Missing")))?;
         // Finder has never backed up a device on this Mac.
         BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("None/Backup")))?;
@@ -1514,6 +1547,29 @@ mod tests {
 
         assert!(visited.is_err());
         assert!(inside.is_err());
+        Ok(())
+    }
+
+    /// `..` is resolved as macOS does. Across a firmlink, such as `private` in
+    /// `/System/Volumes/Data`, it leads elsewhere than the path suggests.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_area_resolves_parent_directories_as_macos_does() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        create_dir_all(ws.device_dir.join("archive"))?;
+        let archive = ws.device_dir.join("archive");
+        // `/System/Volumes/Data/private/..` is `/`, so this leads to the
+        // archive, through `/var` if the temporary directory is there.
+        let spelled = archive.strip_prefix("/private").unwrap_or(&archive);
+        let through_firmlink =
+            Path::new("/System/Volumes/Data/private/..").join(spelled.strip_prefix("/")?);
+        let finder = ws.mobile_sync().join("Linked");
+        symlink(&through_firmlink, &finder)?;
+
+        let area = BackupArea::new(&ws.device_dir, Some(&finder));
+
+        assert!(metadata(&through_firmlink)?.is_dir());
+        assert!(area.is_err());
         Ok(())
     }
 
