@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Parser as _;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
+use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
@@ -43,20 +44,7 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            // Database connection initialization
-            let backup_dir_str = backup_dir.to_string_lossy();
-            let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
-            let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
-            let manifest_path = backup_path.join("Manifest.db");
-            if !manifest_path.exists() {
-                return Err(anyhow::anyhow!(
-                    "Manifest.db not found in backup directory: {}",
-                    backup_path.display()
-                ));
-            }
-
-            let db_url = format!("sqlite://{}", manifest_path.display());
-            let db = DatabaseConnection::new(&db_url).await?;
+            let (_, db) = open_backup_database(&backup_dir).await?;
             let file_repo = FileRepositoryImpl::new(db);
             let search_service = SearchService::new();
 
@@ -75,20 +63,7 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            // Database connection initialization
-            let backup_dir_str = backup_dir.to_string_lossy();
-            let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
-            let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
-            let manifest_path = backup_path.join("Manifest.db");
-            if !manifest_path.exists() {
-                return Err(anyhow::anyhow!(
-                    "Manifest.db not found in backup directory: {}",
-                    backup_path.display()
-                ));
-            }
-
-            let db_url = format!("sqlite://{}", manifest_path.display());
-            let db = DatabaseConnection::new(&db_url).await?;
+            let (backup_path, db) = open_backup_database(&backup_dir).await?;
             let file_repo = FileRepositoryImpl::new(db);
             let extract_service = ExtractService::new();
 
@@ -176,4 +151,38 @@ async fn run_device_command(
 fn expand_tilde(path: &Path) -> PathBuf {
     let path_str = path.to_string_lossy();
     PathBuf::from(shellexpand::tilde(&path_str).as_ref())
+}
+
+/// Opens the `Manifest.db` of the backup in `backup_dir`, returning the
+/// expanded backup path alongside the connection
+async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseConnection)> {
+    let backup_dir_str = backup_dir.to_string_lossy();
+    let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
+    let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
+    let manifest_path = backup_path.join("Manifest.db");
+    if !manifest_path.exists() {
+        return Err(anyhow::anyhow!(
+            "Manifest.db not found in backup directory: {}",
+            backup_path.display()
+        ));
+    }
+
+    // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
+    // only report "file is not a database". Refuse the backup only if the
+    // database is not SQLite and Manifest.plist says it is encrypted: tools
+    // that decrypt a backup leave IsEncrypted set. These checks only improve
+    // the error message, so when either is inconclusive, idig tries the
+    // database as before.
+    if DatabaseConnection::has_non_sqlite_header(&manifest_path)
+        && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
+    {
+        return Err(anyhow::anyhow!(
+            "This backup is encrypted, and idig cannot read encrypted backups yet: {}",
+            backup_path.display()
+        ));
+    }
+
+    let db_url = format!("sqlite://{}", manifest_path.display());
+    let db = DatabaseConnection::new(&db_url).await?;
+    Ok((backup_path, db))
 }

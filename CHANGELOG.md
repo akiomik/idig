@@ -19,6 +19,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Finder's backup directory, and stops if another backup or sync of the device
   is in progress ([#107](https://github.com/akiomik/idig/pull/107)).
 
+### Changed
+
+- `search` and `extract` now say that a backup is encrypted, instead of failing
+  with "file is not a database"
+  ([#109](https://github.com/akiomik/idig/pull/109)).
+
 ## [0.2.1] - 2026-10-22
 
 ### Fixed
