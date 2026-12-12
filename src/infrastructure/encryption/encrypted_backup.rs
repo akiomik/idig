@@ -1,0 +1,377 @@
+//! An encrypted backup unlocked with its password
+
+use anyhow::{Context as _, Result, bail};
+use plist::Value;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::cipher::decrypt;
+use super::file_key::FileKey;
+use super::keybag::{Keybag, UnlockedKeybag};
+use crate::domain::entities::File as BackupFile;
+use crate::domain::repositories::BackupFileSource;
+
+/// Attempts at finding an unused name for the decrypted Manifest.db
+const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
+
+/// An encrypted backup whose keys have been unlocked with the password
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct EncryptedBackup {
+    backup_dir: PathBuf,
+    keybag: UnlockedKeybag,
+    manifest_key: Vec<u8>,
+}
+
+impl EncryptedBackup {
+    /// Unlocks the backup in `backup_dir` with `password`
+    ///
+    /// This takes a few seconds, as intended by the backup's key derivation.
+    ///
+    /// # Errors
+    /// Returns an error if Manifest.plist cannot be read or lacks the keys, or
+    /// the password is wrong
+    #[inline]
+    pub fn unlock(backup_dir: &Path, password: &[u8]) -> Result<Self> {
+        let manifest_path = backup_dir.join("Manifest.plist");
+        let manifest = Value::from_file(&manifest_path)
+            .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
+        let manifest = manifest
+            .as_dictionary()
+            .context("Manifest.plist is not a dictionary")?;
+        let keybag = manifest
+            .get("BackupKeyBag")
+            .and_then(Value::as_data)
+            .context("Manifest.plist has no BackupKeyBag")?;
+        let manifest_key = manifest
+            .get("ManifestKey")
+            .and_then(Value::as_data)
+            .context("Manifest.plist has no ManifestKey")?
+            .to_vec();
+
+        let keybag = Keybag::parse(keybag)
+            .context("Failed to read the backup's keybag")?
+            .unlock(password)?;
+        Ok(Self {
+            backup_dir: backup_dir.to_path_buf(),
+            keybag,
+            manifest_key,
+        })
+    }
+
+    /// Decrypts Manifest.db into a new temporary file that only the current
+    /// user can read, and that is deleted when the result is dropped
+    ///
+    /// # Errors
+    /// Returns an error if the key does not unwrap, or reading or writing fails
+    #[inline]
+    pub fn decrypt_manifest(&self) -> Result<DecryptedManifest> {
+        let key = self
+            .keybag
+            .unwrap_class_prefixed_key(&self.manifest_key)
+            .context("Failed to unwrap the key of Manifest.db")?;
+        let source = self.backup_dir.join("Manifest.db");
+        let input =
+            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let len = input.metadata()?.len();
+
+        let (manifest, output) = DecryptedManifest::create()?;
+        decrypt(
+            &mut BufReader::new(input),
+            &mut BufWriter::new(output),
+            &key,
+            len,
+            len,
+        )
+        .context("Failed to decrypt Manifest.db")?;
+        Ok(manifest)
+    }
+
+    fn stored_path(&self, file: &BackupFile) -> PathBuf {
+        let id = file.id().to_string();
+        let prefix = id.get(..2).unwrap_or_default();
+        self.backup_dir.join(prefix).join(&id)
+    }
+}
+
+impl BackupFileSource for EncryptedBackup {
+    #[inline]
+    fn has_data(&self, file: &BackupFile) -> bool {
+        self.stored_path(file).is_file()
+    }
+
+    #[inline]
+    fn write_file(&self, file: &BackupFile, destination: &Path) -> Result<()> {
+        let file_key = FileKey::from_archive(file.metadata())?
+            .context("The backup has no key for this file")?;
+        let key = self
+            .keybag
+            .unwrap_class_prefixed_key(&file_key.wrapped_key)?;
+
+        let source = self.stored_path(file);
+        let input =
+            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let len = input.metadata()?.len();
+        let output = File::create(destination)
+            .with_context(|| format!("Failed to create {}", destination.display()))?;
+        decrypt(
+            &mut BufReader::new(input),
+            &mut BufWriter::new(output),
+            &key,
+            len,
+            file_key.size,
+        )
+        .with_context(|| format!("Failed to decrypt {}", source.display()))
+    }
+}
+
+/// A decrypted copy of Manifest.db in the temporary directory, deleted when
+/// dropped
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DecryptedManifest {
+    path: PathBuf,
+}
+
+impl DecryptedManifest {
+    /// Creates a new, empty file that only the current user can read
+    fn create() -> Result<(Self, File)> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let dir = env::temp_dir();
+        for attempt in 0..TEMPORARY_NAME_ATTEMPTS {
+            let path = dir.join(format!(
+                "idig-manifest-{}-{nanos}-{attempt}.db",
+                process::id()
+            ));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&path) {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to create {}", path.display()));
+                }
+            }
+        }
+        bail!(
+            "Failed to find an unused name for the decrypted Manifest.db in {}",
+            dir.display()
+        )
+    }
+
+    /// Path of the decrypted database
+    #[must_use]
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DecryptedManifest {
+    #[inline]
+    fn drop(&mut self) {
+        // Best effort: SQLite may also have left a journal next to it.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut path = self.path.clone().into_os_string();
+            path.push(suffix);
+            drop(fs::remove_file(path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cipher::tests::encrypt;
+    use super::super::file_key::tests::archive;
+    use super::super::keybag::tests::{PASSWORD, keybag_bytes, wrap};
+    use super::*;
+    use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
+    use plist::Dictionary;
+    use std::fs::{read, read_to_string, write};
+    const MANIFEST_CLASS: u32 = 3;
+    const FILE_CLASS: u32 = 4;
+    const FILE_KEY: [u8; 32] = [22; 32];
+
+    /// The `file` column for a file with `contents` in the test backup
+    fn file_metadata(contents: &[u8]) -> Result<Vec<u8>> {
+        let mut wrapped = FILE_CLASS.to_le_bytes().to_vec();
+        wrapped.extend(wrap(&[4; 32], &FILE_KEY)?);
+        archive(Some(&wrapped), u64::try_from(contents.len())?)
+    }
+
+    /// Writes an encrypted backup with one file, laid out like a real one
+    fn write_backup(
+        dir: &Path,
+        manifest_db: &[u8],
+        file_id: &str,
+        contents: &[u8],
+    ) -> Result<Vec<u8>> {
+        let manifest_db_key = [11; 32];
+        let mut manifest_key = MANIFEST_CLASS.to_le_bytes().to_vec();
+        manifest_key.extend(wrap(&[3; 32], &manifest_db_key)?);
+        let mut plist = Dictionary::new();
+        plist.insert(
+            "BackupKeyBag".to_owned(),
+            Value::Data(keybag_bytes(true, &[1, MANIFEST_CLASS, FILE_CLASS])?),
+        );
+        plist.insert("ManifestKey".to_owned(), Value::Data(manifest_key));
+        plist.insert("IsEncrypted".to_owned(), Value::Boolean(true));
+        plist::to_file_binary(dir.join("Manifest.plist"), &Value::Dictionary(plist))?;
+        // Manifest.db is a whole number of pages, so it has no padding.
+        let mut padded = encrypt(&manifest_db_key, manifest_db);
+        padded.truncate(manifest_db.len());
+        write(dir.join("Manifest.db"), padded)?;
+        fs::create_dir_all(dir.join(&file_id[..2]))?;
+        write(
+            dir.join(&file_id[..2]).join(file_id),
+            encrypt(&FILE_KEY, contents),
+        )?;
+        file_metadata(contents)
+    }
+
+    fn backup_file(id: &str, metadata: Vec<u8>) -> Result<BackupFile> {
+        Ok(BackupFile::new(
+            FileId::new(id)?,
+            Domain::new("HomeDomain".to_owned())?,
+            RelativePath::new("Library/file.txt".to_owned())?,
+            FileFlags::REGULAR_FILE,
+            metadata,
+        ))
+    }
+
+    #[test]
+    fn test_decrypts_manifest_and_files() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let manifest_db: Vec<u8> = (0..=250_u8).cycle().take(4096).collect();
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let metadata = write_backup(temp.path(), &manifest_db, id, b"secret contents")?;
+
+        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+        let manifest = backup.decrypt_manifest()?;
+        let file = backup_file(id, metadata)?;
+        let destination = temp.path().join("out.txt");
+        backup.write_file(&file, &destination)?;
+
+        assert_eq!(read(manifest.path())?, manifest_db);
+        assert!(backup.has_data(&file));
+        assert_eq!(read_to_string(&destination)?, "secret contents");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_decrypted_manifest_is_private_and_removed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        write_backup(temp.path(), &[0; 1024], id, b"x")?;
+        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+
+        let manifest = backup.decrypt_manifest()?;
+        let path = manifest.path().to_path_buf();
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        drop(manifest);
+
+        assert_eq!(mode, 0o600);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    /// Searches and extracts from an encrypted backup the way `idig extract`
+    /// does: through the decrypted Manifest.db, opened by `SQLite`
+    #[tokio::test]
+    async fn test_extract_from_encrypted_backup() -> Result<()> {
+        use crate::application::{ExtractService, SearchParams};
+        use crate::infrastructure::database::DatabaseConnection;
+        use crate::infrastructure::database::entities::files::{ActiveModel, Entity};
+        use crate::infrastructure::repositories::FileRepositoryImpl;
+        use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
+
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let contents = b"notes from the encrypted backup";
+        let plain_db = temp.path().join("plain.db");
+        let plain = Database::connect(format!("sqlite://{}?mode=rwc", plain_db.display())).await?;
+        let schema = sea_orm::Schema::new(sea_orm::DatabaseBackend::Sqlite);
+        plain
+            .execute(
+                plain
+                    .get_database_backend()
+                    .build(&schema.create_table_from_entity(Entity)),
+            )
+            .await?;
+        ActiveModel {
+            file_id: Set(id.to_owned()),
+            domain: Set("HomeDomain".to_owned()),
+            relative_path: Set("Library/Notes/notes.txt".to_owned()),
+            flags: Set(1),
+            file: Set(file_metadata(contents)?),
+        }
+        .insert(&plain)
+        .await?;
+        plain.close().await?;
+        let backup_dir = temp.path().join("backup");
+        fs::create_dir_all(&backup_dir)?;
+        write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;
+
+        let backup = EncryptedBackup::unlock(&backup_dir, PASSWORD)?;
+        let manifest = backup.decrypt_manifest()?;
+        let db =
+            DatabaseConnection::new(&format!("sqlite://{}", manifest.path().display())).await?;
+        let repository = FileRepositoryImpl::new(db);
+        let output = temp.path().join("out");
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+        let result = ExtractService::new()
+            .extract_from(&repository, &backup, &output, params)
+            .await?;
+
+        assert_eq!(result.extracted_count, 1);
+        assert!(result.errors.is_empty());
+        assert_eq!(
+            read(output.join("Library/Notes/notes.txt"))?,
+            contents.to_vec()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_wrong_password() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        write_backup(
+            temp.path(),
+            &[0; 1024],
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            b"x",
+        )?;
+
+        let error = EncryptedBackup::unlock(temp.path(), b"wrong")
+            .err()
+            .context("unlocked")?;
+
+        assert_eq!(error.to_string(), "The backup password is incorrect");
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_without_key_is_an_error() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        write_backup(temp.path(), &[0; 1024], id, b"x")?;
+        let backup = EncryptedBackup::unlock(temp.path(), PASSWORD)?;
+        let file = backup_file(id, archive(None, 1)?)?;
+
+        assert!(backup.write_file(&file, &temp.path().join("out")).is_err());
+        Ok(())
+    }
+}

@@ -4,14 +4,21 @@ use anyhow::Result;
 use clap::Parser as _;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
+use idig::infrastructure::encryption::{DecryptedManifest, EncryptedBackup};
 use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
+use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// Environment variable that supplies the password of an encrypted backup
+/// instead of a prompt
+const PASSWORD_VARIABLE: &str = "IDIG_BACKUP_PASSWORD";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -44,8 +51,8 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            let (_, db) = open_backup_database(&backup_dir).await?;
-            let file_repo = FileRepositoryImpl::new(db);
+            let backup = open_backup(&backup_dir).await?;
+            let file_repo = FileRepositoryImpl::new(backup.db);
             let search_service = SearchService::new();
 
             let params =
@@ -63,16 +70,25 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            let (backup_path, db) = open_backup_database(&backup_dir).await?;
-            let file_repo = FileRepositoryImpl::new(db);
+            let backup = open_backup(&backup_dir).await?;
+            let file_repo = FileRepositoryImpl::new(backup.db);
             let extract_service = ExtractService::new();
 
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
 
-            let result = extract_service
-                .extract(&file_repo, backup_path, &output, params)
-                .await?;
+            let result = match &backup.encryption {
+                Some((encrypted, _)) => {
+                    extract_service
+                        .extract_from(&file_repo, encrypted, &output, params)
+                        .await?
+                }
+                None => {
+                    extract_service
+                        .extract(&file_repo, &backup.path, &output, params)
+                        .await?
+                }
+            };
 
             display_service.display_extract_results(&result);
         }
@@ -153,9 +169,19 @@ fn expand_tilde(path: &Path) -> PathBuf {
     PathBuf::from(shellexpand::tilde(&path_str).as_ref())
 }
 
-/// Opens the `Manifest.db` of the backup in `backup_dir`, returning the
-/// expanded backup path alongside the connection
-async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseConnection)> {
+/// A backup opened for `search` and `extract`
+struct OpenedBackup {
+    /// The backup directory, with `~` expanded
+    path: PathBuf,
+    db: DatabaseConnection,
+    /// For an encrypted backup, its keys and the decrypted Manifest.db, which
+    /// is deleted when this is dropped
+    encryption: Option<(EncryptedBackup, DecryptedManifest)>,
+}
+
+/// Opens the `Manifest.db` of the backup in `backup_dir`, asking for the
+/// password if the backup is encrypted
+async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let backup_dir_str = backup_dir.to_string_lossy();
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
@@ -176,13 +202,40 @@ async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseCon
     if DatabaseConnection::has_non_sqlite_header(&manifest_path)
         && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
     {
-        return Err(anyhow::anyhow!(
-            "This backup is encrypted, and idig cannot read encrypted backups yet: {}",
-            backup_path.display()
-        ));
+        let password = read_password()?;
+        eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
+        let encrypted = EncryptedBackup::unlock(&backup_path, password.as_bytes())?;
+        let manifest = encrypted.decrypt_manifest()?;
+        let db_url = format!("sqlite://{}", manifest.path().display());
+        let db = DatabaseConnection::new(&db_url).await?;
+        return Ok(OpenedBackup {
+            path: backup_path,
+            db,
+            encryption: Some((encrypted, manifest)),
+        });
     }
 
     let db_url = format!("sqlite://{}", manifest_path.display());
     let db = DatabaseConnection::new(&db_url).await?;
-    Ok((backup_path, db))
+    Ok(OpenedBackup {
+        path: backup_path,
+        db,
+        encryption: None,
+    })
+}
+
+/// Reads the password of an encrypted backup from `IDIG_BACKUP_PASSWORD`, or
+/// asks for it on the terminal without echoing it
+fn read_password() -> Result<Zeroizing<String>> {
+    if let Ok(password) = env::var(PASSWORD_VARIABLE) {
+        return Ok(Zeroizing::new(password));
+    }
+    rpassword::prompt_password("Password for the encrypted backup: ")
+        .map(Zeroizing::new)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to read the backup password ({error}). Run idig in a terminal, \
+                 or set {PASSWORD_VARIABLE}."
+            )
+        })
 }

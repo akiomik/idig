@@ -2,10 +2,10 @@
 
 use crate::SearchParams;
 use crate::domain::entities::File;
-use crate::domain::repositories::FileRepository;
+use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Service for extracting files from iPhone backups
 #[non_exhaustive]
@@ -39,6 +39,33 @@ impl ExtractService {
         output_dir: impl AsRef<Path>,
         params: SearchParams,
     ) -> Result<ExtractResult> {
+        let source = UnencryptedBackupFiles {
+            backup_dir: backup_dir.as_ref().to_path_buf(),
+        };
+        self.extract_from(repository, &source, output_dir, params)
+            .await
+    }
+
+    /// Extracts files based on search parameters, reading their contents from
+    /// `source`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - Search fails
+    /// - The output directory cannot be created
+    #[allow(
+        clippy::future_not_send,
+        reason = "Repository trait doesn't guarantee Send futures"
+    )]
+    #[inline]
+    pub async fn extract_from<R: FileRepository, S: BackupFileSource>(
+        &self,
+        repository: &R,
+        source: &S,
+        output_dir: impl AsRef<Path>,
+        params: SearchParams,
+    ) -> Result<ExtractResult> {
         // Search for files matching the criteria
         let query = params.build_query()?;
         let files = repository
@@ -69,9 +96,8 @@ impl ExtractService {
             )
         })?;
 
-        let backup_dir = backup_dir.as_ref();
         for file in files {
-            match Self::extract_single_file(&file, backup_dir, output_dir) {
+            match Self::extract_single_file(&file, source, output_dir) {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -92,15 +118,13 @@ impl ExtractService {
     /// Extracts a single file
     ///
     /// Returns Ok(true) if extracted, Ok(false) if skipped, Err if failed
-    fn extract_single_file(file: &File, backup_dir: &Path, output_dir: &Path) -> Result<bool> {
-        let file_id_str = file.id().to_string();
-
-        // Construct source path: backup_dir/XX/fileID (where XX is first 2 chars of fileID)
-        let prefix = &file_id_str[0..2];
-        let source_path = backup_dir.join(prefix).join(&file_id_str);
-
-        // Skip if source file doesn't exist
-        if !source_path.exists() {
+    fn extract_single_file<S: BackupFileSource>(
+        file: &File,
+        source: &S,
+        output_dir: &Path,
+    ) -> Result<bool> {
+        // Skip files the backup holds no data for
+        if !source.has_data(file) {
             return Ok(false);
         }
 
@@ -114,16 +138,40 @@ impl ExtractService {
             })?;
         }
 
-        // Copy the file
-        fs::copy(&source_path, &dest_path).with_context(|| {
+        source.write_file(file, &dest_path)?;
+        Ok(true)
+    }
+}
+
+/// The files of an unencrypted backup, stored as they are in `XX/fileID`,
+/// where `XX` is the first two characters of the file ID
+struct UnencryptedBackupFiles {
+    backup_dir: PathBuf,
+}
+
+impl UnencryptedBackupFiles {
+    fn stored_path(&self, file: &File) -> PathBuf {
+        let id = file.id().to_string();
+        let prefix = id.get(..2).unwrap_or_default();
+        self.backup_dir.join(prefix).join(&id)
+    }
+}
+
+impl BackupFileSource for UnencryptedBackupFiles {
+    fn has_data(&self, file: &File) -> bool {
+        self.stored_path(file).exists()
+    }
+
+    fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
+        let source_path = self.stored_path(file);
+        fs::copy(&source_path, destination).with_context(|| {
             format!(
                 "Failed to copy file from {} to {}",
                 source_path.display(),
-                dest_path.display()
+                destination.display()
             )
         })?;
-
-        Ok(true)
+        Ok(())
     }
 }
 
