@@ -1,0 +1,3 @@
+[default.extend-words]
+# UDID: Unique Device Identifier, the ID Apple assigns to each iOS device
+udid = "udid"

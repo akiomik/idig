@@ -1,0 +1,978 @@
+//! Device backups over mobilebackup2
+
+use anyhow::{Context as _, Result};
+use idevice::IdeviceError;
+use idevice::IdeviceService as _;
+use idevice::lockdown::LockdownClient;
+use idevice::mobilebackup2::{
+    BackupDelegate, BackupProgress, DirEntryInfo, FsBackupDelegate, MobileBackup2Client,
+};
+use idevice::provider::{IdeviceProvider as _, UsbmuxdProvider};
+use plist::{Dictionary, Value};
+use std::env;
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::future::Future;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::fs;
+
+use super::sync_lock::SyncLock;
+use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
+
+/// Minimum interval between progress callbacks
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How many times to try taking the sync lock before giving up
+const SYNC_LOCK_ATTEMPTS: u32 = 10;
+
+/// Pause between attempts to take the sync lock
+const SYNC_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Where Finder keeps device backups, relative to the home directory
+const FINDER_BACKUP_ROOT: &str = "Library/Application Support/MobileSync/Backup";
+
+/// Refuses a path inside Finder's backup directory
+///
+/// Backing up into `<Finder's directory>/<UDID>` would update Finder's own
+/// backup of the device in place and replace its `Info.plist`.
+///
+/// # Errors
+/// Returns an error if `path` is Finder's backup directory or lies inside it,
+/// including through a symbolic link
+#[inline]
+pub fn ensure_outside_finder_backups(path: &Path) -> Result<()> {
+    finder_backup_root().map_or(Ok(()), |root| ensure_outside(path, &root))
+}
+
+/// Finder's backup directory, if the home directory is known
+fn finder_backup_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(FINDER_BACKUP_ROOT))
+}
+
+fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
+    let resolved = resolve_path(path);
+    let protected = resolve_path(protected_root);
+    if resolved.starts_with(&protected) {
+        return Err(anyhow::anyhow!(
+            "Refusing to write into Finder's backup directory ({}). \
+             Choose another output directory so Finder's backups stay untouched.",
+            protected.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Makes `path` absolute and resolves symbolic links in the part of it that
+/// exists, so that different spellings of the same directory compare equal
+fn resolve_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+
+    let mut existing = absolute.as_path();
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(resolved, |resolved, name| resolved.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// Creates device backups with the mobilebackup2 service
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DeviceBackup;
+
+impl DeviceBackup {
+    /// Creates a new `DeviceBackup`
+    #[must_use]
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Reads the details of the device behind `provider`
+    ///
+    /// # Errors
+    /// Returns an error if lockdownd cannot be reached or a pairing session cannot be started
+    #[inline]
+    pub async fn device_details(&self, provider: &UsbmuxdProvider) -> Result<BackupDevice> {
+        let mut lockdown = LockdownClient::connect(provider)
+            .await
+            .context("Failed to connect to lockdownd on the device")?;
+        let pairing_file = provider.get_pairing_file().await.context(
+            "Failed to read the pairing record. Is this computer trusted by the device?",
+        )?;
+        lockdown
+            .start_session(&pairing_file)
+            .await
+            .context("Failed to start a lockdown session with the device")?;
+
+        let mut string_value = async |key: &str| -> Result<String> {
+            lockdown
+                .get_value(Some(key), None)
+                .await
+                .with_context(|| format!("Failed to read {key} from the device"))?
+                .into_string()
+                .with_context(|| format!("{key} is not a string"))
+        };
+        let udid = string_value("UniqueDeviceID").await?;
+        let name = string_value("DeviceName").await?;
+        let product_type = string_value("ProductType").await?;
+        let product_version = string_value("ProductVersion").await?;
+        let build_version = string_value("BuildVersion").await?;
+
+        let will_encrypt = lockdown
+            .get_value(Some("WillEncrypt"), Some("com.apple.mobile.backup"))
+            .await
+            .ok()
+            .and_then(|value| value.as_boolean())
+            .unwrap_or(false);
+
+        Ok(BackupDevice {
+            udid,
+            name,
+            product_type,
+            product_version,
+            build_version,
+            will_encrypt,
+        })
+    }
+
+    /// Backs up `device` into `<output_root>/<UDID>`
+    ///
+    /// An existing backup of the same device in that directory is updated
+    /// incrementally. `on_progress` is called at most once
+    /// every 500 ms while data arrives.
+    ///
+    /// # Errors
+    /// Returns an error if `output_root` or `<output_root>/<UDID>` is inside
+    /// Finder's backup directory, another host is backing up or syncing the
+    /// device, the backup service cannot be started, the transfer fails, or the
+    /// device does not confirm that the backup finished
+    #[inline]
+    pub async fn run<F>(
+        &self,
+        provider: &UsbmuxdProvider,
+        device: BackupDevice,
+        output_root: &Path,
+        on_progress: F,
+    ) -> Result<BackupSummary>
+    where
+        F: Fn(BackupProgressUpdate) + Send + Sync,
+    {
+        let backup_dir = output_root.join(&device.udid);
+        ensure_outside_finder_backups(output_root)?;
+        // The device's directory may itself be a link into Finder's directory.
+        ensure_outside_finder_backups(&backup_dir)?;
+
+        // Without the lock, a request made while another host is backing up
+        // the device waits silently until that backup ends.
+        let sync_lock =
+            SyncLock::acquire_with_retry(provider, SYNC_LOCK_ATTEMPTS, SYNC_LOCK_RETRY_INTERVAL)
+                .await?
+                .context(
+                    "The device is busy: another backup or sync is in progress \
+                     (for example, from Finder). Try again after it finishes.",
+                )?;
+
+        let finished = Box::pin(Self::back_up(
+            provider,
+            &device,
+            output_root,
+            &backup_dir,
+            on_progress,
+        ))
+        .await;
+        // Keep the lock until the backup is checked and Info.plist is written,
+        // so that another backup of the device cannot change the directory first.
+        // Best effort: closing the connection frees the lock even if this fails.
+        drop(sync_lock.release().await);
+        finished?;
+
+        Ok(BackupSummary { device, backup_dir })
+    }
+
+    /// Transfers the backup into `backup_dir`, checks that the device finished
+    /// it, and writes `Info.plist`
+    async fn back_up<F>(
+        provider: &UsbmuxdProvider,
+        device: &BackupDevice,
+        output_root: &Path,
+        backup_dir: &Path,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: Fn(BackupProgressUpdate) + Send + Sync,
+    {
+        prepare_backup_dir(backup_dir).await?;
+        Self::transfer(provider, device, output_root, on_progress).await?;
+        finalize_backup(
+            backup_dir,
+            device,
+            whole_seconds(SystemTime::now()),
+            finder_backup_root().as_deref(),
+        )
+    }
+
+    /// Runs the mobilebackup2 exchange that copies the backup to the host
+    async fn transfer<F>(
+        provider: &UsbmuxdProvider,
+        device: &BackupDevice,
+        output_root: &Path,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: Fn(BackupProgressUpdate) + Send + Sync,
+    {
+        let mut client = MobileBackup2Client::connect(provider)
+            .await
+            .context("Failed to start the backup service on the device")?;
+        let delegate = ProgressDelegate::new(on_progress, finder_backup_root());
+        // The backup future is large; keep it on the heap.
+        let response =
+            Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
+                .await
+                .context("Backup failed")?;
+        // Best effort: the backup is complete even if the goodbye is lost.
+        drop(client.disconnect().await);
+
+        check_response(response.as_ref())
+    }
+}
+
+/// Creates `backup_dir` if needed and sets its permissions to owner-only (`0700`)
+///
+/// The backup holds the device's data, unencrypted unless the device encrypts
+/// its backups. Access control lists are left as they are.
+async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
+    fs::create_dir_all(backup_dir)
+        .await
+        .with_context(|| format!("Failed to create {}", backup_dir.display()))?;
+    #[cfg(unix)]
+    fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
+        .await
+        .with_context(|| format!("Failed to restrict access to {}", backup_dir.display()))?;
+    Ok(())
+}
+
+/// Fails unless the device's final response reports success
+///
+/// No response means the device disconnected before reporting the result.
+fn check_response(response: Option<&Dictionary>) -> Result<()> {
+    let response =
+        response.context("The device disconnected before reporting the result of the backup")?;
+    let description = response
+        .get("ErrorDescription")
+        .and_then(Value::as_string)
+        .unwrap_or("no description");
+    match response.get("ErrorCode").and_then(Value::as_signed_integer) {
+        Some(0) => Ok(()),
+        Some(code) => Err(anyhow::anyhow!(
+            "Device reported backup error {code}: {description}"
+        )),
+        None => Err(anyhow::anyhow!(
+            "Device did not report whether the backup succeeded: {description}"
+        )),
+    }
+}
+
+/// Writes Info.plist for the backup in `backup_dir`, once the device has
+/// finished it
+///
+/// `list` shows a backup only if it has Info.plist, so an unfinished backup
+/// must not get one. An existing Info.plist may be a link, so it is not
+/// written through a link into `protected_root`.
+fn finalize_backup(
+    backup_dir: &Path,
+    device: &BackupDevice,
+    date: SystemTime,
+    protected_root: Option<&Path>,
+) -> Result<()> {
+    ensure_snapshot_finished(backup_dir)?;
+
+    let info = build_info_plist(device, date);
+    let info_path = backup_dir.join("Info.plist");
+    if let Some(root) = protected_root {
+        ensure_outside(&info_path, root)?;
+    }
+    plist::to_file_xml(&info_path, &info)
+        .with_context(|| format!("Failed to write {}", info_path.display()))
+}
+
+/// Fails unless the device marked the backup in `backup_dir` as finished
+///
+/// The device rewrites `Status.plist` when a backup starts and sets
+/// `SnapshotState` to `finished` only after every file is in place, so an
+/// interrupted backup leaves another state behind.
+fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
+    let status_path = backup_dir.join("Status.plist");
+    let status = Value::from_file(&status_path)
+        .with_context(|| format!("Failed to read {}", status_path.display()))?;
+    match status
+        .as_dictionary()
+        .and_then(|status| status.get("SnapshotState"))
+        .and_then(Value::as_string)
+    {
+        Some("finished") => Ok(()),
+        state => Err(anyhow::anyhow!(
+            "The backup did not finish: {} reports the state {:?}",
+            status_path.display(),
+            state.unwrap_or("unknown")
+        )),
+    }
+}
+
+/// Copies `src` to `dst`, including the contents of directories
+///
+/// Every destination is checked against `protected_root` before it is written,
+/// because an existing entry inside `dst` may be a link that leads into it.
+/// Backups hold only regular files and directories, so other kinds of entries
+/// are not copied.
+async fn copy_tree(src: &Path, dst: &Path, protected_root: Option<&Path>) -> io::Result<()> {
+    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        if let Some(root) = protected_root {
+            ensure_outside(&to, root).map_err(|error| io::Error::other(format!("{error:#}")))?;
+        }
+        let file_type = fs::symlink_metadata(&from).await?.file_type();
+        if file_type.is_dir() {
+            fs::create_dir_all(&to).await?;
+            let mut entries = fs::read_dir(&from).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                pending.push((entry.path(), to.join(entry.file_name())));
+            }
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Drops the sub-second part of `time`, matching the dates Finder writes
+fn whole_seconds(time: SystemTime) -> SystemTime {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| UNIX_EPOCH.checked_add(Duration::from_secs(elapsed.as_secs())))
+        .unwrap_or(time)
+}
+
+/// Builds the host-side `Info.plist` that Finder writes next to a backup
+///
+/// mobilebackup2 does not need this file, but `idig list` reads it to show
+/// the backup. The device does not report its marketing name, so `Product Name`
+/// holds the model identifier.
+fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionary {
+    let udid = device.udid.to_uppercase();
+    let mut info = Dictionary::new();
+    info.insert(
+        "Build Version".to_owned(),
+        device.build_version.clone().into(),
+    );
+    info.insert("Device Name".to_owned(), device.name.clone().into());
+    info.insert("Display Name".to_owned(), device.name.clone().into());
+    info.insert(
+        "Last Backup Date".to_owned(),
+        Value::Date(backup_date.into()),
+    );
+    info.insert(
+        "Product Name".to_owned(),
+        device.product_type.clone().into(),
+    );
+    info.insert(
+        "Product Type".to_owned(),
+        device.product_type.clone().into(),
+    );
+    info.insert(
+        "Product Version".to_owned(),
+        device.product_version.clone().into(),
+    );
+    info.insert("Target Identifier".to_owned(), udid.clone().into());
+    info.insert("Target Type".to_owned(), "Device".into());
+    info.insert("Unique Identifier".to_owned(), udid.into());
+    info
+}
+
+/// `BackupDelegate` that stores files with [`FsBackupDelegate`] and reports
+/// throttled progress
+///
+/// It copies directories itself, because [`FsBackupDelegate`] only creates the
+/// destination directory without copying its contents. It also refuses every
+/// write that would land in `protected_root`, for example through a symbolic
+/// link inside the output directory.
+///
+/// Known gap, deliberately left for now: other paths under the output
+/// directory are allowed, not just the device's own directory. Apple's backup
+/// service only uses paths under `<UDID>/`, so only a misbehaving device could
+/// reach them. See <https://github.com/akiomik/idig/issues/112>.
+struct ProgressDelegate<F> {
+    inner: FsBackupDelegate,
+    on_progress: F,
+    last_report: Mutex<Option<Instant>>,
+    protected_root: Option<PathBuf>,
+}
+
+impl<F> ProgressDelegate<F> {
+    const fn new(on_progress: F, protected_root: Option<PathBuf>) -> Self {
+        Self {
+            inner: FsBackupDelegate,
+            on_progress,
+            last_report: Mutex::new(None),
+            protected_root,
+        }
+    }
+
+    /// Fails if writing to `path` would modify `protected_root`
+    fn ensure_writable(&self, path: &Path) -> Result<(), IdeviceError> {
+        self.protected_root.as_deref().map_or(Ok(()), |root| {
+            ensure_outside(path, root)
+                .map_err(|error| IdeviceError::InternalError(format!("{error:#}")))
+        })
+    }
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+impl<F> BackupDelegate for ProgressDelegate<F>
+where
+    F: Fn(BackupProgressUpdate) + Send + Sync,
+{
+    fn get_free_disk_space(&self, path: &Path) -> u64 {
+        self.inner.get_free_disk_space(path)
+    }
+
+    fn open_file_read<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<Box<dyn Read + Send>, IdeviceError>> {
+        self.inner.open_file_read(path)
+    }
+
+    fn create_file_write<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.create_file_write(path).await
+        })
+    }
+
+    fn create_dir_all<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.create_dir_all(path).await
+        })
+    }
+
+    fn remove<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
+        Box::pin(async move {
+            self.ensure_writable(path)?;
+            self.inner.remove(path).await
+        })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        from: &'a Path,
+        to: &'a Path,
+    ) -> BoxFuture<'a, Result<(), IdeviceError>> {
+        // Known gap: like a plain rename, this fails when `to` is a non-empty
+        // directory. That has not happened with real devices, and the backup
+        // then fails with an error. See <https://github.com/akiomik/idig/issues/113>.
+        Box::pin(async move {
+            self.ensure_writable(from)?;
+            self.ensure_writable(to)?;
+            self.inner.rename(from, to).await
+        })
+    }
+
+    fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
+        Box::pin(async move {
+            copy_tree(src, dst, self.protected_root.as_deref())
+                .await
+                .map_err(|error| IdeviceError::InternalError(error.to_string()))
+        })
+    }
+
+    fn exists<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
+        self.inner.exists(path)
+    }
+
+    fn is_dir<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
+        self.inner.is_dir(path)
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<Vec<DirEntryInfo>, IdeviceError>> {
+        self.inner.list_dir(path)
+    }
+
+    fn on_progress(&self, progress: BackupProgress) {
+        let now = Instant::now();
+        let Ok(mut last_report) = self.last_report.lock() else {
+            return;
+        };
+        if last_report.is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL) {
+            return;
+        }
+        *last_report = Some(now);
+        drop(last_report);
+
+        let percent =
+            (progress.overall_progress >= 0.0).then_some(progress.overall_progress.min(100.0));
+        (self.on_progress)(BackupProgressUpdate {
+            percent,
+            bytes_transferred: progress.session_bytes_done,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::plist::entities::BackupInfo;
+    use chrono::{DateTime, Utc};
+    use pretty_assertions::assert_eq;
+    use std::fs::{create_dir_all, metadata, read_dir, read_to_string, set_permissions, write};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_device() -> BackupDevice {
+        BackupDevice {
+            udid: "00008140-001234567890801e".to_owned(),
+            name: "My iPhone".to_owned(),
+            product_type: "iPhone17,5".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            build_version: "24C101".to_owned(),
+            will_encrypt: true,
+        }
+    }
+
+    #[test]
+    fn test_info_plist_is_readable_by_list() -> anyhow::Result<()> {
+        let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
+        let info = build_info_plist(&test_device(), date.into());
+
+        let mut bytes = Vec::new();
+        plist::to_writer_xml(&mut bytes, &info)?;
+        let parsed: BackupInfo = plist::from_bytes(&bytes)?;
+        let metadata = parsed.to_domain()?;
+
+        assert_eq!(metadata.id().value(), "00008140-001234567890801e");
+        assert_eq!(metadata.device_name(), "My iPhone");
+        assert_eq!(metadata.product_name(), "iPhone17,5");
+        assert_eq!(*metadata.last_backup_date(), date);
+        Ok(())
+    }
+
+    #[test]
+    fn test_whole_seconds() {
+        let time = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+
+        assert_eq!(
+            whole_seconds(time),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        );
+    }
+
+    #[test]
+    fn test_info_plist_uses_uppercase_udid() {
+        let info = build_info_plist(&test_device(), SystemTime::UNIX_EPOCH);
+
+        assert_eq!(
+            info.get("Unique Identifier").and_then(Value::as_string),
+            Some("00008140-001234567890801E")
+        );
+        assert_eq!(
+            info.get("Target Identifier").and_then(Value::as_string),
+            Some("00008140-001234567890801E")
+        );
+        assert_eq!(
+            info.get("Target Type").and_then(Value::as_string),
+            Some("Device")
+        );
+    }
+
+    #[test]
+    fn test_ensure_outside_accepts_other_directories() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+
+        assert!(ensure_outside(&temp.path().join("idig-backups"), &protected).is_ok());
+        assert!(ensure_outside(&temp.path().join("MobileSync"), &protected).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_outside_rejects_protected_directory_and_children() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+
+        assert!(ensure_outside(&protected, &protected).is_err());
+        assert!(ensure_outside(&protected.join("new/child"), &protected).is_err());
+        assert!(ensure_outside(&temp.path().join("MobileSync/./Backup"), &protected).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_outside_sees_through_symlinks() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+        let link = temp.path().join("shortcut");
+        symlink(&protected, &link)?;
+
+        assert!(ensure_outside(&link, &protected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_response_success() {
+        let mut response = Dictionary::new();
+        response.insert("ErrorCode".to_owned(), 0.into());
+
+        assert!(check_response(Some(&response)).is_ok());
+    }
+
+    #[test]
+    fn test_check_response_requires_a_result() {
+        assert!(check_response(None).is_err());
+        assert!(check_response(Some(&Dictionary::new())).is_err());
+    }
+
+    #[test]
+    fn test_check_response_error() {
+        let mut response = Dictionary::new();
+        response.insert("ErrorCode".to_owned(), 105.into());
+        response.insert(
+            "ErrorDescription".to_owned(),
+            "Insufficient free disk space".into(),
+        );
+
+        let result = check_response(Some(&response));
+
+        assert!(result.is_err());
+        if let Err(error) = result {
+            let message = error.to_string();
+            assert!(message.contains("105"));
+            assert!(message.contains("Insufficient free disk space"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_outside_rejects_linked_device_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(protected.join("00008140-001234567890801E"))?;
+        let output = temp.path().join("idig-backups");
+        create_dir_all(&output)?;
+        let device_dir = output.join("00008140-001234567890801E");
+        symlink(protected.join("00008140-001234567890801E"), &device_dir)?;
+
+        assert!(ensure_outside(&output, &protected).is_ok());
+        assert!(ensure_outside(&device_dir, &protected).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_backup_dir_is_owner_only() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let created = temp.path().join("new/device");
+        let existing = temp.path().join("existing");
+        create_dir_all(&existing)?;
+        set_permissions(&existing, Permissions::from_mode(0o755))?;
+
+        prepare_backup_dir(&created).await?;
+        prepare_backup_dir(&existing).await?;
+
+        for dir in [&created, &existing] {
+            let mode = metadata(dir)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        Ok(())
+    }
+
+    fn write_status(dir: &Path, state: &str) -> anyhow::Result<()> {
+        let mut status = Dictionary::new();
+        status.insert("SnapshotState".to_owned(), state.into());
+        plist::to_file_binary(dir.join("Status.plist"), &status)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_snapshot_finished() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        write_status(temp.path(), "finished")?;
+
+        assert!(ensure_snapshot_finished(temp.path()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_snapshot_finished_rejects_unfinished_backups() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        assert!(ensure_snapshot_finished(temp.path()).is_err());
+
+        write_status(temp.path(), "uploading")?;
+        let result = ensure_snapshot_finished(temp.path());
+
+        assert!(result.is_err());
+        if let Err(error) = result {
+            assert!(error.to_string().contains("uploading"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_copies_directory_contents() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let src = temp.path().join("src");
+        create_dir_all(src.join("nested/deeper"))?;
+        write(src.join("a.txt"), "a")?;
+        write(src.join("nested/deeper/b.txt"), "b")?;
+        let dst = temp.path().join("dst");
+        let delegate = ProgressDelegate::new(|_| {}, None);
+
+        delegate.copy(&src, &dst).await?;
+        delegate
+            .copy(&src.join("a.txt"), &temp.path().join("c.txt"))
+            .await?;
+
+        assert_eq!(read_to_string(dst.join("a.txt"))?, "a");
+        assert_eq!(read_to_string(dst.join("nested/deeper/b.txt"))?, "b");
+        assert_eq!(read_to_string(temp.path().join("c.txt"))?, "a");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_writes_into_protected_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+        write(protected.join("Info.plist"), "Finder's")?;
+        let device_dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(&device_dir)?;
+        write(device_dir.join("file"), "data")?;
+        symlink(&protected, device_dir.join("Snapshot"))?;
+        symlink(
+            protected.join("Info.plist"),
+            device_dir.join("Manifest.plist"),
+        )?;
+        let delegate = ProgressDelegate::new(|_| {}, Some(protected.clone()));
+
+        assert!(
+            delegate
+                .create_file_write(&device_dir.join("Snapshot/new"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_file_write(&device_dir.join("Manifest.plist"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_dir_all(&device_dir.join("Snapshot/aa"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .remove(&device_dir.join("Snapshot/Info.plist"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .rename(&device_dir.join("file"), &device_dir.join("Snapshot/file"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .copy(&device_dir.join("file"), &device_dir.join("Snapshot/file"))
+                .await
+                .is_err()
+        );
+        assert_eq!(read_to_string(protected.join("Info.plist"))?, "Finder's");
+
+        // A link inside an existing copy destination is caught too.
+        let src = device_dir.join("src");
+        create_dir_all(src.join("Snapshot"))?;
+        write(src.join("Snapshot/x"), "x")?;
+        let dst = device_dir.join("dst");
+        create_dir_all(&dst)?;
+        symlink(&protected, dst.join("Snapshot"))?;
+        assert!(delegate.copy(&src, &dst).await.is_err());
+
+        assert_eq!(read_to_string(device_dir.join("file"))?, "data");
+        assert_eq!(read_dir(&protected)?.count(), 1);
+        assert_eq!(read_to_string(protected.join("Info.plist"))?, "Finder's");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_works_inside_device_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        let delegate = ProgressDelegate::new(|_| {}, Some(protected));
+
+        delegate.create_dir_all(&dir.join("Snapshot/aa")).await?;
+        let mut file = delegate
+            .create_file_write(&dir.join("Snapshot/aa/file"))
+            .await?;
+        file.write_all(b"data")?;
+        drop(file);
+        delegate
+            .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
+            .await?;
+        delegate.copy(&dir.join("aa"), &dir.join("bb")).await?;
+        delegate.remove(&dir.join("aa")).await?;
+
+        assert_eq!(read_to_string(dir.join("bb/file"))?, "data");
+        assert!(!dir.join("aa").exists());
+        assert!(!dir.join("Snapshot/aa").exists());
+        Ok(())
+    }
+
+    /// A device's backup directory next to a stand-in for Finder's backups
+    fn finalize_fixture() -> anyhow::Result<(assert_fs::TempDir, PathBuf, PathBuf)> {
+        let temp = assert_fs::TempDir::new()?;
+        let device_dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        let finder = temp.path().join("MobileSync/Backup");
+        create_dir_all(&device_dir)?;
+        create_dir_all(&finder)?;
+        write(finder.join("Info.plist"), "Finder's")?;
+        Ok((temp, device_dir, finder))
+    }
+
+    #[test]
+    fn test_finalize_writes_info_plist_for_finished_backup() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
+
+        finalize_backup(&device_dir, &test_device(), date.into(), Some(&finder))?;
+
+        let info: BackupInfo = plist::from_file(device_dir.join("Info.plist"))?;
+        assert_eq!(info.device_name, "My iPhone");
+        Ok(())
+    }
+
+    #[test]
+    fn test_finalize_skips_info_plist_for_unfinished_backup() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "uploading")?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert!(!device_dir.join("Info.plist").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_finalize_refuses_info_plist_linked_into_protected_directory() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        symlink(finder.join("Info.plist"), device_dir.join("Info.plist"))?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(finder.join("Info.plist"))?, "Finder's");
+        Ok(())
+    }
+
+    #[test]
+    fn test_progress_is_throttled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let delegate = ProgressDelegate::new(
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+            None,
+        );
+
+        for _ in 0..10 {
+            delegate.on_progress(BackupProgress::default());
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_progress_hides_unknown_percent() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let delegate = ProgressDelegate::new(
+            move |update: BackupProgressUpdate| {
+                if let Ok(mut updates) = sink.lock() {
+                    updates.push(update);
+                }
+            },
+            None,
+        );
+
+        delegate.on_progress(BackupProgress {
+            overall_progress: -1.0,
+            session_bytes_done: 42,
+            ..BackupProgress::default()
+        });
+
+        let updates = seen.lock().map(|u| u.clone()).unwrap_or_default();
+        assert_eq!(
+            updates,
+            vec![BackupProgressUpdate {
+                percent: None,
+                bytes_transferred: 42,
+            }]
+        );
+    }
+}
