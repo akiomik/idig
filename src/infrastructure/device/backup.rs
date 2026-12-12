@@ -81,17 +81,26 @@ fn resolve_path(path: &Path) -> PathBuf {
     };
 
     let mut existing = absolute.as_path();
-    let mut missing: Vec<OsString> = Vec::new();
+    let mut missing = Vec::new();
     loop {
         if let Ok(resolved) = existing.canonicalize() {
+            // Nothing after `existing` exists yet, so none of it is a link,
+            // and `..` there leads back to the directory before it.
             return missing
                 .iter()
                 .rev()
-                .fold(resolved, |resolved, name| resolved.join(name));
+                .fold(resolved, |mut resolved, component| {
+                    if *component == Component::ParentDir {
+                        resolved.pop();
+                    } else {
+                        resolved.push(component);
+                    }
+                    resolved
+                });
         }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
+        match (existing.parent(), existing.components().next_back()) {
+            (Some(parent), Some(last)) => {
+                missing.push(last);
                 existing = parent;
             }
             _ => return absolute,
@@ -959,6 +968,25 @@ mod tests {
         assert!(ensure_outside(&protected, &protected).is_err());
         assert!(ensure_outside(&protected.join("new/child"), &protected).is_err());
         assert!(ensure_outside(&temp.path().join("MobileSync/./Backup"), &protected).is_err());
+        Ok(())
+    }
+
+    /// A name that does not exist yet is no link, so `..` after it leads to
+    /// the directory that will hold it, as it does once the backup creates it
+    #[test]
+    fn test_resolve_path_resolves_parent_directories_after_missing_names() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let root = temp.path().canonicalize()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+
+        let missing = temp.path().join("missing/../x");
+        let nested = temp.path().join("a/b/../../x/y");
+        let into_protected = temp.path().join("MobileSync/missing/../Backup");
+
+        assert_eq!(resolve_path(&missing), root.join("x"));
+        assert_eq!(resolve_path(&nested), root.join("x/y"));
+        assert!(ensure_outside(&into_protected, &protected).is_err());
         Ok(())
     }
 
