@@ -9,7 +9,6 @@ A tool for extracting files from iPhone backups.
 ## Limitations
 
 * macOS only
-* `search` and `extract` read unencrypted backups only
 
 ## Installation
 
@@ -49,6 +48,23 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --path-contains Documents \
              --output extracted-files
 ```
+
+### Encrypted Backups
+
+If a backup is encrypted ("Encrypt local backup" in Finder), `search` and
+`extract` ask for the backup password. Unlocking the backup takes a few
+seconds.
+
+- idig decrypts the backup's file list (`Manifest.db`) into a file with mode
+  `0600` in your temporary directory (`$TMPDIR`, which macOS makes private to
+  you unless you set it yourself). It deletes the file when it exits, also when
+  it is stopped with `Ctrl-C`, `Ctrl-\`, `kill`, or by closing the terminal. If
+  idig is killed with `kill -9` or crashes, the file can be left in `$TMPDIR`
+  as `idig-manifest-*.db`.
+- `extract` writes the files decrypted.
+- For scripts, idig reads the password from the `IDIG_BACKUP_PASSWORD`
+  environment variable instead of asking. Other programs you run can read
+  your environment variables, so prefer the prompt where you can.
 
 ### Working with Connected Devices
 
@@ -104,7 +120,7 @@ idig device backup --output ~/idig-backups
      (`0700`). It does not change access control lists (ACLs), so check that
      the output directory is not shared through one.
    - If backup encryption is turned on for the device, the backup is
-     encrypted, and `search` and `extract` cannot read it.
+     encrypted, and `search` and `extract` ask for its password.
    - This command gets you a backup to dig into with idig. It is not a
      replacement for Finder's backups. It asks the device for a backup the
      same way Finder does, but the part that receives and stores the backup is

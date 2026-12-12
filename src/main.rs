@@ -4,14 +4,30 @@ use anyhow::Result;
 use clap::Parser as _;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
+use idig::infrastructure::encryption::{
+    DecryptedManifest, EncryptedBackup, remove_decrypted_manifests,
+};
 use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
 };
+use libc::c_int;
+use secrecy::SecretString;
+use secrecy::zeroize::Zeroize as _;
+use std::env;
+use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::ptr;
 use std::sync::Arc;
+use tokio::signal::unix::{SignalKind, signal};
+
+/// Environment variable that supplies the password of an encrypted backup
+/// instead of a prompt
+const PASSWORD_VARIABLE: &str = "IDIG_BACKUP_PASSWORD";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -44,8 +60,8 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            let (_, db) = open_backup_database(&backup_dir).await?;
-            let file_repo = FileRepositoryImpl::new(db);
+            let backup = open_backup(&backup_dir).await?;
+            let file_repo = FileRepositoryImpl::new(backup.db);
             let search_service = SearchService::new();
 
             let params =
@@ -63,16 +79,25 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            let (backup_path, db) = open_backup_database(&backup_dir).await?;
-            let file_repo = FileRepositoryImpl::new(db);
+            let backup = open_backup(&backup_dir).await?;
+            let file_repo = FileRepositoryImpl::new(backup.db);
             let extract_service = ExtractService::new();
 
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
 
-            let result = extract_service
-                .extract(&file_repo, backup_path, &output, params)
-                .await?;
+            let result = match &backup.encryption {
+                Some((encrypted, _)) => {
+                    extract_service
+                        .extract_from(&file_repo, encrypted, &output, params)
+                        .await?
+                }
+                None => {
+                    extract_service
+                        .extract(&file_repo, &backup.path, &output, params)
+                        .await?
+                }
+            };
 
             display_service.display_extract_results(&result);
         }
@@ -153,9 +178,19 @@ fn expand_tilde(path: &Path) -> PathBuf {
     PathBuf::from(shellexpand::tilde(&path_str).as_ref())
 }
 
-/// Opens the `Manifest.db` of the backup in `backup_dir`, returning the
-/// expanded backup path alongside the connection
-async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseConnection)> {
+/// A backup opened for `search` and `extract`
+struct OpenedBackup {
+    /// The backup directory, with `~` expanded
+    path: PathBuf,
+    db: DatabaseConnection,
+    /// For an encrypted backup, its keys and the decrypted Manifest.db, which
+    /// is deleted when this is dropped
+    encryption: Option<(EncryptedBackup, DecryptedManifest)>,
+}
+
+/// Opens the `Manifest.db` of the backup in `backup_dir`, asking for the
+/// password if the backup is encrypted
+async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let backup_dir_str = backup_dir.to_string_lossy();
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
@@ -176,13 +211,205 @@ async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseCon
     if DatabaseConnection::has_non_sqlite_header(&manifest_path)
         && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
     {
-        return Err(anyhow::anyhow!(
-            "This backup is encrypted, and idig cannot read encrypted backups yet: {}",
-            backup_path.display()
-        ));
+        let password = read_password()?;
+        // Installed after the prompt, which turns off echo on the terminal and
+        // would leave it off if idig exited from the handler.
+        remove_decrypted_manifests_on_signal()?;
+        eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
+        let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
+        let manifest = encrypted.decrypt_manifest()?;
+        // Paths with `?` or `%` break this URL, as below (#117)
+        let db_url = format!("sqlite://{}", manifest.path().display());
+        let db = DatabaseConnection::new(&db_url).await?;
+        return Ok(OpenedBackup {
+            path: backup_path,
+            db,
+            encryption: Some((encrypted, manifest)),
+        });
     }
 
+    // Not escaped: a backup path with `?` or `%` cannot be opened (#117)
     let db_url = format!("sqlite://{}", manifest_path.display());
     let db = DatabaseConnection::new(&db_url).await?;
-    Ok((backup_path, db))
+    Ok(OpenedBackup {
+        path: backup_path,
+        db,
+        encryption: None,
+    })
+}
+
+/// Removes the decrypted copy of Manifest.db and exits when idig is
+/// interrupted or terminated, since destructors do not run then
+///
+/// The handler runs on a worker thread, so it responds even while the main
+/// thread is busy extracting files.
+fn remove_decrypted_manifests_on_signal() -> Result<()> {
+    for (number, status) in signals_to_handle()? {
+        // Registered here, before anything is decrypted, rather than in the task.
+        let mut received = signal(SignalKind::from_raw(number))?;
+        tokio::spawn(async move {
+            if received.recv().await.is_some() {
+                remove_decrypted_manifests();
+                eprintln!();
+                process::exit(status);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The signals that would stop idig, each with the exit status a shell
+/// reports for it (128 plus the signal number)
+///
+/// Signals that were ignored when idig started are left out, so they stay
+/// ignored: `nohup` ignores SIGHUP, and shells start background jobs with
+/// SIGINT and SIGQUIT ignored. Installing a handler would replace that.
+fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
+    let mut handled = Vec::new();
+    for (number, status) in [
+        (libc::SIGINT, 130),
+        (libc::SIGTERM, 143),
+        (libc::SIGHUP, 129),
+        (libc::SIGQUIT, 131),
+    ] {
+        if !is_ignored(number)? {
+            handled.push((number, status));
+        }
+    }
+    Ok(handled)
+}
+
+/// Returns whether the signal `number` is currently ignored
+fn is_ignored(number: c_int) -> Result<bool> {
+    // SAFETY: `sigaction` is a plain C struct, valid when all zero.
+    let mut current: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: with a null new action, `sigaction` only writes the current
+    // action into `current`, which is valid for writes.
+    let result = unsafe { libc::sigaction(number, ptr::null(), &raw mut current) };
+    if result != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // Read only the handler, which `sigaction` sets on success. The C library
+    // need not leave the rest of the struct initialized (glibc copies parts
+    // of a temporary), so the struct is never used as a whole.
+    Ok(current.sa_sigaction == libc::SIG_IGN)
+}
+
+/// Moves `password` into a `SecretString` and clears the original
+///
+/// `SecretString::from(String)` can reallocate when it shrinks the buffer,
+/// leaving the old buffer uncleared, so this copies into an exactly sized
+/// buffer instead.
+fn take_password(password: &mut String) -> SecretString {
+    let secret = SecretString::from(password.as_str());
+    password.zeroize();
+    secret
+}
+
+/// Reads the password of an encrypted backup from `IDIG_BACKUP_PASSWORD`, or
+/// asks for it on the terminal without echoing it
+fn read_password() -> Result<SecretString> {
+    if let Ok(mut password) = env::var(PASSWORD_VARIABLE) {
+        return Ok(take_password(&mut password));
+    }
+    rpassword::prompt_password("Password for the encrypted backup: ")
+        .map(|mut password| take_password(&mut password))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to read the backup password ({error}). Run idig in a terminal, \
+                 or set {PASSWORD_VARIABLE}."
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::ExposeSecret as _;
+
+    /// Set in the child process that [`test_signal_dispositions`] starts
+    const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
+
+    /// Sets the disposition of the signal `number` in this process
+    fn set_disposition(number: c_int, handler: libc::sighandler_t) {
+        // SAFETY: SIG_IGN and SIG_DFL install no handler code; this runs only
+        // in the child process, which no other test shares.
+        unsafe { libc::signal(number, handler) };
+    }
+
+    /// Checks which signals idig handles, starting from known dispositions
+    ///
+    /// Dispositions belong to the whole process and are inherited from
+    /// whatever started the tests (`nohup` or a background job ignores
+    /// some). So the checks run in a child process, this test binary run again
+    /// with only this test, which sets every disposition it relies on.
+    #[test]
+    fn test_signal_dispositions() -> Result<()> {
+        if env::var_os(SIGNAL_CHILD).is_some() {
+            return check_signal_dispositions();
+        }
+        let output = process::Command::new(env::current_exe()?)
+            .args(["--exact", "tests::test_signal_dispositions", "--nocapture"])
+            .env(SIGNAL_CHILD, "1")
+            .output()?;
+
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Make sure the child ran the checks rather than filtering them out.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    fn check_signal_dispositions() -> Result<()> {
+        let all = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+        for number in all {
+            set_disposition(number, libc::SIG_DFL);
+        }
+        set_disposition(libc::SIGUSR2, libc::SIG_DFL);
+        assert!(!is_ignored(libc::SIGUSR2)?);
+        set_disposition(libc::SIGUSR2, libc::SIG_IGN);
+        assert!(is_ignored(libc::SIGUSR2)?);
+
+        assert_eq!(
+            signals_to_handle()?,
+            [
+                (libc::SIGINT, 130),
+                (libc::SIGTERM, 143),
+                (libc::SIGHUP, 129),
+                (libc::SIGQUIT, 131)
+            ]
+        );
+
+        // `nohup` starts idig with SIGHUP ignored, and a shell starts a
+        // background job with SIGINT and SIGQUIT ignored.
+        set_disposition(libc::SIGHUP, libc::SIG_IGN);
+        assert_eq!(
+            signals_to_handle()?,
+            [
+                (libc::SIGINT, 130),
+                (libc::SIGTERM, 143),
+                (libc::SIGQUIT, 131)
+            ]
+        );
+        set_disposition(libc::SIGINT, libc::SIG_IGN);
+        set_disposition(libc::SIGQUIT, libc::SIG_IGN);
+        assert_eq!(signals_to_handle()?, [(libc::SIGTERM, 143)]);
+        Ok(())
+    }
+
+    // Checks the length only, which `String::clear` would also pass (#119).
+    #[test]
+    fn test_take_password_clears_the_original() {
+        let mut typed = String::with_capacity(64);
+        typed.push_str("correct horse");
+
+        let password = take_password(&mut typed);
+
+        assert_eq!(password.expose_secret(), "correct horse");
+        assert!(typed.is_empty());
+    }
 }

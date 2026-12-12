@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `search` and `extract` read encrypted backups. They ask for the backup
+  password, or read it from `IDIG_BACKUP_PASSWORD`
+  ([#116](https://github.com/akiomik/idig/pull/116)).
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

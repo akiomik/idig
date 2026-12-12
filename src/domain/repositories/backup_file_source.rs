@@ -1,0 +1,20 @@
+//! Access to the contents of the files in a backup
+
+use anyhow::Result;
+use std::path::Path;
+
+use crate::domain::entities::File;
+
+/// Reads the contents of files stored in a backup
+pub trait BackupFileSource {
+    /// Returns whether the backup holds data for `file`
+    ///
+    /// Directories and some empty files have no data in a backup.
+    fn has_data(&self, file: &File) -> bool;
+
+    /// Writes the contents of `file` to `destination`, replacing it if it exists
+    ///
+    /// # Errors
+    /// Returns an error if the data cannot be read, decoded, or written
+    fn write_file(&self, file: &File, destination: &Path) -> Result<()>;
+}

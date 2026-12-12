@@ -375,7 +375,7 @@ impl DisplayService {
         if summary.device.will_encrypt {
             output.push_str(
                 "\n\nNote: this device encrypts its backups. \
-                 `idig search` and `idig extract` support unencrypted backups only.",
+                 `idig search` and `idig extract` ask for the backup password.",
             );
         }
         output
@@ -635,11 +635,11 @@ mod tests {
 
         assert!(output.contains("Backup completed: My iPhone (00008140-001234567890801E)"));
         assert!(output.contains("/backups/00008140-001234567890801E"));
-        assert!(output.contains("unencrypted backups only"));
+        assert!(output.contains("ask for the backup password"));
         assert!(
             !service
                 .format_backup_summary(&unencrypted)
-                .contains("unencrypted backups only")
+                .contains("encrypts its backups")
         );
     }
 
