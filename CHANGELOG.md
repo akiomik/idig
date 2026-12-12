@@ -13,6 +13,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   password, or read it from `IDIG_BACKUP_PASSWORD`
   ([#116](https://github.com/akiomik/idig/pull/116)).
 
+### Fixed
+
+- `device backup` replaces a directory when the device moves an item onto it,
+  as libimobiledevice does, instead of failing the backup when the directory
+  is not empty.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

@@ -368,6 +368,25 @@ async fn copy_tree(src: &Path, dst: &Path, protected_root: Option<&Path>) -> io:
     Ok(())
 }
 
+/// Removes `to` if it is a directory, so that moving `from` onto it replaces
+/// it, as libimobiledevice does
+///
+/// A plain rename fails when `to` is a non-empty directory. Nothing is removed
+/// unless `from` exists and lies outside `to`, and links are not followed: a
+/// link at `to` is replaced by the rename itself.
+async fn clear_move_destination(from: &Path, to: &Path) -> io::Result<()> {
+    fs::symlink_metadata(from).await?;
+    if from.starts_with(to) {
+        return Ok(());
+    }
+    match fs::symlink_metadata(to).await {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(to).await,
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Drops the sub-second part of `time`, matching the dates Finder writes
 fn whole_seconds(time: SystemTime) -> SystemTime {
     time.duration_since(UNIX_EPOCH)
@@ -496,12 +515,12 @@ where
         from: &'a Path,
         to: &'a Path,
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        // Known gap: like a plain rename, this fails when `to` is a non-empty
-        // directory. That has not happened with real devices, and the backup
-        // then fails with an error. See <https://github.com/akiomik/idig/issues/113>.
         Box::pin(async move {
             self.ensure_writable(from)?;
             self.ensure_writable(to)?;
+            clear_move_destination(from, to)
+                .await
+                .map_err(|error| IdeviceError::InternalError(error.to_string()))?;
             self.inner.rename(from, to).await
         })
     }
@@ -771,6 +790,63 @@ mod tests {
         assert_eq!(read_to_string(dst.join("a.txt"))?, "a");
         assert_eq!(read_to_string(dst.join("nested/deeper/b.txt"))?, "b");
         assert_eq!(read_to_string(temp.path().join("c.txt"))?, "a");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_rename_replaces_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("Snapshot/aa"))?;
+        write(dir.join("Snapshot/aa/new"), "new")?;
+        create_dir_all(dir.join("aa"))?;
+        write(dir.join("aa/old"), "old")?;
+        let delegate = ProgressDelegate::new(|_| {}, None);
+
+        delegate
+            .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
+            .await?;
+
+        assert_eq!(read_to_string(dir.join("aa/new"))?, "new");
+        assert!(!dir.join("aa/old").exists());
+        assert!(!dir.join("Snapshot/aa").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_rename_never_removes_its_own_source() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("aa/inner"))?;
+        write(dir.join("aa/inner/file"), "kept")?;
+        let delegate = ProgressDelegate::new(|_| {}, None);
+
+        // Onto its own parent, and onto itself
+        drop(
+            delegate
+                .rename(&dir.join("aa/inner"), &dir.join("aa"))
+                .await,
+        );
+        drop(delegate.rename(&dir.join("aa"), &dir.join("aa")).await);
+
+        assert_eq!(read_to_string(dir.join("aa/inner/file"))?, "kept");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_rename_keeps_directory_when_source_is_missing() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("aa"))?;
+        write(dir.join("aa/old"), "old")?;
+        let delegate = ProgressDelegate::new(|_| {}, None);
+
+        let result = delegate
+            .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(dir.join("aa/old"))?, "old");
         Ok(())
     }
 
