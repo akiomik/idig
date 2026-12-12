@@ -13,6 +13,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   password, or read it from `IDIG_BACKUP_PASSWORD`
   ([#116](https://github.com/akiomik/idig/pull/116)).
 
+### Fixed
+
+- `device pull` refuses to follow symbolic links inside the output directory,
+  which could redirect writes outside it.
+- `device pull` reports a device file whose name differs from an earlier one
+  only in case, instead of overwriting the earlier file on a case-insensitive
+  volume and counting both as pulled.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

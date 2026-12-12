@@ -82,7 +82,10 @@ idig device ls
    are in the device's media directory, which holds the camera roll (`/DCIM`),
    `/Downloads`, `/Books`, and similar. Each file keeps its device path under
    the output directory, so the example below writes
-   `pulled-files/DCIM/100APPLE/...`.
+   `pulled-files/DCIM/100APPLE/...`. idig does not follow symbolic links inside
+   the output directory. Two device files whose names differ only in case
+   cannot both be kept on a case-insensitive volume, the macOS default, so
+   idig keeps the first and reports the second as an error.
 
 ```bash
 idig device pull /DCIM/100APPLE --output pulled-files
