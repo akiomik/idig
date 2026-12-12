@@ -226,14 +226,12 @@ impl DeviceBackup {
     {
         prepare_backup_dir(backup_dir).await?;
         Self::transfer(provider, device, output_root, on_progress).await?;
-        ensure_snapshot_finished(backup_dir)?;
-
-        let info = build_info_plist(device, whole_seconds(SystemTime::now()));
-        let info_path = backup_dir.join("Info.plist");
-        // An existing Info.plist may be a link into Finder's directory.
-        ensure_outside_finder_backups(&info_path)?;
-        plist::to_file_xml(&info_path, &info)
-            .with_context(|| format!("Failed to write {}", info_path.display()))
+        finalize_backup(
+            backup_dir,
+            device,
+            whole_seconds(SystemTime::now()),
+            finder_backup_root().as_deref(),
+        )
     }
 
     /// Runs the mobilebackup2 exchange that copies the backup to the host
@@ -296,6 +294,29 @@ fn check_response(response: Option<&Dictionary>) -> Result<()> {
             "Device did not report whether the backup succeeded: {description}"
         )),
     }
+}
+
+/// Writes Info.plist for the backup in `backup_dir`, once the device has
+/// finished it
+///
+/// `list` shows a backup only if it has Info.plist, so an unfinished backup
+/// must not get one. An existing Info.plist may be a link, so it is not
+/// written through a link into `protected_root`.
+fn finalize_backup(
+    backup_dir: &Path,
+    device: &BackupDevice,
+    date: SystemTime,
+    protected_root: Option<&Path>,
+) -> Result<()> {
+    ensure_snapshot_finished(backup_dir)?;
+
+    let info = build_info_plist(device, date);
+    let info_path = backup_dir.join("Info.plist");
+    if let Some(root) = protected_root {
+        ensure_outside(&info_path, root)?;
+    }
+    plist::to_file_xml(&info_path, &info)
+        .with_context(|| format!("Failed to write {}", info_path.display()))
 }
 
 /// Fails unless the device marked the backup in `backup_dir` as finished
@@ -534,7 +555,7 @@ mod tests {
     use crate::infrastructure::plist::entities::BackupInfo;
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
-    use std::fs::{create_dir_all, metadata, read_to_string, set_permissions, write};
+    use std::fs::{create_dir_all, metadata, read_dir, read_to_string, set_permissions, write};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
@@ -761,6 +782,7 @@ mod tests {
         write(protected.join("Info.plist"), "Finder's")?;
         let device_dir = temp.path().join("idig-backups/00008140-001234567890801E");
         create_dir_all(&device_dir)?;
+        write(device_dir.join("file"), "data")?;
         symlink(&protected, device_dir.join("Snapshot"))?;
         symlink(
             protected.join("Info.plist"),
@@ -794,13 +816,13 @@ mod tests {
         );
         assert!(
             delegate
-                .rename(&device_dir.join("a"), &device_dir.join("Snapshot/a"))
+                .rename(&device_dir.join("file"), &device_dir.join("Snapshot/file"))
                 .await
                 .is_err()
         );
         assert!(
             delegate
-                .copy(&device_dir.join("a"), &device_dir.join("Snapshot/a"))
+                .copy(&device_dir.join("file"), &device_dir.join("Snapshot/file"))
                 .await
                 .is_err()
         );
@@ -814,10 +836,96 @@ mod tests {
         create_dir_all(&dst)?;
         symlink(&protected, dst.join("Snapshot"))?;
         assert!(delegate.copy(&src, &dst).await.is_err());
-        assert!(!protected.join("x").exists());
 
-        delegate.create_dir_all(&device_dir.join("aa")).await?;
-        assert!(device_dir.join("aa").is_dir());
+        assert_eq!(read_to_string(device_dir.join("file"))?, "data");
+        assert_eq!(read_dir(&protected)?.count(), 1);
+        assert_eq!(read_to_string(protected.join("Info.plist"))?, "Finder's");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delegate_works_inside_device_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let protected = temp.path().join("MobileSync/Backup");
+        create_dir_all(&protected)?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        let delegate = ProgressDelegate::new(|_| {}, Some(protected));
+
+        delegate.create_dir_all(&dir.join("Snapshot/aa")).await?;
+        let mut file = delegate
+            .create_file_write(&dir.join("Snapshot/aa/file"))
+            .await?;
+        file.write_all(b"data")?;
+        drop(file);
+        delegate
+            .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
+            .await?;
+        delegate.copy(&dir.join("aa"), &dir.join("bb")).await?;
+        delegate.remove(&dir.join("aa")).await?;
+
+        assert_eq!(read_to_string(dir.join("bb/file"))?, "data");
+        assert!(!dir.join("aa").exists());
+        assert!(!dir.join("Snapshot/aa").exists());
+        Ok(())
+    }
+
+    /// A device's backup directory next to a stand-in for Finder's backups
+    fn finalize_fixture() -> anyhow::Result<(assert_fs::TempDir, PathBuf, PathBuf)> {
+        let temp = assert_fs::TempDir::new()?;
+        let device_dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        let finder = temp.path().join("MobileSync/Backup");
+        create_dir_all(&device_dir)?;
+        create_dir_all(&finder)?;
+        write(finder.join("Info.plist"), "Finder's")?;
+        Ok((temp, device_dir, finder))
+    }
+
+    #[test]
+    fn test_finalize_writes_info_plist_for_finished_backup() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
+
+        finalize_backup(&device_dir, &test_device(), date.into(), Some(&finder))?;
+
+        let info: BackupInfo = plist::from_file(device_dir.join("Info.plist"))?;
+        assert_eq!(info.device_name, "My iPhone");
+        Ok(())
+    }
+
+    #[test]
+    fn test_finalize_skips_info_plist_for_unfinished_backup() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "uploading")?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert!(!device_dir.join("Info.plist").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_finalize_refuses_info_plist_linked_into_protected_directory() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        symlink(finder.join("Info.plist"), device_dir.join("Info.plist"))?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(finder.join("Info.plist"))?, "Finder's");
         Ok(())
     }
 

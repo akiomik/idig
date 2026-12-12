@@ -292,6 +292,8 @@ mod tests {
     use predicates::path;
     use pretty_assertions::assert_eq;
     use std::collections::{BTreeMap, HashSet};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     enum MockEntry {
         File(Vec<u8>),
@@ -599,6 +601,68 @@ mod tests {
         output.child("Media/movie.mov").assert("new contents");
         assert_eq!(fs::read_to_string(&taken)?, "unrelated");
         assert_eq!(partial_files(&output.path().join("Media"))?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_replaces_linked_file_without_following_it() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/a.txt", "new");
+        let output = TempDir::new()?;
+        let elsewhere = TempDir::new()?;
+        let target = elsewhere.child("important.txt");
+        target.write_str("important")?;
+        output.child("Media").create_dir_all()?;
+        symlink(target.path(), output.path().join("Media/a.txt"))?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        target.assert("important");
+        let pulled = output.path().join("Media/a.txt");
+        assert!(fs::symlink_metadata(&pulled)?.is_file());
+        assert_eq!(fs::read_to_string(pulled)?, "new");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_accepts_linked_output_root() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/a.txt", "a");
+        let real = TempDir::new()?;
+        let links = TempDir::new()?;
+        let output = links.path().join("out");
+        symlink(real.path(), &output)?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", &output)
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        real.child("Media/a.txt").assert("a");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pull_file_with_longest_name() -> Result<()> {
+        let name = format!("{}.txt", "a".repeat(251));
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file(&format!("/Media/{name}"), "long");
+        let output = TempDir::new()?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        output.child(format!("Media/{name}")).assert("long");
         Ok(())
     }
 
