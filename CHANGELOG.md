@@ -29,9 +29,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `list` shows each backup's folder name as its ID, instead of the device's
   UDID, so several backups of the same device can be told apart. The name keeps
-  its case and matches the folder on disk.
+  its case and matches the folder on disk
+  ([#114](https://github.com/akiomik/idig/pull/114)).
 - `list` shows backups of devices with 40-character UDIDs, and warns about
-  backups it cannot read instead of omitting them silently.
+  backups it cannot read instead of omitting them silently
+  ([#114](https://github.com/akiomik/idig/pull/114)).
 
 ## [0.2.1] - 2026-10-22
 
