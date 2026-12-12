@@ -13,10 +13,11 @@ class ReleaseNotesTest(unittest.TestCase):
 
     def test_current_release_has_only_its_own_changes(self):
         changelog = (Path(__file__).resolve().parents[2] / "CHANGELOG.md").read_text()
-        body = release_notes(changelog, "v0.2.1")
-        self.assertTrue(body.startswith("## Fixed\n"))
-        self.assertIn("## Security\n", body)
-        self.assertNotIn("list (`ls`) command", body)
+        body = release_notes(changelog, "v0.3.0")
+        self.assertTrue(body.startswith("## Added\n"))
+        self.assertIn("## Changed\n", body)
+        self.assertIn("## Fixed\n", body)
+        self.assertNotIn("Restore macOS x86_64 release archives", body)
         self.assertNotIn("## [Unreleased]", body)
 
     def test_fails_for_a_missing_version(self):

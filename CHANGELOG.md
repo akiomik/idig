@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Added
 
 - `idig device ls` lists devices connected over USB or Wi-Fi
@@ -76,7 +78,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/akiomik/idig/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/akiomik/idig/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/akiomik/idig/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/akiomik/idig/releases/tag/v0.1.0
