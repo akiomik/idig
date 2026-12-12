@@ -2,7 +2,8 @@
 
 // BackupEntry is no longer used since ListService only returns Metadata
 use crate::{
-    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, Metadata, PullResult,
+    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, Metadata, MetadataListing,
+    MetadataLoadFailure, PullResult,
 };
 use tabled::{Table, Tabled, settings::Style};
 
@@ -149,6 +150,33 @@ impl DisplayService {
     pub fn display_backup_list(&self, backups: &[crate::Metadata]) {
         // Simply delegate to display_metadata_list since they do the same thing now
         self.display_metadata_list(backups);
+    }
+
+    /// Displays the backups in `listing`, then warns on stderr about backups
+    /// whose metadata could not be loaded
+    #[inline]
+    pub fn display_metadata_listing(&self, listing: &MetadataListing) {
+        self.display_metadata_list(&listing.backups);
+        if !listing.failures.is_empty() {
+            eprint!("{}", self.format_metadata_load_failures(&listing.failures));
+        }
+    }
+
+    /// Formats warnings for backups whose metadata could not be loaded
+    #[must_use]
+    #[inline]
+    pub fn format_metadata_load_failures(&self, failures: &[MetadataLoadFailure]) -> String {
+        failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "Warning: could not read the backup in {}: {}\n",
+                    failure.path.display(),
+                    failure.error
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat()
     }
 
     /// Displays a list of metadata in a formatted table (without directory paths)
@@ -391,6 +419,7 @@ mod tests {
         BackupDevice, ConnectionType, Domain, ExtractError, FileFlags, FileId, PullError,
         RelativePath,
     };
+    use std::path::PathBuf;
 
     fn create_test_file(id: &str, domain: &str, path: &str) -> Result<File> {
         // Create a valid 40-character SHA1 hash by padding the id
@@ -620,5 +649,25 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1024), "1.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    #[test]
+    fn test_format_metadata_load_failures() {
+        let service = DisplayService::new();
+        let failures = vec![
+            MetadataLoadFailure::new(
+                PathBuf::from("/backups/broken"),
+                "Failed to parse Info.plist file".to_owned(),
+            ),
+            MetadataLoadFailure::new(PathBuf::from("/backups/other"), "Bad date".to_owned()),
+        ];
+
+        let output = service.format_metadata_load_failures(&failures);
+
+        assert_eq!(
+            output,
+            "Warning: could not read the backup in /backups/broken: Failed to parse Info.plist file\n\
+             Warning: could not read the backup in /backups/other: Bad date\n"
+        );
     }
 }

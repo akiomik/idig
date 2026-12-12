@@ -1,4 +1,4 @@
-use crate::domain::entities::Metadata;
+use crate::domain::entities::MetadataListing;
 use crate::domain::repositories::MetadataRepository;
 use anyhow::Result;
 use std::sync::Arc;
@@ -22,12 +22,13 @@ impl<R: MetadataRepository> ListService<R> {
     /// Lists all available backups using the repository
     ///
     /// # Returns
-    /// * `Result<Vec<Metadata>>` - List of backup metadata or an error
+    /// * `Result<MetadataListing>` - The backups found, including those whose
+    ///   metadata could not be loaded, or an error
     ///
     /// # Errors
     /// Returns an error if the repository cannot access the data source
     #[inline]
-    pub async fn list_backups(&self) -> Result<Vec<Metadata>>
+    pub async fn list_backups(&self) -> Result<MetadataListing>
     where
         R: Send + Sync,
     {
@@ -38,6 +39,7 @@ impl<R: MetadataRepository> ListService<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::entities::Metadata;
     use crate::domain::value_objects::MetadataId;
     use anyhow::{Context as _, Result};
     use chrono::{DateTime, Utc};
@@ -99,12 +101,15 @@ mod tests {
                 .with_context(|| "Backup does not exist")
         }
 
-        async fn find_all(&self) -> Result<Vec<Metadata>> {
+        async fn find_all(&self) -> Result<MetadataListing> {
             if self.should_error {
                 return Err(anyhow::anyhow!("{}", self.error_message));
             }
 
-            Ok(self.all_metadata.clone())
+            Ok(MetadataListing {
+                backups: self.all_metadata.clone(),
+                failures: Vec::new(),
+            })
         }
     }
 
@@ -116,6 +121,7 @@ mod tests {
 
         Ok(Metadata::new(
             metadata_id,
+            id.to_owned(),
             device_name.to_owned(),
             product_name.to_owned(),
             last_backup_date,
@@ -142,10 +148,10 @@ mod tests {
         let results = service.list_backups().await?;
 
         // Verify results
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.backups.len(), 3);
 
         // Check that all expected metadata is present
-        let device_names: Vec<&str> = results.iter().map(Metadata::device_name).collect();
+        let device_names: Vec<&str> = results.backups.iter().map(Metadata::device_name).collect();
         assert!(device_names.contains(&"iPhone 15"));
         assert!(device_names.contains(&"iPad Pro"));
         assert!(device_names.contains(&"iPhone 14"));
@@ -164,7 +170,7 @@ mod tests {
         let results = service.list_backups().await?;
 
         // Verify results
-        assert_eq!(results.len(), 0);
+        assert!(results.backups.is_empty());
 
         Ok(())
     }

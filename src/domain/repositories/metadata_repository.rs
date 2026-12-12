@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::domain::entities::Metadata;
+use crate::domain::entities::{Metadata, MetadataListing};
 use crate::domain::value_objects::MetadataId;
 
 /// Repository trait for `Metadata` operations
@@ -26,8 +26,11 @@ pub trait MetadataRepository {
 
     /// Lists all available backup metadata
     ///
+    /// A backup whose metadata cannot be loaded is reported in
+    /// [`MetadataListing::failures`] instead of failing the whole listing.
+    ///
     /// # Returns
-    /// * `Result<Vec<Metadata>>` - List of all backup metadata or an error
+    /// * `Result<MetadataListing>` - The backups found, or an error
     ///
     /// # Errors
     /// Returns an error if there's an issue accessing the data source
@@ -35,5 +38,5 @@ pub trait MetadataRepository {
         async_fn_in_trait,
         reason = "This trait is only used internally and Send bounds are handled explicitly"
     )]
-    async fn find_all(&self) -> Result<Vec<Metadata>>;
+    async fn find_all(&self) -> Result<MetadataListing>;
 }

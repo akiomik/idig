@@ -23,18 +23,21 @@ pub struct BackupInfo {
 }
 
 impl BackupInfo {
-    /// Converts the plist representation to domain `Metadata`
+    /// Converts the plist representation to domain `Metadata` for the backup
+    /// identified by `id`
+    ///
+    /// The UDID is kept as written. Devices use either 25-character UDIDs
+    /// (`XXXXXXXX-XXXXXXXXXXXXXXXX`) or, before 2018, 40 hexadecimal characters.
     ///
     /// # Errors
-    /// Returns an error if the metadata ID format is invalid or if the date parsing fails
+    /// Returns an error if the date parsing fails
     #[inline]
-    pub fn to_domain(self) -> Result<Metadata> {
-        let metadata_id = MetadataId::new(&self.unique_identifier)
-            .map_err(|e| anyhow::anyhow!("Invalid FileId: {e}"))?;
+    pub fn to_domain(self, id: MetadataId) -> Result<Metadata> {
         let last_backup_date = self.last_backup_date.parse()?;
 
         Ok(Metadata::new(
-            metadata_id,
+            id,
+            self.unique_identifier,
             self.device_name,
             self.product_name,
             last_backup_date,
@@ -46,6 +49,10 @@ impl BackupInfo {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
+
+    fn test_id() -> Result<MetadataId> {
+        MetadataId::new("00008110-000A1B2C3D4E801E")
+    }
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -57,10 +64,11 @@ mod tests {
             last_backup_date: "2024-01-15T10:30:00Z".to_owned(),
         };
 
-        let metadata = backup_info.to_domain()?;
+        let metadata = backup_info.to_domain(test_id()?)?;
 
         // Verify all fields are correctly mapped from BackupInfo to Metadata
-        assert_eq!(metadata.id().value(), "a1b2c3d4e5f67890123456789");
+        assert_eq!(metadata.id().value(), "00008110-000A1B2C3D4E801E");
+        assert_eq!(metadata.udid(), "a1b2c3d4e5f67890123456789");
         assert_eq!(metadata.device_name(), "iPhone 15 Pro");
         assert_eq!(metadata.product_name(), "iPhone16,1");
 
@@ -71,26 +79,22 @@ mod tests {
     }
 
     #[test]
-    fn test_to_domain_propagates_metadata_id_error() {
+    fn test_to_domain_accepts_40_character_udid() -> Result<()> {
         let backup_info = BackupInfo {
-            unique_identifier: "invalid".to_owned(), // Invalid MetadataId
-            device_name: "iPhone 15 Pro".to_owned(),
-            product_name: "iPhone16,1".to_owned(),
+            unique_identifier: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+            device_name: "iPhone X".to_owned(),
+            product_name: "iPhone X".to_owned(),
             last_backup_date: "2024-01-15T10:30:00Z".to_owned(),
         };
 
-        let result = backup_info.to_domain();
-        assert!(result.is_err());
+        let metadata = backup_info.to_domain(test_id()?)?;
 
-        // Verify that MetadataId validation error is properly wrapped
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Invalid FileId"));
-        }
+        assert_eq!(metadata.udid(), "0123456789ABCDEF0123456789ABCDEF01234567");
+        Ok(())
     }
 
     #[test]
-    fn test_to_domain_propagates_date_parse_error() {
+    fn test_to_domain_propagates_date_parse_error() -> Result<()> {
         let backup_info = BackupInfo {
             unique_identifier: "a1b2c3d4e5f67890123456789".to_owned(),
             device_name: "iPhone 15 Pro".to_owned(),
@@ -98,7 +102,7 @@ mod tests {
             last_backup_date: "not-a-date".to_owned(), // Invalid date format
         };
 
-        let result = backup_info.to_domain();
+        let result = backup_info.to_domain(test_id()?);
         assert!(result.is_err());
 
         // Verify that date parsing error is propagated
@@ -110,6 +114,7 @@ mod tests {
                     || error_message.contains("premature end of input")
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -131,7 +136,7 @@ mod tests {
             };
 
             let metadata = backup_info
-                .to_domain()
+                .to_domain(test_id()?)
                 .map_err(|e| anyhow::anyhow!("Failed to parse {description}: {e}"))?;
 
             // Just verify that conversion succeeds and basic fields are preserved
@@ -151,7 +156,7 @@ mod tests {
             last_backup_date: "2024-01-15T10:30:00Z".to_owned(),
         };
 
-        let metadata = backup_info.to_domain()?;
+        let metadata = backup_info.to_domain(test_id()?)?;
 
         assert_eq!(
             metadata.device_name(),
