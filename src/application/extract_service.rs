@@ -130,7 +130,8 @@ impl ExtractService {
             return Ok(false);
         }
 
-        // Create parent directories if they don't exist
+        // Create parent directories if they don't exist. This and the write
+        // follow symbolic links in the output directory (#133).
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create parent directory: {}", parent.display())
