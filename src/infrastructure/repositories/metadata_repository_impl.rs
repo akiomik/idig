@@ -82,8 +82,11 @@ impl MetadataRepository for MetadataRepositoryImpl {
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
 
-            // Folders without Info.plist, such as other tools' data, are not backups.
-            if !path.is_dir() || !path.join("Info.plist").exists() {
+            // Folders without Info.plist, such as other tools' data, are not
+            // backups. If checking for it fails, for example because the
+            // folder cannot be read, it may be a backup, so loading it reports
+            // the error.
+            if !path.is_dir() || matches!(path.join("Info.plist").try_exists(), Ok(false)) {
                 continue;
             }
 
@@ -129,7 +132,8 @@ impl MetadataRepositoryImpl {
         let id = MetadataId::new(folder_name)?;
 
         let info_plist_path = backup_directory.join("Info.plist");
-        if !info_plist_path.exists() {
+        // If checking fails, reading it below reports the cause.
+        if matches!(info_plist_path.try_exists(), Ok(false)) {
             return Err(anyhow::anyhow!(
                 "Info.plist file not found: {}",
                 info_plist_path.display()
@@ -160,6 +164,8 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use pretty_assertions::assert_eq;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     // Helper to create a valid Info.plist content
     fn create_valid_plist_content() -> String {
@@ -482,6 +488,34 @@ mod tests {
         let udids: Vec<&str> = listing.backups.iter().map(Metadata::udid).collect();
         assert_eq!(udids, vec![udid]);
         assert!(listing.failures.is_empty());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_all_reports_info_plist_that_cannot_be_checked() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        temp_dir
+            .child("a1b2c3d4e5f67890123456789")
+            .child("Info.plist")
+            .write_str(&create_valid_plist_content())?;
+        // Checking for this Info.plist fails, as it does when the folder
+        // cannot be read, for example a backup made with sudo. It may be a
+        // backup, so it must not be skipped like a folder without Info.plist.
+        let unreadable = temp_dir.child("unreadable");
+        unreadable.create_dir_all()?;
+        symlink("Info.plist", unreadable.path().join("Info.plist"))?;
+
+        let repo = MetadataRepositoryImpl::new(temp_dir.path());
+        let listing = repo.find_all().await?;
+
+        assert_eq!(listing.backups.len(), 1);
+        let failed: Vec<PathBuf> = listing.failures.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(failed, vec![unreadable.path().to_path_buf()]);
+        // The cause is shown, not a claim that Info.plist is missing.
+        let error = &listing.failures[0].error;
+        assert!(error.contains("Failed to read Info.plist file"), "{error}");
 
         Ok(())
     }
