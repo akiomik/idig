@@ -11,9 +11,9 @@ use idevice::provider::{IdeviceProvider as _, UsbmuxdProvider};
 use plist::{Dictionary, Value};
 use std::env;
 use std::ffi::OsString;
-use std::fs::Metadata;
 #[cfg(unix)]
 use std::fs::Permissions;
+use std::fs::{self as std_fs, Metadata};
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt as _;
@@ -253,7 +253,8 @@ impl DeviceBackup {
         let mut client = MobileBackup2Client::connect(provider)
             .await
             .context("Failed to start the backup service on the device")?;
-        let delegate = ProgressDelegate::new(on_progress, backup_dir, finder_backup_root());
+        let delegate =
+            ProgressDelegate::new(on_progress, backup_dir, finder_backup_root().as_deref());
         // The backup future is large; keep it on the heap.
         let response =
             Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
@@ -318,7 +319,7 @@ fn finalize_backup(
 
     let info = build_info_plist(device, date);
     let info_path = backup_dir.join("Info.plist");
-    ensure_writable(&info_path, &resolve_path(backup_dir), protected_root)?;
+    BackupArea::new(backup_dir, protected_root).ensure_changeable(&info_path)?;
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }
@@ -348,19 +349,13 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 
 /// Copies `src` to `dst`, including the contents of directories
 ///
-/// Every destination is checked with [`ensure_writable`] before it is
-/// written, because an existing entry inside `dst` may be a link that leads
-/// elsewhere. Backups hold only regular files and directories, so other kinds
-/// of entries are not copied.
-async fn copy_tree(
-    src: &Path,
-    dst: &Path,
-    device_dir: &Path,
-    protected_root: Option<&Path>,
-) -> io::Result<()> {
+/// Every destination is checked against `area` before it is written, because
+/// an existing entry inside `dst` may be a link. Backups hold only regular
+/// files and directories, so other kinds of entries are not copied.
+async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> io::Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
-        ensure_writable(&to, device_dir, protected_root)?;
+        area.ensure_changeable(&to)?;
         let file_type = fs::symlink_metadata(&from).await?.file_type();
         if file_type.is_dir() {
             fs::create_dir_all(&to).await?;
@@ -410,10 +405,9 @@ async fn clear_move_destination(from: &Path, to: &Path) -> io::Result<()> {
 /// identities along the resolved path of `from`, which starts with `from`
 /// itself.
 async fn holds(metadata: &Metadata, from: &Path) -> io::Result<bool> {
-    let entry = (metadata.dev(), metadata.ino());
+    let entry = identity(metadata);
     for ancestor in fs::canonicalize(from).await?.ancestors() {
-        let ancestor = fs::metadata(ancestor).await?;
-        if (ancestor.dev(), ancestor.ino()) == entry {
+        if identity(&fs::metadata(ancestor).await?) == entry {
             return Ok(true);
         }
     }
@@ -464,17 +458,117 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
     info
 }
 
+/// Identifies a file or directory independently of the path used to reach it
+fn identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+/// The files that the device may change during a backup
+///
+/// A change must lie inside the device's directory, `<OUTPUT>/<UDID>`, and
+/// must not pass through or end at a symbolic link below it. A backup never
+/// holds links, because the device cannot create them, so a link there was
+/// placed by someone else and may lead anywhere. Apple's backup service only
+/// uses paths in the device's directory, so only a misbehaving device asks for
+/// others.
+///
+/// A change must also stay clear of Finder's backup directory: it may neither
+/// lie inside that directory nor hold it, because Finder's directory can be a
+/// link that leads into the device's directory.
+struct BackupArea {
+    /// The device's directory, as idevice spells it
+    device_dir: PathBuf,
+    /// Finder's backup directory, with links resolved
+    protected_root: Option<PathBuf>,
+}
+
+impl BackupArea {
+    fn new(device_dir: &Path, protected_root: Option<&Path>) -> Self {
+        Self {
+            device_dir: device_dir.to_path_buf(),
+            protected_root: protected_root.map(resolve_path),
+        }
+    }
+
+    /// Fails unless the device may change `path`, which must lie strictly
+    /// inside its directory
+    fn ensure_changeable(&self, path: &Path) -> io::Result<()> {
+        self.check(path, false)
+    }
+
+    /// Like [`Self::ensure_changeable`], but also allows the device's
+    /// directory itself, which creating changes nothing in
+    fn ensure_creatable_dir(&self, path: &Path) -> io::Result<()> {
+        self.check(path, true)
+    }
+
+    /// Walks up from `path` to the device's directory, comparing file
+    /// identities so that names that differ in case still match
+    fn check(&self, path: &Path, allow_device_dir: bool) -> io::Result<()> {
+        let refuse =
+            |why: String| io::Error::other(format!("Refusing to change {}: {why}", path.display()));
+        let device_dir = identity(&std_fs::metadata(&self.device_dir)?);
+        for (depth, ancestor) in path.ancestors().enumerate() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            let entry = match std_fs::symlink_metadata(ancestor) {
+                Ok(entry) => entry,
+                // Not created yet, so not a link either
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let is_link = entry.file_type().is_symlink();
+            // The device's directory itself may be a link, for example to
+            // another volume. A link that leads nowhere is refused below.
+            let is_device_dir = if is_link {
+                std_fs::metadata(ancestor).is_ok_and(|target| identity(&target) == device_dir)
+            } else {
+                identity(&entry) == device_dir
+            };
+            if is_device_dir {
+                if depth == 0 && !allow_device_dir {
+                    return Err(refuse("it is the device's backup directory".to_owned()));
+                }
+                return self.ensure_clear_of_finder(path);
+            }
+            if is_link {
+                return Err(refuse(format!(
+                    "{} is a symbolic link, which a backup never holds",
+                    ancestor.display()
+                )));
+            }
+        }
+        Err(refuse(format!(
+            "the device may only change files inside its backup directory ({})",
+            self.device_dir.display()
+        )))
+    }
+
+    /// Fails if `path` lies inside Finder's backup directory or holds it
+    fn ensure_clear_of_finder(&self, path: &Path) -> io::Result<()> {
+        let Some(root) = &self.protected_root else {
+            return Ok(());
+        };
+        let resolved = resolve_path(path);
+        if resolved.starts_with(root) || root.starts_with(&resolved) {
+            return Err(io::Error::other(format!(
+                "Refusing to change {}: it would change Finder's backup directory ({}). \
+                 Choose another output directory so Finder's backups stay untouched.",
+                path.display(),
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `BackupDelegate` that stores files with [`FsBackupDelegate`] and reports
 /// throttled progress
 ///
 /// It copies directories itself, because [`FsBackupDelegate`] only creates the
-/// destination directory without copying its contents.
-///
-/// It refuses every change outside the device's directory, `<OUTPUT>/<UDID>`,
-/// or inside Finder's backup directory, including through symbolic links.
-/// Apple's backup service only uses paths in the device's directory, so only a
-/// misbehaving device asks for others. It also refuses to move or remove a
-/// link, which a backup never holds, because the device cannot create one.
+/// destination directory without copying its contents. It refuses every change
+/// outside its [`BackupArea`].
 ///
 /// Known gap, deliberately left for now: reads are not limited, including the
 /// source of a copy. A real backup has not yet been shown to read only inside
@@ -483,85 +577,18 @@ struct ProgressDelegate<F> {
     inner: FsBackupDelegate,
     on_progress: F,
     last_report: Mutex<Option<Instant>>,
-    /// The device's directory, with symbolic links resolved
-    device_dir: PathBuf,
-    /// Finder's backup directory, which may even lie inside `device_dir`
-    /// through a link
-    protected_root: Option<PathBuf>,
+    area: BackupArea,
 }
 
 impl<F> ProgressDelegate<F> {
-    fn new(on_progress: F, device_dir: &Path, protected_root: Option<PathBuf>) -> Self {
+    fn new(on_progress: F, device_dir: &Path, protected_root: Option<&Path>) -> Self {
         Self {
             inner: FsBackupDelegate,
             on_progress,
             last_report: Mutex::new(None),
-            device_dir: resolve_path(device_dir),
-            protected_root,
+            area: BackupArea::new(device_dir, protected_root),
         }
     }
-
-    /// Fails unless writing to `path` is allowed; see [`ensure_writable`]
-    fn ensure_writable(&self, path: &Path) -> Result<(), IdeviceError> {
-        ensure_writable(path, &self.device_dir, self.protected_root.as_deref())
-            .map_err(internal_error)
-    }
-}
-
-/// Like [`ensure_writable`], and also fails if `path` is a symbolic link, for
-/// operations on the entry itself, such as moving or removing it
-///
-/// A link may sit outside the device's directory while leading into it.
-async fn ensure_movable(
-    path: &Path,
-    device_dir: &Path,
-    protected_root: Option<&Path>,
-) -> io::Result<()> {
-    match fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(io::Error::other(format!(
-                "Refusing to change {}: it is a symbolic link, which a backup never holds",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    ensure_writable(path, device_dir, protected_root)
-}
-
-/// Fails unless `path`, with symbolic links followed, leads inside
-/// `device_dir` and outside `protected_root`
-///
-/// `device_dir` must be resolved already.
-fn ensure_writable(
-    path: &Path,
-    device_dir: &Path,
-    protected_root: Option<&Path>,
-) -> io::Result<()> {
-    ensure_inside(path, device_dir)?;
-    protected_root.map_or(Ok(()), |root| {
-        ensure_outside(path, root).map_err(|error| io::Error::other(format!("{error:#}")))
-    })
-}
-
-/// Fails unless `path`, with symbolic links followed, leads inside
-/// `device_dir`, which must be resolved already
-///
-/// `device_dir` itself is refused, so that the device cannot remove or
-/// replace its own directory.
-fn ensure_inside(path: &Path, device_dir: &Path) -> io::Result<()> {
-    let resolved = resolve_path(path);
-    if resolved.starts_with(device_dir) && resolved != device_dir {
-        return Ok(());
-    }
-    Err(io::Error::other(format!(
-        "Refusing to change {}: the device may only change files inside its \
-         backup directory ({})",
-        path.display(),
-        device_dir.display()
-    )))
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -595,27 +622,25 @@ where
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
         Box::pin(async move {
-            self.ensure_writable(path)?;
+            self.area.ensure_changeable(path).map_err(internal_error)?;
             self.inner.create_file_write(path).await
         })
     }
 
     fn create_dir_all<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            // The device's directory exists already, so creating it changes
-            // nothing. It is the parent of files at the top of the backup.
-            if resolve_path(path) != self.device_dir {
-                self.ensure_writable(path)?;
-            }
+            // The device's directory is the parent of files at the top of
+            // the backup.
+            self.area
+                .ensure_creatable_dir(path)
+                .map_err(internal_error)?;
             self.inner.create_dir_all(path).await
         })
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            ensure_movable(path, &self.device_dir, self.protected_root.as_deref())
-                .await
-                .map_err(internal_error)?;
+            self.area.ensure_changeable(path).map_err(internal_error)?;
             self.inner.remove(path).await
         })
     }
@@ -627,9 +652,7 @@ where
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
             for path in [from, to] {
-                ensure_movable(path, &self.device_dir, self.protected_root.as_deref())
-                    .await
-                    .map_err(internal_error)?;
+                self.area.ensure_changeable(path).map_err(internal_error)?;
             }
             clear_move_destination(from, to)
                 .await
@@ -640,7 +663,7 @@ where
 
     fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
         Box::pin(async move {
-            copy_tree(src, dst, &self.device_dir, self.protected_root.as_deref())
+            copy_tree(src, dst, &self.area)
                 .await
                 .map_err(|error| IdeviceError::InternalError(error.to_string()))
         })
@@ -688,7 +711,10 @@ mod tests {
     use crate::infrastructure::plist::entities::BackupInfo;
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
-    use std::fs::{create_dir_all, metadata, read_dir, read_to_string, set_permissions, write};
+    use std::fs::{
+        create_dir_all, metadata, read_dir, read_to_string, remove_file, set_permissions,
+        symlink_metadata, write,
+    };
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
@@ -1010,6 +1036,150 @@ mod tests {
         Ok(())
     }
 
+    /// The device's directory itself may be a link, for example to another
+    /// volume
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_works_when_device_directory_is_a_link() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let elsewhere = temp.path().join("external/00008140-001234567890801E");
+        create_dir_all(&elsewhere)?;
+        create_dir_all(temp.path().join("idig-backups"))?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        symlink(&elsewhere, &dir)?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None);
+
+        delegate.create_dir_all(&dir.join("Snapshot")).await?;
+        drop(
+            delegate
+                .create_file_write(&dir.join("Snapshot/file"))
+                .await?,
+        );
+        delegate
+            .rename(&dir.join("Snapshot/file"), &dir.join("file"))
+            .await?;
+
+        assert!(metadata(elsewhere.join("file"))?.is_file());
+        assert!(delegate.remove(&dir).await.is_err());
+        Ok(())
+    }
+
+    /// Paths that spell the device's directory in another case lead to it
+    /// on a case-insensitive volume, and elsewhere on other volumes
+    #[tokio::test]
+    async fn test_delegate_matches_device_directory_by_identity() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        let other_case = ws.output.join("00008140-001234567890801e");
+        let same_dir = metadata(&other_case).is_ok();
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+
+        let result = delegate.create_dir_all(&other_case.join("Snapshot")).await;
+
+        assert_eq!(result.is_ok(), same_dir);
+        Ok(())
+    }
+
+    /// A link below the device's directory is refused anywhere in a path,
+    /// even one that leads inside the directory or nowhere
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_paths_through_any_link() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("Manifest.db"), "manifest")?;
+        symlink(dir.join("Manifest.db"), dir.join("upload"))?;
+        // Relative links to a path that does not exist
+        symlink("../dangling-file", dir.join("dangling"))?;
+        symlink("../dangling-dir", dir.join("dangling-dir"))?;
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+
+        // The device removes an upload's destination, then writes it.
+        drop(delegate.remove(&dir.join("upload")).await);
+        assert!(
+            delegate
+                .create_file_write(&dir.join("upload"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_file_write(&dir.join("dangling"))
+                .await
+                .is_err()
+        );
+        assert!(
+            delegate
+                .create_dir_all(&dir.join("dangling-dir/aa"))
+                .await
+                .is_err()
+        );
+
+        assert_eq!(read_to_string(dir.join("Manifest.db"))?, "manifest");
+        assert_eq!(read_dir(&ws.output)?.count(), 1);
+        Ok(())
+    }
+
+    /// An entry whose attributes cannot be read is refused rather than taken
+    /// for one that does not exist yet: it may be a link
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_delegate_refuses_paths_it_cannot_check() -> anyhow::Result<()> {
+        use std::process::Command;
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        let link = dir.join("Snapshot");
+        symlink(&ws.finder, &link)?;
+        // Reading the link's own attributes is denied; following it is not.
+        let denied = Command::new("chmod")
+            .args(["-h", "+a", "everyone deny readattr"])
+            .arg(&link)
+            .status()?;
+        assert!(denied.success());
+        let delegate = ProgressDelegate::new(|_| {}, dir, None);
+
+        let result = delegate.create_file_write(&link.join("new")).await;
+        let allowed = Command::new("chmod")
+            .args(["-h", "-N"])
+            .arg(&link)
+            .status()?;
+        assert!(allowed.success());
+
+        assert!(result.is_err());
+        assert_eq!(read_dir(&ws.finder)?.count(), 1);
+        Ok(())
+    }
+
+    /// Finder's directory may be a link to a directory deep inside the
+    /// device's directory, whose ancestors must not be removed either
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_refuses_to_remove_ancestors_of_finder_directory() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        create_dir_all(dir.join("archive/finder"))?;
+        write(dir.join("archive/finder/Info.plist"), "Finder's")?;
+        create_dir_all(dir.join("Snapshot/archive"))?;
+        create_dir_all(temp.path().join("MobileSync"))?;
+        let finder = temp.path().join("MobileSync/Backup");
+        symlink(dir.join("archive/finder"), &finder)?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
+
+        assert!(
+            delegate
+                .rename(&dir.join("Snapshot/archive"), &dir.join("archive"))
+                .await
+                .is_err()
+        );
+        assert!(delegate.remove(&dir.join("archive")).await.is_err());
+
+        assert_eq!(
+            read_to_string(dir.join("archive/finder/Info.plist"))?,
+            "Finder's"
+        );
+        Ok(())
+    }
+
     /// Finder's directory may itself be a link into the device's directory
     #[cfg(unix)]
     #[tokio::test]
@@ -1023,7 +1193,7 @@ mod tests {
         create_dir_all(temp.path().join("MobileSync"))?;
         let finder = temp.path().join("MobileSync/Backup");
         symlink(dir.join("archive"), &finder)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(finder));
+        let delegate = ProgressDelegate::new(|_| {}, &dir, Some(&finder));
 
         assert!(
             delegate
@@ -1242,6 +1412,8 @@ mod tests {
     async fn test_delegate_works_inside_device_directory() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
+        // The backup creates the device's directory before the device starts.
+        create_dir_all(&dir)?;
         let delegate = ProgressDelegate::new(|_| {}, &dir, None);
 
         // The device's directory itself may only be created.
@@ -1323,6 +1495,21 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(read_to_string(elsewhere)?, "mine");
+
+        // A link that leads nowhere yet is refused too.
+        remove_file(device_dir.join("Info.plist"))?;
+        symlink("../dangling-info", device_dir.join("Info.plist"))?;
+        let dangling = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+        assert!(dangling.is_err());
+        assert!(
+            symlink_metadata(temp.path().join("idig-backups/dangling-info"))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        );
         Ok(())
     }
 

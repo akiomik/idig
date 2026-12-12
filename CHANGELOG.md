@@ -16,10 +16,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `device backup` refuses any change the device asks for outside its own
-  directory, `<OUTPUT>/<UDID>`, including through symbolic links, and still
-  refuses changes inside Finder's backup directory. Before, only the latter
-  was refused. It also refuses to move or remove a symbolic link, and writes
-  `Info.plist` only inside `<OUTPUT>/<UDID>`
+  directory, `<OUTPUT>/<UDID>`, or through a symbolic link inside it, which a
+  backup never holds. Before, it only refused changes inside Finder's backup
+  directory, which it still does, now including the directories that hold it.
+  `Info.plist` is checked the same way
   ([#124](https://github.com/akiomik/idig/pull/124)).
 - `device backup` replaces a directory when the device moves an item onto it,
   as libimobiledevice does, instead of failing the backup when the directory
