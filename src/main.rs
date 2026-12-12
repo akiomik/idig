@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::Parser as _;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
-use idig::infrastructure::encryption::{DecryptedManifest, EncryptedBackup};
+use idig::infrastructure::encryption::{
+    DecryptedManifest, EncryptedBackup, remove_decrypted_manifests,
+};
 use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
@@ -13,7 +15,9 @@ use idig::{
 };
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::Arc;
+use tokio::signal::unix::{SignalKind, signal};
 use zeroize::Zeroizing;
 
 /// Environment variable that supplies the password of an encrypted backup
@@ -203,6 +207,9 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
     {
         let password = read_password()?;
+        // Installed after the prompt, which turns off echo on the terminal and
+        // would leave it off if idig exited from the handler.
+        remove_decrypted_manifests_on_signal()?;
         eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
         let encrypted = EncryptedBackup::unlock(&backup_path, password.as_bytes())?;
         let manifest = encrypted.decrypt_manifest()?;
@@ -222,6 +229,31 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         db,
         encryption: None,
     })
+}
+
+/// Removes the decrypted copy of Manifest.db and exits when idig is
+/// interrupted or terminated, since destructors do not run then
+///
+/// The handler runs on a worker thread, so it responds even while the main
+/// thread is busy extracting files.
+fn remove_decrypted_manifests_on_signal() -> Result<()> {
+    // The shell's convention for the exit status: 128 plus the signal number
+    for (kind, status) in [
+        (SignalKind::interrupt(), 130),
+        (SignalKind::terminate(), 143),
+        (SignalKind::hangup(), 129),
+    ] {
+        // Registered here, before anything is decrypted, rather than in the task.
+        let mut received = signal(kind)?;
+        tokio::spawn(async move {
+            if received.recv().await.is_some() {
+                remove_decrypted_manifests();
+                eprintln!();
+                process::exit(status);
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Reads the password of an encrypted backup from `IDIG_BACKUP_PASSWORD`, or

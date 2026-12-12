@@ -5,10 +5,12 @@ use plist::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter};
+use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::cipher::decrypt;
@@ -19,6 +21,21 @@ use crate::domain::repositories::BackupFileSource;
 
 /// Attempts at finding an unused name for the decrypted Manifest.db
 const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
+
+/// Suffixes of the files `SQLite` may create next to a database
+const DATABASE_FILE_SUFFIXES: [&str; 4] = ["", "-journal", "-wal", "-shm"];
+
+/// The decrypted copies of Manifest.db that currently exist
+static DECRYPTED_MANIFESTS: Registry = Registry::new();
+
+/// Removes every decrypted copy of Manifest.db that still exists
+///
+/// Destructors do not run when idig exits on a signal, so call this before
+/// exiting from a signal handler.
+#[inline]
+pub fn remove_decrypted_manifests() {
+    DECRYPTED_MANIFESTS.remove_all();
+}
 
 /// An encrypted backup whose keys have been unlocked with the password
 #[derive(Debug)]
@@ -156,7 +173,10 @@ impl DecryptedManifest {
             #[cfg(unix)]
             options.mode(0o600);
             match options.open(&path) {
-                Ok(file) => return Ok((Self { path }, file)),
+                Ok(file) => {
+                    DECRYPTED_MANIFESTS.add(path.clone());
+                    return Ok((Self { path }, file));
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(error)
@@ -181,12 +201,62 @@ impl DecryptedManifest {
 impl Drop for DecryptedManifest {
     #[inline]
     fn drop(&mut self) {
-        // Best effort: SQLite may also have left a journal next to it.
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let mut path = self.path.clone().into_os_string();
-            path.push(suffix);
-            drop(fs::remove_file(path));
+        remove_database_files(&self.path);
+        DECRYPTED_MANIFESTS.forget(&self.path);
+    }
+}
+
+/// Paths of files to remove if idig is stopped before it removes them itself
+#[derive(Debug)]
+struct Registry {
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+impl Registry {
+    const fn new() -> Self {
+        Self {
+            paths: Mutex::new(Vec::new()),
         }
+    }
+
+    fn add(&self, path: PathBuf) {
+        self.paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path);
+    }
+
+    fn forget(&self, path: &Path) {
+        self.paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|registered| registered != path);
+    }
+
+    #[cfg(test)]
+    fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|registered| registered == path)
+    }
+
+    fn remove_all(&self) {
+        let paths = mem::take(&mut *self.paths.lock().unwrap_or_else(PoisonError::into_inner));
+        for path in paths {
+            remove_database_files(&path);
+        }
+    }
+}
+
+/// Removes a database and the journal files `SQLite` may have left next to it
+fn remove_database_files(path: &Path) {
+    // Best effort: most of these files usually do not exist.
+    for suffix in DATABASE_FILE_SUFFIXES {
+        let mut file = path.to_path_buf().into_os_string();
+        file.push(suffix);
+        drop(fs::remove_file(file));
     }
 }
 
@@ -342,6 +412,43 @@ mod tests {
             read(output.join("Library/Notes/notes.txt"))?,
             contents.to_vec()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_registry_removes_files_left_behind() -> Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let registry = Registry::new();
+        let kept = temp.path().join("kept.db");
+        let forgotten = temp.path().join("forgotten.db");
+        for path in [&kept, &forgotten] {
+            write(path, "decrypted")?;
+        }
+        let mut journal = kept.clone().into_os_string();
+        journal.push("-journal");
+        write(&journal, "journal")?;
+        registry.add(kept.clone());
+        registry.add(forgotten.clone());
+        registry.forget(&forgotten);
+
+        registry.remove_all();
+
+        assert!(!kept.exists());
+        assert!(!Path::new(&journal).exists());
+        assert!(forgotten.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_decrypted_manifest_is_registered_until_dropped() -> Result<()> {
+        let (manifest, file) = DecryptedManifest::create()?;
+        drop(file);
+        let path = manifest.path().to_path_buf();
+
+        assert!(DECRYPTED_MANIFESTS.contains(&path));
+        drop(manifest);
+        assert!(!DECRYPTED_MANIFESTS.contains(&path));
+        assert!(!path.exists());
         Ok(())
     }
 
