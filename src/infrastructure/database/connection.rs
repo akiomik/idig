@@ -1,4 +1,5 @@
-use sea_orm::{Database, DatabaseConnection as SeaOrmConnection, DbErr};
+use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
@@ -11,15 +12,25 @@ pub struct DatabaseConnection {
 }
 
 impl DatabaseConnection {
-    /// Creates a new database connection
+    /// Opens the `SQLite` database at `path`
+    ///
+    /// The path is passed as a file name rather than in a `sqlite://` URL, so
+    /// characters such as `?`, `#` and `%` in folder names need no escaping.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database connection fails
+    /// Returns an error if the database cannot be opened
     #[inline]
-    pub async fn new(database_url: &str) -> Result<Self, DbErr> {
-        let connection = Database::connect(database_url).await?;
-        Ok(Self { connection })
+    pub async fn open(path: &Path) -> Result<Self, DbErr> {
+        let options = SqliteConnectOptions::new().filename(path);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error)))?;
+        Ok(Self {
+            connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        })
     }
 
     /// Returns whether `path` is a regular file long enough to hold the
@@ -61,7 +72,44 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use sea_orm::Database;
     use std::process::Command;
+
+    #[tokio::test]
+    async fn test_open_accepts_any_file_name() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        let dir = TempDir::new()?;
+        let original = dir.child("original.db");
+        let setup =
+            Database::connect(format!("sqlite://{}?mode=rwc", original.path().display())).await?;
+        setup
+            .execute_unprepared(
+                "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+            )
+            .await?;
+        setup.close().await?;
+
+        // Characters with a meaning in URLs, as in a backup folder's name
+        for name in ["iPhone?old", "iPhone%41", "iPhone#1", "iPhone 2"] {
+            let path = dir.child(name).child("Manifest.db");
+            dir.child(name).create_dir_all()?;
+            fs::copy(original.path(), path.path())?;
+
+            let connection = DatabaseConnection::open(path.path()).await?;
+            let row = connection
+                .get_connection()
+                .query_one(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM marker",
+                ))
+                .await?
+                .context("no row")?;
+
+            assert_eq!(row.try_get::<String>("", "name")?, "found", "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_has_non_sqlite_header() -> anyhow::Result<()> {
