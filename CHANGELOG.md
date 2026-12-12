@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- `search` and `extract` now say that a backup is encrypted, instead of failing
+  with "file is not a database".
+
 ## [0.2.1] - 2026-10-22
 
 ### Fixed

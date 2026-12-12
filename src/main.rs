@@ -2,11 +2,12 @@
 
 use anyhow::Result;
 use clap::Parser as _;
+use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     Cli, Commands, DatabaseConnection, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, SearchParams, SearchService,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -40,20 +41,7 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            // Database connection initialization
-            let backup_dir_str = backup_dir.to_string_lossy();
-            let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
-            let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
-            let manifest_path = backup_path.join("Manifest.db");
-            if !manifest_path.exists() {
-                return Err(anyhow::anyhow!(
-                    "Manifest.db not found in backup directory: {}",
-                    backup_path.display()
-                ));
-            }
-
-            let db_url = format!("sqlite://{}", manifest_path.display());
-            let db = DatabaseConnection::new(&db_url).await?;
+            let (_, db) = open_backup_database(&backup_dir).await?;
             let file_repo = FileRepositoryImpl::new(db);
             let search_service = SearchService::new();
 
@@ -72,20 +60,7 @@ async fn main() -> Result<()> {
             path_contains,
             or,
         } => {
-            // Database connection initialization
-            let backup_dir_str = backup_dir.to_string_lossy();
-            let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
-            let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
-            let manifest_path = backup_path.join("Manifest.db");
-            if !manifest_path.exists() {
-                return Err(anyhow::anyhow!(
-                    "Manifest.db not found in backup directory: {}",
-                    backup_path.display()
-                ));
-            }
-
-            let db_url = format!("sqlite://{}", manifest_path.display());
-            let db = DatabaseConnection::new(&db_url).await?;
+            let (backup_path, db) = open_backup_database(&backup_dir).await?;
             let file_repo = FileRepositoryImpl::new(db);
             let extract_service = ExtractService::new();
 
@@ -101,4 +76,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Opens the `Manifest.db` of the backup in `backup_dir`, returning the
+/// expanded backup path alongside the connection
+async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseConnection)> {
+    let backup_dir_str = backup_dir.to_string_lossy();
+    let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
+    let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
+    let manifest_path = backup_path.join("Manifest.db");
+    if !manifest_path.exists() {
+        return Err(anyhow::anyhow!(
+            "Manifest.db not found in backup directory: {}",
+            backup_path.display()
+        ));
+    }
+
+    // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
+    // only report "file is not a database". This check only improves that
+    // message, so a missing or unreadable Manifest.plist does not stop idig
+    // from trying the database.
+    if matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted) {
+        return Err(anyhow::anyhow!(
+            "This backup is encrypted, and idig cannot read encrypted backups yet: {}",
+            backup_path.display()
+        ));
+    }
+
+    let db_url = format!("sqlite://{}", manifest_path.display());
+    let db = DatabaseConnection::new(&db_url).await?;
+    Ok((backup_path, db))
 }
