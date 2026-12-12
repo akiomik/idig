@@ -93,10 +93,14 @@ async fn open_backup_database(backup_dir: &Path) -> Result<(PathBuf, DatabaseCon
     }
 
     // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
-    // only report "file is not a database". This check only improves that
-    // message, so a missing or unreadable Manifest.plist does not stop idig
-    // from trying the database.
-    if matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted) {
+    // only report "file is not a database". A database that is plain SQLite is
+    // always tried, because tools that decrypt a backup leave IsEncrypted set
+    // in Manifest.plist. These checks only improve the error message, so when
+    // either file cannot be read, idig tries the database as before.
+    let is_plain_sqlite = DatabaseConnection::has_sqlite_header(&manifest_path).unwrap_or(true);
+    if !is_plain_sqlite
+        && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
+    {
         return Err(anyhow::anyhow!(
             "This backup is encrypted, and idig cannot read encrypted backups yet: {}",
             backup_path.display()

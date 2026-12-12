@@ -1,5 +1,7 @@
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
+use std::fs::File;
+use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 
 /// Represents the parts of a backup's `Manifest.plist` that idig uses
@@ -17,14 +19,19 @@ impl BackupManifest {
     /// backup has none
     ///
     /// # Errors
-    /// Returns an error if `Manifest.plist` exists but cannot be read or parsed
+    /// Returns an error if `Manifest.plist` cannot be opened for a reason other
+    /// than not existing, or cannot be read or parsed
     #[inline]
     pub fn load(backup_dir: &Path) -> Result<Option<Self>> {
         let path = backup_dir.join("Manifest.plist");
-        if !path.exists() {
-            return Ok(None);
-        }
-        let manifest = plist::from_file(&path)
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to open {}", path.display()));
+            }
+        };
+        let manifest = plist::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", path.display()))?;
         Ok(Some(manifest))
     }
@@ -86,6 +93,26 @@ mod tests {
         let dir = TempDir::new()?;
 
         assert_eq!(BackupManifest::load(dir.path())?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_reports_inaccessible_file() -> Result<()> {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new()?;
+        let backup = dir.child("backup");
+        backup
+            .child("Manifest.plist")
+            .write_str(&manifest_plist("<key>IsEncrypted</key><true/>"))?;
+        set_permissions(backup.path(), Permissions::from_mode(0o000))?;
+
+        let result = BackupManifest::load(backup.path());
+
+        set_permissions(backup.path(), Permissions::from_mode(0o755))?;
+        assert!(result.is_err());
         Ok(())
     }
 
