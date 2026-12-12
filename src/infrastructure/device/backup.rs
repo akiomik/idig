@@ -1383,6 +1383,26 @@ mod tests {
         Ok(())
     }
 
+    /// A destination that cannot be read is reported, not taken for one that
+    /// does not exist. The delegate checks it before, so this only shows when
+    /// the helper is called directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clear_move_destination_reports_unreadable_destination() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let from = temp.path().join("from");
+        write(&from, "data")?;
+        let locked = temp.path().join("locked");
+        create_dir_all(&locked)?;
+        set_permissions(&locked, Permissions::from_mode(0o000))?;
+
+        let result = clear_move_destination(&from, &locked.join("to")).await;
+        set_permissions(&locked, Permissions::from_mode(0o700))?;
+
+        assert!(result.is_err());
+        Ok(())
+    }
+
     /// A device's backup directory inside an output directory, next to a
     /// stand-in for Finder's backups
     struct Workspace {
