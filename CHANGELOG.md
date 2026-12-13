@@ -93,7 +93,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   them, hold control characters, and reports each as an error. When a file on
   the phone fails to close, idevice prints its path as it is, so a crafted
   phone could otherwise send escape sequences to the terminal
-  ([#162](https://github.com/akiomik/idig/issues/162)).
+  ([#165](https://github.com/akiomik/idig/pull/165)).
 
 ## [0.3.0] - 2026-12-13
 
