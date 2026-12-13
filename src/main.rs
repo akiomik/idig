@@ -337,6 +337,12 @@ fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
 
 /// Returns whether the signal `number` is currently ignored
 fn is_ignored(number: c_int) -> Result<bool> {
+    Ok(disposition(number)? == libc::SIG_IGN)
+}
+
+/// Returns the current disposition of the signal `number`: `SIG_DFL`,
+/// `SIG_IGN` or a handler
+fn disposition(number: c_int) -> Result<libc::sighandler_t> {
     // SAFETY: `sigaction` is a plain C struct, valid when all zero.
     let mut current: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: with a null new action, `sigaction` only writes the current
@@ -348,7 +354,7 @@ fn is_ignored(number: c_int) -> Result<bool> {
     // Read only the handler, which `sigaction` sets on success. The C library
     // need not leave the rest of the struct initialized (glibc copies parts
     // of a temporary), so the struct is never used as a whole.
-    Ok(current.sa_sigaction == libc::SIG_IGN)
+    Ok(current.sa_sigaction)
 }
 
 /// Moves `password` into a `SecretString` and clears the original
@@ -382,6 +388,8 @@ fn read_password() -> Result<SecretString> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
+    use std::slice;
+    use tokio::runtime;
 
     /// Set in the child process that [`test_signal_dispositions`] starts
     const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
@@ -454,18 +462,39 @@ mod tests {
         set_disposition(libc::SIGINT, libc::SIG_IGN);
         set_disposition(libc::SIGQUIT, libc::SIG_IGN);
         assert_eq!(signals_to_handle()?, [(libc::SIGTERM, 143)]);
+
+        // Only those signals get a handler; the ignored ones stay ignored
+        // (#119).
+        runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { remove_decrypted_manifests_on_signal() })?;
+        let handler = disposition(libc::SIGTERM)?;
+        assert_ne!(handler, libc::SIG_DFL);
+        assert_ne!(handler, libc::SIG_IGN);
+        for number in [libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+            assert!(is_ignored(number)?, "signal {number} is no longer ignored");
+        }
         Ok(())
     }
 
-    // Checks the length only, which `String::clear` would also pass (#119).
+    /// The typed password's bytes are overwritten, not only forgotten as
+    /// `String::clear` would (#119)
     #[test]
     fn test_take_password_clears_the_original() {
         let mut typed = String::with_capacity(64);
         typed.push_str("correct horse");
+        let length = typed.len();
 
         let password = take_password(&mut typed);
 
         assert_eq!(password.expose_secret(), "correct horse");
         assert!(typed.is_empty());
+        assert_eq!(typed.capacity(), 64);
+        // SAFETY: `typed` still owns its buffer of 64 bytes, as its capacity
+        // shows, and its first `length` bytes were initialized by `push_str`.
+        // Clearing a string never deinitializes bytes, so they can be read.
+        let buffer = unsafe { slice::from_raw_parts(typed.as_ptr(), length) };
+        assert_eq!(buffer, vec![0; length]);
     }
 }
