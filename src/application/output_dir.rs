@@ -146,7 +146,9 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// Returns a temporary path next to `destination`, unique to process `pid`
 /// and `attempt`
 ///
-/// The name is short, so it fits wherever the destination's name fits.
+/// The name is short, so it fits in any directory. It can be longer than the
+/// destination's name, though, and a path within about 20 bytes of macOS's
+/// 1024-byte limit then becomes too long (#142).
 pub fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
     destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
 }
