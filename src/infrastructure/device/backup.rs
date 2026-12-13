@@ -577,8 +577,10 @@ fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Resul
 ///
 /// Info.plist is written to a new file, which is then renamed over the
 /// earlier one. Renaming replaces the entry, so nothing is written through a
-/// link at Info.plist, even one swapped in after the area check, or into a
-/// file that a hard link shares with a snapshot of the backup (#134, #180).
+/// link put at Info.plist after the area check, or into a file that a hard
+/// link shares with a snapshot of the backup (#134, #180). As when the
+/// earlier file was written into, the new one keeps its permissions, and is
+/// synced before it is reported written.
 fn finalize_backup(
     backup_dir: &Path,
     device: &BackupDevice,
@@ -596,6 +598,17 @@ fn finalize_backup(
     BackupArea::new(backup_dir, protected_root)
         .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?
         .ensure_changeable(&info_path)?;
+    let earlier_mode = match std_fs::symlink_metadata(&info_path) {
+        // A directory there makes the rename fail below.
+        Ok(earlier) => Some(earlier.permissions().mode() & 0o777),
+        Err(error) if is_absent(&error) => None,
+        // The area check has just read these attributes, so this fails only
+        // if Info.plist changed since. That cannot be tested; it fails rather
+        // than give the new file wider permissions.
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to check {}", info_path.display()));
+        }
+    };
     let partial = unused_partial_path(&info_path)?;
 
     #[expect(
@@ -609,8 +622,12 @@ fn finalize_backup(
         .with_context(|| format!("Failed to create {}", partial.display()))?;
     // The file is this run's from here on, so it is removed if anything
     // fails. A file already at its name was someone else's, and is kept.
-    let written = file
-        .write_all(&info)
+    let written = earlier_mode
+        .map_or(Ok(()), |mode| {
+            file.set_permissions(Permissions::from_mode(mode))
+        })
+        .and_then(|()| file.write_all(&info))
+        .and_then(|()| file.sync_all())
         .with_context(|| format!("Failed to write {}", partial.display()));
     drop(file);
     written
@@ -2829,6 +2846,33 @@ mod tests {
         assert_eq!(read_to_string(&snapshot)?, "earlier");
         let info: BackupInfo = plist::from_file(&info_path)?;
         assert_eq!(info.device_name, "My iPhone");
+        Ok(())
+    }
+
+    /// The new Info.plist keeps the permissions of the earlier one, as
+    /// writing into it did, whether they are narrower or wider than a new
+    /// file's
+    #[test]
+    fn test_finalize_keeps_the_permissions_of_an_earlier_info_plist() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let info_path = device_dir.join("Info.plist");
+
+        for mode in [0o640, 0o666] {
+            write(&info_path, "earlier")?;
+            set_permissions(&info_path, Permissions::from_mode(mode))?;
+
+            finalize_backup(
+                &device_dir,
+                &test_device(),
+                SystemTime::UNIX_EPOCH,
+                Some(&finder),
+            )?;
+
+            assert_eq!(metadata(&info_path)?.permissions().mode() & 0o777, mode);
+            let info: BackupInfo = plist::from_file(&info_path)?;
+            assert_eq!(info.device_name, "My iPhone");
+        }
         Ok(())
     }
 
