@@ -650,7 +650,12 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
             let partial = unused_partial_path(&to)?;
             let copied = {
                 let (from, partial) = (from.clone(), partial.clone());
-                task::spawn_blocking(move || copy_stored_file(&from, &partial)).await?
+                // A task that fails, by panicking for one, goes through the
+                // same clean-up.
+                task::spawn_blocking(move || copy_stored_file(&from, &partial))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|copied| copied)
             };
             let moved = match copied {
                 Ok(()) => fs::rename(&partial, &to).await.with_context(|| {
