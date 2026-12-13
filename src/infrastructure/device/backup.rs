@@ -61,17 +61,19 @@ fn finder_backup_root() -> Option<PathBuf> {
 }
 
 fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
-    let resolved = resolve_path(path);
-    let protected = resolve_path(protected_root);
-    let same_directory = lies_inside_by_identity(&resolved, &protected).with_context(|| {
+    let resolved =
+        resolve_path(path).with_context(|| format!("Failed to resolve {}", path.display()))?;
+    let unchecked = || {
         format!(
             "Failed to check whether {} is inside Finder's backup directory ({}). If macOS \
              denied access to Finder's directory, grant Full Disk Access to your terminal \
              application.",
             resolved.display(),
-            protected.display()
+            protected_root.display()
         )
-    })?;
+    };
+    let protected = resolve_following_links(protected_root).with_context(unchecked)?;
+    let same_directory = lies_inside_by_identity(&resolved, &protected).with_context(unchecked)?;
     if same_directory || starts_with_ignoring_case(&resolved, &protected) {
         return Err(anyhow::anyhow!(
             "Refusing to write into Finder's backup directory ({}). \
@@ -107,24 +109,23 @@ fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
 /// given. Where `protected` does not exist yet, `path` would create it if it
 /// names the same names, in any case, below the same directory.
 fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
-    match std_fs::metadata(protected) {
-        Ok(metadata) => lies_inside(path, identity(&metadata), true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let (Some((existing, names)), Some((protected_existing, protected_names))) =
-                (resolve_existing(path), resolve_existing(protected))
-            else {
-                return Ok(false);
-            };
-            let same = identity(&std_fs::metadata(&existing)?)
-                == identity(&std_fs::metadata(&protected_existing)?);
-            Ok(same
-                && starts_with_ignoring_case(
-                    &names.iter().collect::<PathBuf>(),
-                    &protected_names.iter().collect::<PathBuf>(),
-                ))
-        }
-        Err(error) => Err(error),
+    let Some((protected_existing, protected_names)) = resolve_existing(protected)? else {
+        return Ok(false);
+    };
+    let protected_existing = identity(&std_fs::metadata(&protected_existing)?);
+    if protected_names.is_empty() {
+        return lies_inside(path, protected_existing, true);
     }
+    let Some((existing, names)) = resolve_existing(path)? else {
+        return Ok(false);
+    };
+    Ok(
+        identity(&std_fs::metadata(&existing)?) == protected_existing
+            && starts_with_ignoring_case(
+                &names.iter().collect::<PathBuf>(),
+                &protected_names.iter().collect::<PathBuf>(),
+            ),
+    )
 }
 
 /// Makes `path` absolute and resolves it as macOS will once the directories
@@ -137,15 +138,19 @@ fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
 /// may lead through links again. A link that leads nowhere exists, so `..`
 /// after it is kept, and creating the directory fails as macOS fails to
 /// resolve it.
-fn resolve_path(path: &Path) -> PathBuf {
+///
+/// # Errors
+/// Returns an error if the part that exists cannot be resolved by name (see
+/// [`resolve_existing`])
+fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
     loop {
-        let Some((resolved, missing)) = resolve_existing(&unresolved) else {
-            return unresolved;
+        let Some((resolved, missing)) = resolve_existing(&unresolved)? else {
+            return Ok(unresolved);
         };
         // `missing` starts with a name that does not exist, so the first `..`
         // after a name cancels that name, unless the existing part is no
@@ -174,29 +179,98 @@ fn resolve_path(path: &Path) -> PathBuf {
         if leading_back {
             unresolved = joined;
         } else {
-            return joined;
+            return Ok(joined);
         }
     }
 }
 
+/// Resolves `path` as [`resolve_path`] does, also following links that lead
+/// nowhere yet
+///
+/// Finder's backup directory may be such a link, as after its backups were
+/// moved to a volume that is not mounted. Creating the directory it leads to
+/// would make it lead there.
+///
+/// # Errors
+/// Returns an error if `path` cannot be resolved, or if resolving it follows
+/// more than [`MAX_LINKS`] links
+fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = resolve_path(path)?;
+    for _ in 0..MAX_LINKS {
+        let Some((existing, missing)) = resolve_existing(&resolved)? else {
+            return Ok(resolved);
+        };
+        // Only the first name that does not exist can be a link: the names
+        // after it lie in a directory that does not exist.
+        let Some((Component::Normal(first), rest)) = missing.split_first() else {
+            return Ok(resolved);
+        };
+        let link = existing.join(first);
+        if !std_fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_symlink()) {
+            return Ok(resolved);
+        }
+        let target = rest
+            .iter()
+            .fold(existing.join(std_fs::read_link(&link)?), |target, name| {
+                target.join(name)
+            });
+        resolved = resolve_path(&target)?;
+    }
+    Err(io::Error::other(format!(
+        "Too many levels of symbolic links in {}",
+        path.display()
+    )))
+}
+
 /// Splits `path` into its longest leading part that exists, resolved, and
 /// the components after it
-fn resolve_existing(path: &Path) -> Option<(PathBuf, Vec<Component<'_>>)> {
+///
+/// # Errors
+/// Returns an error if an entry cannot be read, or if the part that exists
+/// cannot be resolved by name. `canonicalize` resolves `..` by removing the
+/// name before it, but after a firmlink, such as
+/// `/System/Volumes/Data/private`, macOS leads elsewhere: there, to `/`.
+fn resolve_existing(path: &Path) -> io::Result<Option<(PathBuf, Vec<Component<'_>>)>> {
     let mut existing = path;
     let mut missing = Vec::new();
     loop {
-        if let Ok(resolved) = existing.canonicalize() {
-            missing.reverse();
-            return Some((resolved, missing));
+        match std_fs::metadata(existing) {
+            Ok(metadata) => {
+                let resolved = existing.canonicalize().ok().filter(|resolved| {
+                    std_fs::metadata(resolved)
+                        .is_ok_and(|found| identity(&found) == identity(&metadata))
+                });
+                let Some(resolved) = resolved else {
+                    return Err(io::Error::other(format!(
+                        "{} cannot be resolved by name, because `..` in it does not lead to \
+                         the directory before it, as after a firmlink such as \
+                         /System/Volumes/Data/private. Spell the path without `..`.",
+                        existing.display()
+                    )));
+                };
+                missing.reverse();
+                return Ok(Some((resolved, missing)));
+            }
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(error),
         }
         match (existing.parent(), existing.components().next_back()) {
             (Some(parent), Some(last)) => {
                 missing.push(last);
                 existing = parent;
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
+}
+
+/// Whether `error` says that an entry does not exist: nothing has its name,
+/// or a part of the way to it is not a directory, so nothing can
+fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// Creates device backups with the mobilebackup2 service
@@ -284,7 +358,12 @@ impl DeviceBackup {
     {
         // idevice joins the device's paths to `output_root`. Resolved, it adds
         // no `..` to them, which the area check refuses.
-        let output_root = &resolve_path(output_root);
+        let output_root = &resolve_path(output_root).with_context(|| {
+            format!(
+                "Failed to resolve the output directory {}",
+                output_root.display()
+            )
+        })?;
         let backup_dir = device_dir(output_root, &device.udid)?;
         ensure_outside_finder_backups(output_root)?;
         // The device's directory may itself be a link into Finder's directory.
@@ -654,7 +733,7 @@ fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
                 let entry = current.join(name);
                 let is_link = match std_fs::symlink_metadata(&entry) {
                     Ok(metadata) => metadata.file_type().is_symlink(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) if is_absent(&error) => false,
                     Err(error) => return Err(error),
                 };
                 if is_link {
@@ -687,7 +766,7 @@ fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Resu
         match std_fs::symlink_metadata(ancestor) {
             Ok(metadata) if identity(&metadata) == dir => return Ok(true),
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if is_absent(&error) => {}
             Err(error) => return Err(error),
         }
     }
@@ -780,7 +859,7 @@ impl BackupArea {
                         ));
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if is_absent(&error) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -1171,8 +1250,8 @@ mod tests {
         let nested = temp.path().join("a/b/../../x/y");
         let into_protected = temp.path().join("MobileSync/missing/../Backup");
 
-        assert_eq!(resolve_path(&missing), root.join("x"));
-        assert_eq!(resolve_path(&nested), root.join("x/y"));
+        assert_eq!(resolve_path(&missing)?, root.join("x"));
+        assert_eq!(resolve_path(&nested)?, root.join("x/y"));
         assert!(ensure_outside(&into_protected, &protected).is_err());
         Ok(())
     }
@@ -1190,8 +1269,8 @@ mod tests {
         let path = temp.path().join("missing/../current/../backups");
         let deeper = temp.path().join("a/b/../../current/../backups");
 
-        assert_eq!(resolve_path(&path), root.join("storage/backups"));
-        assert_eq!(resolve_path(&deeper), root.join("storage/backups"));
+        assert_eq!(resolve_path(&path)?, root.join("storage/backups"));
+        assert_eq!(resolve_path(&deeper)?, root.join("storage/backups"));
         Ok(())
     }
 
@@ -1233,9 +1312,82 @@ mod tests {
             &temp.path().join("idig-backups"),
             &mobile_sync.join("Backup"),
         );
+        let below = resolve_path(&mobile_sync.join("Backup/new"));
         set_permissions(&mobile_sync, Permissions::from_mode(0o700))?;
 
         assert!(result.is_err_and(|error| format!("{error:#}").contains("Full Disk Access")));
+        // Not taken for names that do not exist
+        assert!(below.is_err());
+        Ok(())
+    }
+
+    /// macOS resolves `..` after the firmlink `/System/Volumes/Data/private`
+    /// to `/`, but `canonicalize` to `/System/Volumes/Data`. Such a path is
+    /// refused rather than resolved to another directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_resolve_path_refuses_parent_directories_after_firmlinks() {
+        let firmlink = Path::new("/System/Volumes/Data/private/..");
+        // `canonicalize` fails on this one, since /System/Volumes/Data/tmp
+        // does not exist, though /tmp does.
+        let through_link = firmlink.join("tmp/idig-new");
+        let at_root = firmlink.join("idig-new");
+
+        for path in [&through_link, &at_root] {
+            assert!(
+                resolve_path(path).is_err_and(|error| error.to_string().contains("without `..`")),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(ensure_outside(&through_link, Path::new("/nonexistent/Backup")).is_err());
+    }
+
+    /// Finder's directory may be a link to a directory that does not exist,
+    /// as after its backups were moved to a volume that is not mounted.
+    /// Creating that directory as the output would make the link lead to it,
+    /// so it is refused before anything is created.
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_outside_follows_finder_links_that_lead_nowhere() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let mobile_sync = temp.path().join("MobileSync");
+        create_dir_all(&mobile_sync)?;
+        let protected = mobile_sync.join("Backup");
+        symlink(temp.path().join("External/Backup"), &protected)?;
+        symlink("../Elsewhere/Backup", mobile_sync.join("Relative"))?;
+        let chained = mobile_sync.join("Chained");
+        symlink("Relative", &chained)?;
+
+        let external = temp.path().join("External");
+        assert!(ensure_outside(&external.join("Backup"), &protected).is_err());
+        assert!(
+            ensure_outside(
+                &external.join("Backup/00008140-001234567890801E"),
+                &protected
+            )
+            .is_err()
+        );
+        assert!(ensure_outside(&temp.path().join("Elsewhere/Backup"), &chained).is_err());
+        assert!(ensure_outside(&external, &protected).is_ok());
+        assert!(ensure_outside(&external.join("Backups"), &protected).is_ok());
+        Ok(())
+    }
+
+    /// Where a part of the way to Finder's directory is a file, as after a
+    /// migration, Finder's directory cannot exist, which does not stop a
+    /// backup elsewhere
+    #[test]
+    fn test_finder_directory_below_a_file_does_not_exist() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let file = ws.mobile_sync().join("Moved");
+        write(&file, "")?;
+        let protected = file.join("Backup");
+
+        ensure_outside(&ws.output, &protected)?;
+        ensure_outside(&ws.device_dir, &protected)?;
+        ensure_outside(&file.join("x"), &ws.finder)?;
+        BackupArea::new(&ws.device_dir, Some(&protected))?;
         Ok(())
     }
 
@@ -1250,7 +1402,7 @@ mod tests {
 
         let path = temp.path().join("current/../backups");
 
-        assert_eq!(resolve_path(&path), root.join("current/../backups"));
+        assert_eq!(resolve_path(&path)?, root.join("current/../backups"));
         Ok(())
     }
 

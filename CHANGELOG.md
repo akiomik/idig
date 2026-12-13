@@ -57,7 +57,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   even if the device then reports success. `Info.plist` is checked the same
   way. The device reports its UDID itself, so one that is not made of hex
   digits and dashes is refused. An output directory whose name differs from
-  Finder's backup directory only in case is refused as well.
+  Finder's backup directory only in case is refused as well, and so is the
+  directory that Finder's leads to through a link, even one that does not
+  exist yet. An output directory spelled with `..` right after a firmlink,
+  such as `/System/Volumes/Data/private/..`, is refused, because `..` there
+  does not lead to the directory before it.
   Before, it only refused changes inside Finder's backup directory. Instead, it
   now does not start if Finder's backup directory or `<OUTPUT>/<UDID>` leads
   through a link inside `<OUTPUT>/<UDID>`, because the backup could then
