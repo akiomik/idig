@@ -7,6 +7,11 @@
     clippy::disallowed_methods,
     reason = "tests use them to set up and inspect files"
 )]
+// `allow-print-in-tests` in clippy.toml does not reach the `Drop` below.
+#![allow(
+    clippy::print_stderr,
+    reason = "a test may print: a panic there only fails the test (#164)"
+)]
 
 use anyhow::{Result, ensure};
 use assert_fs::TempDir;

@@ -41,6 +41,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `extract` and `device pull` also check files whose attributes an access
   control list hides, and refuse to replace something they cannot identify
   ([#150](https://github.com/akiomik/idig/pull/150)).
+- idig no longer panics and exits with 101 when the reader of its output has
+  gone, as in `idig search … | head -1`. The rest of the output is dropped,
+  and the command ends as it would have. Messages that cannot be written to
+  stderr are skipped, and other failures to write to stdout, such as a full
+  disk, are reported as errors
+  ([#171](https://github.com/akiomik/idig/pull/171)).
 
 ### Security
 
