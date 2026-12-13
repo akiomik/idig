@@ -39,10 +39,21 @@ use tokio::signal::unix::{SignalKind, signal};
 const PASSWORD_VARIABLE: &str = "IDIG_BACKUP_PASSWORD";
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-
+async fn main() -> process::ExitCode {
     let display_service = DisplayService::new();
+    match run(&display_service).await {
+        Ok(()) => process::ExitCode::SUCCESS,
+        Err(error) => {
+            // An error can quote names from a backup or a device (#147).
+            eprintln!("{}", display_service.format_error(&error));
+            process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the command given on the command line
+async fn run(display_service: &DisplayService) -> Result<()> {
+    let cli = Cli::parse();
 
     match cli.command {
         Commands::List { backups_root } => {
@@ -114,7 +125,7 @@ async fn main() -> Result<()> {
 
             display_service.display_extract_results(&result);
         }
-        Commands::Device { command } => run_device_command(command, &display_service).await?,
+        Commands::Device { command } => run_device_command(command, display_service).await?,
     }
 
     Ok(())
@@ -162,13 +173,7 @@ async fn run_device_command(
             let device_backup = DeviceBackup::new();
             let device = device_backup.device_details(&provider).await?;
 
-            eprintln!(
-                "Backing up {} ({}) to {}",
-                device.name,
-                device.udid,
-                output.display()
-            );
-            eprintln!("Keep the device connected until the backup finishes.");
+            eprintln!("{}", display_service.format_backup_start(&device, &output));
 
             let summary = device_backup
                 .run(&provider, device, &output, |update| {

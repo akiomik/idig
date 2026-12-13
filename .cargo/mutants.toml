@@ -18,6 +18,9 @@ exclude_re = [
     # named "<function>::<nested>".
     '^src/infrastructure/device/backup\.rs:\d+:\d+: (replace|.* in) DeviceBackup::(run|back_up|transfer)\b',
     '^src/infrastructure/device/usbmux\.rs:\d+:\d+: (replace|.* in) (connected_devices|provider_for)\b',
+    # Functions that only print what a tested `format_*` function returns.
+    # Checking what they print needs end-to-end tests (#129).
+    '^src/application/display_service\.rs:\d+:\d+: replace DisplayService::display_\w+ with \(\)$',
     # Equivalent mutants: `|` and `^` give the same value for flags whose bits
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.

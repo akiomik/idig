@@ -75,6 +75,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that anyone could write, and a file with the immutable flag no longer fails.
   On APFS, extracted files no longer share their storage with the backup
   ([#155](https://github.com/akiomik/idig/pull/155)).
+- All commands escape control characters, line and paragraph separators, and
+  the characters that change the direction of text, in names from a backup
+  or a device and in error messages, instead of printing them as they are. A
+  crafted backup could otherwise send escape sequences to the terminal, or
+  add lines to a table to forge its rows
+  ([#160](https://github.com/akiomik/idig/pull/160)).
 
 ## [0.3.0] - 2026-12-13
 
