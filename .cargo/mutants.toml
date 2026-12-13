@@ -21,5 +21,6 @@ exclude_re = [
     # Equivalent mutants: `|` and `^` give the same value for flags whose bits
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.
+    '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/stored_files\.rs:\d+:\d+: replace \| with \^$',
 ]
