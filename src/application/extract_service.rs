@@ -1405,10 +1405,10 @@ mod tests {
         Ok(())
     }
 
-    /// A directory above the output directory whose attributes cannot be
-    /// read, for example because an access control list denies it, cannot be
-    /// the backup, whose attributes were read. So extracting below it works,
-    /// as it did before the check for the backup (#159).
+    /// A directory above the output directory that denies reading its
+    /// attributes by its path, as an access control list can, is still
+    /// identified, through a descriptor. So extracting below it works, as it
+    /// did before the check for the backup (#159).
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_extract_below_a_directory_whose_attributes_are_denied() -> Result<()> {

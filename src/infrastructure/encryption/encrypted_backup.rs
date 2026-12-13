@@ -560,11 +560,20 @@ mod tests {
         write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;
         if let Some(rights) = denied {
             chmod(&["+a", &format!("everyone deny {rights}")], &backup_dir)?;
-            anyhow::ensure!(fs::read_dir(&backup_dir).is_err(), "still listed");
         }
 
         let output = temp.path().join("out");
+        // Fails rather than returns, so that the denial is always lifted
         let outcome = async {
+            if denied.is_some() {
+                // Then the directory can only be opened to search it, and its
+                // attributes cannot be read through that either.
+                anyhow::ensure!(
+                    fs::read_dir(&backup_dir).is_err() && fs::metadata(&backup_dir).is_err(),
+                    "{} can still be listed or its attributes read",
+                    backup_dir.display()
+                );
+            }
             let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
             let manifest = backup.decrypt_manifest()?;
             let db = DatabaseConnection::open(manifest.path()).await?;

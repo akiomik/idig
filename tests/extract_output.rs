@@ -59,6 +59,19 @@ fn chmod(args: &[&str], path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Removes the access control lists of everything in a directory when
+/// dropped, so that a test that fails or returns early leaves nothing that
+/// cannot be removed
+struct Denials<'a>(&'a Path);
+
+impl Drop for Denials<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = chmod(&["-R", "-N"], self.0) {
+            eprintln!("{}: {error:#}", self.0.display());
+        }
+    }
+}
+
 /// `-o .` is refused in the backup and extracts outside it, even when a
 /// directory above the current directory denies reading its attributes,
 /// which resolving `.` by its path would need (#159)
@@ -71,6 +84,7 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
     let outside = temp.path().join("denied").join("cwd");
     fs::create_dir_all(&inside)?;
     fs::create_dir_all(&outside)?;
+    let denials = Denials(temp.path());
     for denied in [backup.join("denied"), temp.path().join("denied")] {
         chmod(&["+a", "everyone deny readattr"], &denied)?;
         ensure!(
@@ -82,7 +96,7 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
 
     let refused = extract_here(&backup, &inside);
     let extracted = extract_here(&backup, &outside);
-    chmod(&["-R", "-N"], temp.path())?;
+    drop(denials);
 
     let refused = refused?;
     assert_eq!(refused.status.code(), Some(1));

@@ -599,6 +599,21 @@ mod tests {
         Ok(())
     }
 
+    /// Allows reading the attributes of everything in a directory again when
+    /// dropped, so that a test that fails or returns early leaves nothing that
+    /// cannot be removed
+    #[cfg(target_os = "macos")]
+    struct Denials<'a>(&'a Path);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Denials<'_> {
+        fn drop(&mut self) {
+            if let Err(error) = allow_attributes(self.0) {
+                eprintln!("{}: {error:#}", self.0.display());
+            }
+        }
+    }
+
     /// A file whose attributes cannot be read is identified through a
     /// descriptor, and a link whose attributes cannot be read is not
     /// followed: it is not the file it leads to, and this run never writes a
@@ -616,6 +631,7 @@ mod tests {
         fs::write(&unreadable, "data")?;
         let link = dir.path().join("link.txt");
         symlink(&file, &link)?;
+        let denials = Denials(dir.path());
         deny(&file, "readattr")?;
         deny(&unreadable, "read,readattr")?;
         deny(&link, "readattr")?;
@@ -624,7 +640,7 @@ mod tests {
         let of_unreadable = FileIdentity::of(&unreadable);
         let of_link = FileIdentity::of(&link);
         let of_missing = FileIdentity::of(&dir.path().join("missing.txt"));
-        allow_attributes(dir.path())?;
+        drop(denials);
 
         assert!(expected.is_some());
         assert_eq!(of_file?, expected);
@@ -656,6 +672,7 @@ mod tests {
         }
         fs::create_dir_all(&long)?;
         fs::create_dir_all(root.join("hidden").join("existing"))?;
+        let denials = Denials(temp.path());
         for dir in [&backup, &root] {
             deny(&dir.join("denied"), "readattr")?;
             deny(&dir.join("hidden"), "list,readattr")?;
@@ -675,7 +692,7 @@ mod tests {
             root.join("hidden").join("new"),
         ];
         let allowed = outside.map(|output| (source.create_output_dir(&output), output));
-        allow_attributes(temp.path())?;
+        drop(denials);
 
         for (result, output) in refused {
             assert_eq!(
@@ -705,6 +722,7 @@ mod tests {
         let temp = TempDir::new()?;
         let backup = temp.path().join("backup");
         fs::create_dir(&backup)?;
+        let denials = Denials(temp.path());
         deny(&backup, "readattr")?;
 
         let source = SourceDir::new(&backup);
@@ -714,7 +732,7 @@ mod tests {
         let outside = source
             .as_ref()
             .map(|source| source.create_output_dir(&temp.path().join("out")));
-        allow_attributes(temp.path())?;
+        drop(denials);
 
         assert_eq!(
             inside
@@ -743,6 +761,7 @@ mod tests {
         fs::create_dir(&backup)?;
         let hidden = temp.path().join("hidden");
         fs::create_dir_all(hidden.join("existing"))?;
+        let denials = Denials(temp.path());
         deny(&backup, "list,readattr")?;
         deny(&hidden, "list,readattr")?;
 
@@ -750,7 +769,7 @@ mod tests {
         let outside = source.create_output_dir(&temp.path().join("out"));
         let results = [backup.join("new"), hidden.join("existing")]
             .map(|output| (source.create_output_dir(&output), output));
-        allow_attributes(temp.path())?;
+        drop(denials);
 
         assert_eq!(source.identity, None);
         assert!(outside.is_ok(), "{outside:?}");
@@ -778,6 +797,7 @@ mod tests {
         use std::time::Duration;
         let dir = TempDir::new()?;
         // Files created in `dir` deny reading their attributes.
+        let denials = Denials(dir.path());
         let denied = Command::new("chmod")
             .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
             .arg(dir.path())
@@ -790,7 +810,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || sender.send(FileIdentity::of(&pipe)));
         let identity = receiver.recv_timeout(Duration::from_secs(10));
-        allow_attributes(dir.path())?;
+        drop(denials);
 
         assert!(matches!(identity, Ok(Ok(Some(_)))), "{identity:?}");
         Ok(())
