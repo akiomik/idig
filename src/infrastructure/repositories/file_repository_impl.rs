@@ -266,12 +266,15 @@ mod tests {
     async fn test_search_fails_when_the_file_list_cannot_be_read() -> Result<()> {
         // No `Files` table at all
         let without_table = Database::connect("sqlite::memory:").await?;
-        // A `Files` view that fails partway through, as a damaged page would
+        // A `Files` view that fails partway through, as a damaged page would.
+        // The index lets SQLite read the rows in order rather than sort them
+        // first, so `a.txt` comes before the failure on `b.txt`.
         let failing = Database::connect("sqlite::memory:").await?;
         failing
             .execute_unprepared(
                 "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
                  flags INTEGER, file BLOB);
+                 CREATE INDEX stored_order ON stored (domain, relativePath);
                  INSERT INTO stored VALUES
                  ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'a.txt', 1, x''),
                  ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'b.txt', 1, NULL),
