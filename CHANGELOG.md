@@ -47,6 +47,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   stderr are skipped, and other failures to write to stdout, such as a full
   disk, are reported as errors
   ([#171](https://github.com/akiomik/idig/pull/171)).
+- `extract` exits with 1 when files could not be extracted, after showing
+  them, as `device pull` does, instead of with 0. Files skipped because the
+  backup holds no data for them still do not count
+  ([#177](https://github.com/akiomik/idig/pull/177)).
 - `device backup` refuses any change the device asks for outside its own
   directory, `<OUTPUT>/<UDID>`, or through a symbolic link or special file
   inside it, which a backup never holds. A refused change fails the backup,
