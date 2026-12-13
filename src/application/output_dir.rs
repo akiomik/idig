@@ -6,7 +6,8 @@
 //! helpers keep the writes inside it:
 //!
 //! - Directories are created one at a time, and a symbolic link below the
-//!   output directory is refused rather than followed.
+//!   output directory is refused rather than followed. So is the backup that
+//!   `extract` reads, when the output directory holds it.
 //! - Each file is written to a new file at a temporary name next to its
 //!   destination, which is then moved into place. A link or hard link at the
 //!   destination is replaced, not written through, and a failed write keeps
@@ -36,8 +37,9 @@ const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// link placed in a reused output directory cannot redirect writes outside
 /// it. `output_dir` itself may be a link. A directory whose attributes cannot
 /// be read, for example because an access control list denies it, is refused
-/// too: whether it is a link cannot be checked.
-pub fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
+/// too: whether it is a link cannot be checked. With `source`, so is that
+/// directory, so that nothing is created or written inside it.
+pub fn create_dirs_below(output_dir: &Path, dir: &Path, source: Option<&SourceDir>) -> Result<()> {
     let relative = dir
         .strip_prefix(output_dir)
         .with_context(|| format!("{} is outside {}", dir.display(), output_dir.display()))?;
@@ -45,14 +47,14 @@ pub fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
     for component in relative.components() {
         current.push(component);
         match fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure_real_dir(&current, &metadata)?,
+            Ok(metadata) => ensure_writable_dir(&current, &metadata, source)?,
             Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
                 Ok(()) => {}
                 // Another run into the same output created it in the meantime.
                 Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
                     let metadata = fs::symlink_metadata(&current)
                         .with_context(|| format!("Failed to check {}", current.display()))?;
-                    ensure_real_dir(&current, &metadata)?;
+                    ensure_writable_dir(&current, &metadata, source)?;
                 }
                 Err(create_error) => {
                     return Err(create_error).with_context(|| {
@@ -65,6 +67,23 @@ pub fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
                     .with_context(|| format!("Failed to check {}", current.display()));
             }
         }
+    }
+    Ok(())
+}
+
+/// Fails unless `metadata`, read without following links, is a directory's,
+/// and that directory is not `source`
+fn ensure_writable_dir(
+    path: &Path,
+    metadata: &fs::Metadata,
+    source: Option<&SourceDir>,
+) -> Result<()> {
+    ensure_real_dir(path, metadata)?;
+    if source.is_some_and(|source| source.identity == FileIdentity::from_metadata(metadata)) {
+        anyhow::bail!(
+            "Refusing to write into the backup being read: {}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -212,6 +231,53 @@ impl WrittenFiles {
     }
 }
 
+/// The directory that a run reads from, which nothing is written into
+///
+/// `extract` can be told to write into a folder that holds the backup it
+/// reads. A path from a crafted backup, or one that happens to match, could
+/// then replace one of the backup's own files (#159). The directory is
+/// identified by device and inode, so every path that leads to it is
+/// recognized, whatever the case or Unicode form of its names, or the links
+/// on the way.
+#[derive(Debug)]
+pub struct SourceDir {
+    identity: FileIdentity,
+}
+
+impl SourceDir {
+    /// Returns the directory `dir`, after checking that the existing
+    /// directory `output_dir` is neither `dir` nor inside it
+    ///
+    /// Links are followed, in `dir`, in `output_dir` and in the directories
+    /// above it, so that a link to the backup counts as the backup.
+    ///
+    /// # Errors
+    /// Returns an error if `output_dir` is `dir` or inside it, or if either,
+    /// or a directory above `output_dir`, cannot be checked
+    pub fn new(dir: &Path, output_dir: &Path) -> Result<Self> {
+        let identity = Self::identity_of(dir)?;
+        let resolved = fs::canonicalize(output_dir)
+            .with_context(|| format!("Failed to resolve {}", output_dir.display()))?;
+        for ancestor in resolved.ancestors() {
+            if Self::identity_of(ancestor)? == identity {
+                anyhow::bail!(
+                    "Refusing to extract into the backup being read: {} is {} or inside it",
+                    output_dir.display(),
+                    dir.display()
+                );
+            }
+        }
+        Ok(Self { identity })
+    }
+
+    /// Returns the identity of `path`, following links
+    fn identity_of(path: &Path) -> Result<FileIdentity> {
+        let metadata =
+            fs::metadata(path).with_context(|| format!("Failed to check {}", path.display()))?;
+        Ok(FileIdentity::from_metadata(&metadata))
+    }
+}
+
 /// Identifies a local file independently of the name used to reach it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FileIdentity {
@@ -248,10 +314,15 @@ impl FileIdentity {
                 Err(_) => return Err(error),
             },
         };
-        Ok(Some(Self {
+        Ok(Some(Self::from_metadata(&metadata)))
+    }
+
+    /// The identity of the file whose attributes are `metadata`
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
             device: metadata.dev(),
             inode: metadata.ino(),
-        }))
+        }
     }
 }
 
@@ -486,8 +557,8 @@ mod tests {
         fs::create_dir(&read_only)?;
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
 
-        let checked = create_dirs_below(output.path(), &unsearchable.join("a"));
-        let created = create_dirs_below(output.path(), &read_only.join("a"));
+        let checked = create_dirs_below(output.path(), &unsearchable.join("a"), None);
+        let created = create_dirs_below(output.path(), &read_only.join("a"), None);
         let partial = unused_partial_path(&unsearchable.join("file"));
         for dir in [&unsearchable, &read_only] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -525,7 +596,7 @@ mod tests {
                     );
                     thread::spawn(move || {
                         barrier.wait();
-                        create_dirs_below(&output, &dir).map_err(|error| format!("{error:#}"))
+                        create_dirs_below(&output, &dir, None).map_err(|error| format!("{error:#}"))
                     })
                 })
                 .collect();

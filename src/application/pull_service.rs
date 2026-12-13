@@ -108,7 +108,7 @@ impl PullService {
     ) -> Result<u64> {
         let destination = local_path(output_dir, path);
         if let Some(parent) = destination.parent() {
-            create_dirs_below(output_dir, parent)?;
+            create_dirs_below(output_dir, parent, None)?;
         }
         if let Some(earlier) = written.written_to(&destination)? {
             anyhow::bail!(
@@ -143,7 +143,7 @@ impl PullService {
         let mut names = file_system.list_dir(path).await?;
         names.sort();
 
-        create_dirs_below(output_dir, &local_path(output_dir, path))?;
+        create_dirs_below(output_dir, &local_path(output_dir, path), None)?;
 
         let mut children = Vec::with_capacity(names.len());
         let mut errors = Vec::new();

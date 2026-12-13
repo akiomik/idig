@@ -119,6 +119,11 @@ impl EncryptedBackup {
 
 impl BackupFileSource for EncryptedBackup {
     #[inline]
+    fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
+    #[inline]
     fn has_data(&self, file: &BackupFile) -> Result<bool> {
         Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
