@@ -2,9 +2,10 @@
 
 // BackupEntry is no longer used since ListService only returns Metadata
 use crate::{
-    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, Metadata, MetadataListing,
-    MetadataLoadFailure, PullResult,
+    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, FileLoadFailure, Metadata,
+    MetadataListing, MetadataLoadFailure, PullResult,
 };
+use std::fmt::Write as _;
 use tabled::{Table, Tabled, settings::Style};
 
 /// Represents a device connection for table display
@@ -74,6 +75,28 @@ impl DisplayService {
     #[inline]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Formats warnings for rows of the file list that hold no valid file
+    ///
+    /// The file ID and path are shown as stored, with quotes, and with
+    /// control characters escaped, since they come from a backup that may
+    /// have been crafted.
+    #[must_use]
+    #[inline]
+    pub fn format_file_load_failures(&self, failures: &[FileLoadFailure]) -> String {
+        let mut output = String::new();
+        for failure in failures {
+            output.push_str("Warning: skipped a row of Manifest.db");
+            if let Some(path) = &failure.relative_path {
+                let _ = write!(output, " for {path:?}");
+            }
+            if let Some(id) = &failure.file_id {
+                let _ = write!(output, " with file ID {id:?}");
+            }
+            let _ = writeln!(output, ": {}", failure.error);
+        }
+        output
     }
 
     /// Display search results to stdout
@@ -649,6 +672,30 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1024), "1.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    /// The file ID and path come from a backup that may have been crafted, so
+    /// control characters in them are escaped
+    #[test]
+    fn test_format_file_load_failures() {
+        let service = DisplayService::new();
+        let failures = vec![
+            FileLoadFailure::new(
+                Some("not a file ID".to_owned()),
+                Some("/notes\u{1b}[2J.txt".to_owned()),
+                "Invalid FileId".to_owned(),
+            ),
+            FileLoadFailure::new(None, None, "unexpected null".to_owned()),
+        ];
+
+        let output = service.format_file_load_failures(&failures);
+
+        assert_eq!(
+            output,
+            "Warning: skipped a row of Manifest.db for \"/notes\\u{1b}[2J.txt\" with file ID \
+             \"not a file ID\": Invalid FileId\n\
+             Warning: skipped a row of Manifest.db: unexpected null\n"
+        );
     }
 
     #[test]

@@ -30,6 +30,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   for it. `list`, `search` and `extract` likewise report a backup directory or
   `Manifest.db` they cannot check, instead of saying it does not exist
   ([#130](https://github.com/akiomik/idig/pull/130)).
+- `search` and `extract` read the other rows of `Manifest.db` when one of them
+  holds no valid file, for example in a damaged backup, instead of failing as
+  a whole. `search` warns about such rows, and `extract` reports them as
+  errors ([#148](https://github.com/akiomik/idig/pull/148)).
 - `extract` reports a file that would land on one it extracted earlier in the
   same run, instead of silently replacing it and counting both as extracted.
   This happens to paths that differ only in case or in Unicode form on a
