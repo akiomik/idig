@@ -11,7 +11,7 @@ use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use rustix::fs::{OFlags, fcntl_setfl};
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
 use std::fs::read_to_string;
 use std::io::{self, ErrorKind, PipeWriter, Write as _};
 use std::path::Path;
@@ -67,11 +67,11 @@ async fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
             .create_if_missing(true),
     )
     .await?;
-    db.execute(raw_sql(&format!(
+    db.execute(raw_sql(AssertSqlSafe(format!(
         "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
          flags INTEGER, file BLOB);
          INSERT INTO Files VALUES {rows};"
-    )))
+    ))))
     .await?;
     db.close().await?;
     Ok(())

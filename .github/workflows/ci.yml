@@ -165,6 +165,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # Fails when Cargo.lock holds a crate with a known vulnerability, as the
+  # RustSec advisory database lists them. An unmaintained, unsound or yanked
+  # crate is reported without failing. An advisory that does not apply to
+  # idig goes in .cargo/audit.toml's ignore list, with the reason.
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2.90.12
+        with:
+          tool: cargo-audit@0.23.0
+      # Run directly rather than as `cargo audit`, which would first install
+      # the toolchain that rust-toolchain.toml pins, only to read Cargo.lock.
+      - name: Check Cargo.lock against the advisories
+        run: cargo-audit audit
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
