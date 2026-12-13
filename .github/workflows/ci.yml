@@ -158,8 +158,10 @@ jobs:
         uses: taiki-e/install-action@v2.90.12
         with:
           tool: zizmor@1.33.1
+      # By default, zizmor skips files that a .gitignore excludes, and warns
+      # about a file it cannot parse but still passes.
       - name: Lint the workflows
-        run: zizmor --format github .github/workflows
+        run: zizmor --format github --collect=all --strict-collection .github/workflows
         env:
           GH_TOKEN: ${{ github.token }}
 
