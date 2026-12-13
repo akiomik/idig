@@ -338,19 +338,40 @@ impl SourceDir {
     fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
         let dir = or_current(dir);
         match fs::canonicalize(dir) {
-            Ok(resolved) => {
-                for ancestor in resolved.ancestors() {
-                    let metadata = fs::metadata(ancestor)
-                        .with_context(|| format!("Failed to check {}", ancestor.display()))?;
-                    self.ensure_not(&metadata, output_dir)?;
-                }
-                Ok(())
-            }
+            Ok(resolved) => self.ensure_outside_resolved(dir, &resolved, output_dir),
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
                 self.ensure_outside_through_parents(dir, output_dir)
             }
             Err(error) => Err(error).with_context(|| format!("Failed to check {}", dir.display())),
         }
+    }
+
+    /// Fails if `resolved`, which `dir` resolves to, or a directory above it,
+    /// is this directory
+    ///
+    /// A relative `dir` is resolved from the current directory's path,
+    /// without reading the attributes of the directories above it. If one of
+    /// them cannot be read, the directories above `dir` are reached through
+    /// `..` instead.
+    fn ensure_outside_resolved(
+        &self,
+        dir: &Path,
+        resolved: &Path,
+        output_dir: &Path,
+    ) -> Result<()> {
+        for ancestor in resolved.ancestors() {
+            match fs::metadata(ancestor) {
+                Ok(metadata) => self.ensure_not(&metadata, output_dir)?,
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    return self.ensure_outside_through_parents(dir, output_dir);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to check {}", ancestor.display()));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fails if `dir`, or a directory above it, is this directory, reaching
@@ -480,8 +501,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     /// An output directory that cannot be created is reported as such, and
-    /// one that cannot be checked, such as a broken link, is not taken for
-    /// a directory outside the backup (#159)
+    /// one that cannot be checked, such as a broken link or one that is gone,
+    /// is not taken for a directory outside the backup (#159)
     #[cfg(unix)]
     #[test]
     fn test_create_output_dir_reports_what_fails() -> Result<()> {
@@ -501,6 +522,9 @@ mod tests {
         let unwritable = source.create_output_dir(&read_only.join("new"));
         let unresolved = source.create_output_dir(&broken);
         let not_a_dir = source.create_output_dir(&file);
+        // As if it were removed after it was resolved
+        let missing = temp.path().join("missing");
+        let removed = source.ensure_outside_resolved(&missing, &missing, &missing);
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700))?;
 
         let unwritable = unwritable.err().map(|error| format!("{error:#}"));
@@ -524,6 +548,13 @@ mod tests {
                 "Failed to create output directory: {}: something other than a directory is \
                  there",
                 file.display()
+            ))
+        );
+        assert_eq!(
+            removed.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Failed to check {}: No such file or directory (os error 2)",
+                missing.display()
             ))
         );
         Ok(())
@@ -660,6 +691,42 @@ mod tests {
                 long.display()
             ))
         );
+        Ok(())
+    }
+
+    /// A relative output directory is resolved without reading the
+    /// attributes of the directories above the current directory. One of
+    /// them that denies it does not stop the check, inside the backup or
+    /// outside it (#159)
+    ///
+    /// Tests cannot change the current directory, which all of them share,
+    /// so the path is resolved here as `canonicalize` resolves `.` there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ensure_outside_resolved_below_a_directory_whose_attributes_are_denied() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = fs::canonicalize(temp.path())?;
+        let backup = root.join("backup");
+        let inside = backup.join("denied").join("cwd");
+        let outside = root.join("denied").join("cwd");
+        fs::create_dir_all(&inside)?;
+        fs::create_dir_all(&outside)?;
+        let source = SourceDir::new(&backup)?;
+        deny(&backup.join("denied"), "readattr")?;
+        deny(&root.join("denied"), "readattr")?;
+
+        let refused = source.ensure_outside_resolved(&inside, &inside, Path::new("."));
+        let allowed = source.ensure_outside_resolved(&outside, &outside, Path::new("."));
+        allow_attributes(temp.path())?;
+
+        assert_eq!(
+            refused.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Refusing to extract into the backup being read: . is {} or inside it",
+                backup.display()
+            ))
+        );
+        assert!(allowed.is_ok(), "{allowed:?}");
         Ok(())
     }
 
