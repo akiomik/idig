@@ -8,8 +8,40 @@ use crate::{
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
+
+/// Writes `text` and a newline to `out`, which is stdout outside tests
+///
+/// Rust ignores SIGPIPE, so once the reader of stdout has gone, as `head`
+/// does when it has the lines it wants, writing fails with EPIPE instead of
+/// ending idig, and `println!` would panic (#164). The rest of the output is
+/// then dropped and the command goes on, so that it ends as it would have.
+///
+/// Rust's stdout turns EBADF, from a closed or read-only stdout, into
+/// success before this sees it, so such output is lost without an error
+/// (#172).
+///
+/// # Errors
+///
+/// Returns any other failure to write, such as a full disk
+fn write_line(out: &mut impl io::Write, text: &impl Display) -> io::Result<()> {
+    match writeln!(out, "{text}") {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+/// Writes `text` to stderr, ignoring a failure
+///
+/// What idig writes to stderr are messages about the command, not its
+/// results, so a failure to write them, such as a reader that has gone, does
+/// not stop it (#164). `println!` and `eprintln!` would panic instead.
+#[inline]
+pub fn print_message(text: &impl Display) {
+    let _ = write!(io::stderr(), "{text}");
+}
 
 /// Returns `text` with the characters that could control a terminal, or
 /// change how the text around them is laid out, escaped
@@ -291,37 +323,54 @@ impl DisplayService {
         output
     }
 
-    /// Display search results to stdout
-    #[inline]
-    pub fn display_search_results(&self, results: Vec<File>) {
-        println!("{}", search_results(results));
-    }
-
-    /// Display extract results to stdout
-    #[inline]
-    pub fn display_extract_results(&self, result: &ExtractResult) {
-        println!("{}", extract_results(result));
-    }
-
-    /// Display backup list in a formatted table
-    /// Note: This method is deprecated since `BackupEntry` is no longer used
+    /// Writes search results to `out`, which is stdout outside tests
     ///
-    /// # Arguments
-    /// * `backups` - List of metadata to display
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_backup_list(&self, backups: &[crate::Metadata]) {
-        // Simply delegate to display_metadata_list since they do the same thing now
-        self.display_metadata_list(backups);
+    pub fn display_search_results(
+        &self,
+        out: &mut impl io::Write,
+        results: Vec<File>,
+    ) -> io::Result<()> {
+        write_line(out, &search_results(results))
     }
 
-    /// Displays the backups in `listing`, then warns on stderr about backups
-    /// whose metadata could not be loaded
+    /// Writes extract results to `out`, which is stdout outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_metadata_listing(&self, listing: &MetadataListing) {
-        self.display_metadata_list(&listing.backups);
+    pub fn display_extract_results(
+        &self,
+        out: &mut impl io::Write,
+        result: &ExtractResult,
+    ) -> io::Result<()> {
+        write_line(out, &extract_results(result))
+    }
+
+    /// Writes the backups in `listing` to `out`, which is stdout outside tests,
+    /// then warns on stderr about backups whose metadata could not be loaded
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
+    #[inline]
+    pub fn display_metadata_listing(
+        &self,
+        out: &mut impl io::Write,
+        listing: &MetadataListing,
+    ) -> io::Result<()> {
+        self.display_metadata_list(out, &listing.backups)?;
         if !listing.failures.is_empty() {
-            eprint!("{}", self.format_metadata_load_failures(&listing.failures));
+            print_message(&self.format_metadata_load_failures(&listing.failures));
         }
+        Ok(())
     }
 
     /// Formats warnings for backups whose metadata could not be loaded
@@ -341,10 +390,20 @@ impl DisplayService {
             .concat()
     }
 
-    /// Displays a list of metadata in a formatted table (without directory paths)
+    /// Writes a list of metadata as a table (without directory paths) to `out`,
+    /// which is stdout outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_metadata_list(&self, metadata_list: &[Metadata]) {
-        println!("{}", self.format_metadata_list(metadata_list));
+    pub fn display_metadata_list(
+        &self,
+        out: &mut impl io::Write,
+        metadata_list: &[Metadata],
+    ) -> io::Result<()> {
+        write_line(out, &self.format_metadata_list(metadata_list))
     }
 
     /// Formats a list of metadata as a table (without directory paths)
@@ -383,10 +442,19 @@ impl DisplayService {
         extract_results(result).to_string()
     }
 
-    /// Display connected devices to stdout
+    /// Writes connected devices to `out`, which is stdout outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_device_list(&self, devices: &[Device]) {
-        println!("{}", self.format_device_list(devices));
+    pub fn display_device_list(
+        &self,
+        out: &mut impl io::Write,
+        devices: &[Device],
+    ) -> io::Result<()> {
+        write_line(out, &self.format_device_list(devices))
     }
 
     /// Format connected devices as a string
@@ -411,10 +479,19 @@ impl DisplayService {
         format!("{table}\n\nFound {} device connection(s)", devices.len())
     }
 
-    /// Display pull results to stdout
+    /// Writes pull results to `out`, which is stdout outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_pull_results(&self, result: &PullResult) {
-        println!("{}", pull_results(result));
+    pub fn display_pull_results(
+        &self,
+        out: &mut impl io::Write,
+        result: &PullResult,
+    ) -> io::Result<()> {
+        write_line(out, &pull_results(result))
     }
 
     /// Format pull results as a string
@@ -478,10 +555,20 @@ impl DisplayService {
         )
     }
 
-    /// Display the result of a successful backup to stdout
+    /// Writes the result of a successful backup to `out`, which is stdout
+    /// outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
     #[inline]
-    pub fn display_backup_summary(&self, summary: &BackupSummary) {
-        println!("{}", self.format_backup_summary(summary));
+    pub fn display_backup_summary(
+        &self,
+        out: &mut impl io::Write,
+        summary: &BackupSummary,
+    ) -> io::Result<()> {
+        write_line(out, &self.format_backup_summary(summary))
     }
 
     /// Format the result of a successful backup as a string
@@ -1088,5 +1175,101 @@ mod tests {
             "Warning: could not read the backup in /backups/broken: Failed to parse Info.plist file\n\
              Warning: could not read the backup in /backups/other: Bad date\n"
         );
+    }
+
+    /// A writer whose writes all fail with an error of `kind`
+    struct Failing(io::ErrorKind);
+
+    impl io::Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Once the reader of stdout has gone, the rest of the output is dropped,
+    /// while other failures to write are returned (#164)
+    #[test]
+    fn test_write_line_drops_output_only_once_the_reader_has_gone() {
+        let broken = write_line(&mut Failing(io::ErrorKind::BrokenPipe), &"text");
+        let full = write_line(&mut Failing(io::ErrorKind::StorageFull), &"text");
+
+        assert!(broken.is_ok(), "{broken:?}");
+        assert_eq!(
+            full.err().map(|error| error.kind()),
+            Some(io::ErrorKind::StorageFull)
+        );
+    }
+
+    /// What `display` writes
+    fn written(display: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Result<String> {
+        let mut out = Vec::new();
+        display(&mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    /// Each display function writes what the matching format function
+    /// returns, and a newline (#164)
+    #[test]
+    fn test_display_functions_write_the_formatted_output() -> Result<()> {
+        let service = DisplayService::new();
+        let file = || create_test_file("123", "com.apple.test", "Documents/test.txt");
+        let found = format!("{}\n", service.format_search_results(vec![file()?]));
+        let files = vec![file()?];
+        let extracted = ExtractResult {
+            extracted_count: 5,
+            skipped_count: 2,
+            errors: vec![],
+        };
+        let pulled = PullResult {
+            pulled_count: 3,
+            skipped_count: 1,
+            total_bytes: 1024,
+            errors: vec![],
+        };
+        let summary = BackupSummary {
+            device: BackupDevice {
+                udid: "00008140-001234567890801E".to_owned(),
+                name: "My iPhone".to_owned(),
+                product_type: "iPhone17,5".to_owned(),
+                product_version: "27.2.1".to_owned(),
+                build_version: "24C101".to_owned(),
+                will_encrypt: true,
+            },
+            backup_dir: "/backups/00008140-001234567890801E".into(),
+        };
+
+        assert_eq!(
+            written(|out| service.display_search_results(out, files))?,
+            found
+        );
+        assert_eq!(
+            written(|out| service.display_extract_results(out, &extracted))?,
+            format!("{}\n", service.format_extract_results(&extracted))
+        );
+        assert_eq!(
+            written(|out| service.display_metadata_listing(out, &MetadataListing::default()))?,
+            "No backups found.\n"
+        );
+        assert_eq!(
+            written(|out| service.display_metadata_list(out, &[]))?,
+            "No backups found.\n"
+        );
+        assert_eq!(
+            written(|out| service.display_device_list(out, &[]))?,
+            "No devices found.\n"
+        );
+        assert_eq!(
+            written(|out| service.display_pull_results(out, &pulled))?,
+            format!("{}\n", service.format_pull_results(&pulled))
+        );
+        assert_eq!(
+            written(|out| service.display_backup_summary(out, &summary))?,
+            format!("{}\n", service.format_backup_summary(&summary))
+        );
+        Ok(())
     }
 }

@@ -65,6 +65,10 @@ integer_division_remainder_used = "warn"
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 missing_inline_in_public_items = "warn"
+# `println!` and `eprintln!` panic once the reader has gone, so output goes
+# through `write_line` and `print_message` in display_service.rs (#164).
+print_stderr = "warn"
+print_stdout = "warn"
 shadow_unrelated = "warn"
 str_to_string = "warn"
 unwrap_in_result = "warn"
