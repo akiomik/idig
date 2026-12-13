@@ -75,7 +75,7 @@ pub fn escape_controls(text: &str) -> Cow<'_, str> {
 }
 
 /// Returns whether `escape_controls` escapes `character`
-fn needs_escape(character: char) -> bool {
+const fn needs_escape(character: char) -> bool {
     character.is_control()
         || matches!(
             character,

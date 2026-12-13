@@ -436,7 +436,7 @@ mod tests {
             let written = backup.write_file(&file, &destination);
 
             for result in [checked.map(|_| ()), written] {
-                let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                let message = result.err().map_or_default(|e| format!("{e:#}"));
                 assert!(message.contains("symbolic link"), "{message}");
             }
             assert!(!destination.exists());
@@ -464,7 +464,7 @@ mod tests {
             let result = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))
                 .and_then(|backup| backup.decrypt_manifest());
 
-            let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let message = result.err().map_or_default(|e| format!("{e:#}"));
             assert!(message.contains("is a symbolic link"), "{name}: {message}");
         }
         Ok(())
@@ -494,7 +494,7 @@ mod tests {
         for destination in [&earlier, &link, &nowhere] {
             let result = backup.write_file(&file, destination);
 
-            let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let message = result.err().map_or_default(|e| format!("{e:#}"));
             assert!(
                 message.starts_with("Failed to create"),
                 "{}: {message}",
@@ -647,7 +647,7 @@ mod tests {
         let result = outcome?;
 
         assert_eq!(result.extracted_count, 1);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         let extracted = output.join("Library/Notes/notes.txt");
         assert_eq!(read(&extracted)?, contents.to_vec());
         // Decrypted data is for the current user only, like the decrypted

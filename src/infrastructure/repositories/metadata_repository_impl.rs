@@ -444,7 +444,7 @@ mod tests {
         // Backups are sorted by ID
         let device_names: Vec<&str> = listing.backups.iter().map(Metadata::device_name).collect();
         assert_eq!(device_names, vec!["iPhone 15 Pro", "iPad Pro"]);
-        assert!(listing.failures.is_empty());
+        assert!(listing.failures.is_empty(), "{:?}", listing.failures);
 
         Ok(())
     }
@@ -538,7 +538,7 @@ mod tests {
 
         let udids: Vec<&str> = listing.backups.iter().map(Metadata::udid).collect();
         assert_eq!(udids, vec![udid]);
-        assert!(listing.failures.is_empty());
+        assert!(listing.failures.is_empty(), "{:?}", listing.failures);
 
         Ok(())
     }
@@ -594,10 +594,7 @@ mod tests {
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
         let result = repo.find_by_id(&MetadataId::new(metadata_id)?).await;
 
-        let message = result
-            .err()
-            .map(|error| format!("{error:#}"))
-            .unwrap_or_default();
+        let message = result.err().map_or_default(|error| format!("{error:#}"));
         assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
@@ -622,7 +619,7 @@ mod tests {
 
         let ids: Vec<&str> = listing.backups.iter().map(|m| m.id().value()).collect();
         assert_eq!(ids, vec!["archive"]);
-        assert!(listing.failures.is_empty());
+        assert!(listing.failures.is_empty(), "{:?}", listing.failures);
 
         Ok(())
     }
@@ -648,7 +645,7 @@ mod tests {
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
         let listing = repo.find_all().await?;
 
-        assert!(listing.backups.is_empty());
+        assert!(listing.backups.is_empty(), "{:?}", listing.backups);
         let failed: Vec<PathBuf> = listing.failures.iter().map(|f| f.path.clone()).collect();
         assert_eq!(
             failed,
@@ -673,8 +670,8 @@ mod tests {
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
         let listing = repo.find_all().await?;
 
-        assert!(listing.backups.is_empty());
-        assert!(listing.failures.is_empty());
+        assert!(listing.backups.is_empty(), "{:?}", listing.backups);
+        assert!(listing.failures.is_empty(), "{:?}", listing.failures);
 
         Ok(())
     }

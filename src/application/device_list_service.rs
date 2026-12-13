@@ -48,6 +48,10 @@ mod tests {
         should_fail: bool,
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a test double answers at once, as the trait allows"
+    )]
     impl DeviceRepository for MockDeviceRepository {
         async fn find_all(&self) -> Result<Vec<Device>> {
             if self.should_fail {
@@ -100,7 +104,8 @@ mod tests {
         };
         let service = DeviceListService::new(repository);
 
-        assert!(service.list_devices().await?.is_empty());
+        let devices = service.list_devices().await?;
+        assert!(devices.is_empty(), "{devices:?}");
         Ok(())
     }
 

@@ -73,7 +73,7 @@ pub fn decrypt(
         input
             .read_exact(chunk)
             .context("Failed to read the encrypted data")?;
-        for block in chunk.chunks_exact_mut(BLOCK_LEN) {
+        for block in chunk.as_chunks_mut::<BLOCK_LEN>().0 {
             decryptor.decrypt_block_mut(GenericArray::from_mut_slice(block));
         }
         let keep = usize::try_from(remaining_output.min(u64::try_from(chunk_len)?))?;
@@ -108,7 +108,7 @@ pub(super) mod tests {
             BLOCK_LEN.saturating_sub(plaintext.len().checked_rem(BLOCK_LEN).unwrap_or_default());
         let mut data = plaintext.to_vec();
         data.extend(iter::repeat_n(u8::try_from(padding).unwrap_or(0), padding));
-        for block in data.chunks_exact_mut(BLOCK_LEN) {
+        for block in data.as_chunks_mut::<BLOCK_LEN>().0 {
             encryptor.encrypt_block_mut(GenericArray::from_mut_slice(block));
         }
         data

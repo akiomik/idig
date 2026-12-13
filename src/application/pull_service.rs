@@ -356,6 +356,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a test double answers at once, as the trait allows"
+    )]
     impl DeviceFileSystem for MockFileSystem {
         async fn entry_kind(&mut self, path: &str) -> Result<DeviceEntryKind> {
             self.used.push(path.to_owned());
@@ -426,7 +430,7 @@ mod tests {
         assert_eq!(result.pulled_count, 3);
         assert_eq!(result.skipped_count, 0);
         assert_eq!(result.total_bytes, 17);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         output.child("DCIM/100APPLE/IMG_0001.HEIC").assert("photo1");
         output.child("DCIM/100APPLE/IMG_0002.MOV").assert("video");
         output.child("DCIM/101APPLE/IMG_0100.HEIC").assert("photo2");
