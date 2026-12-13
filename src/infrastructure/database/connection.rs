@@ -1,4 +1,5 @@
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sea_orm::sqlx::{Error, query};
 use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -6,6 +7,9 @@ use std::path::{self, Path, PathBuf};
 
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// `SQLite`'s extended result code `SQLITE_READONLY_ROLLBACK`, as sqlx reports it
+const SQLITE_READONLY_ROLLBACK: &str = "776";
 
 pub struct DatabaseConnection {
     connection: SeaOrmConnection,
@@ -29,14 +33,37 @@ impl DatabaseConnection {
                 path.display()
             )))
         })?;
-        // Read-write, as before, so SQLite may still roll back a journal
-        // that lies beside the database. Opening it read-only is #132.
-        let options = SqliteConnectOptions::new().filename(file_name);
+        // An empty file holds no backup's file list, and SQLite would delete a
+        // write-ahead log beside it on the first read, even read-only.
+        if fs::metadata(&file_name).is_ok_and(|metadata| metadata.len() == 0) {
+            return Err(DbErr::Conn(RuntimeErr::Internal(format!(
+                "{} is empty",
+                file_name.display()
+            ))));
+        }
+        // Read-only, so that reading a backup never changes it: SQLite would
+        // otherwise roll back a journal beside the database, or apply a
+        // write-ahead log to it (#132). Rolling back a journal can also
+        // delete any file the journal names as its "super-journal", so a
+        // crafted backup could delete your files. For a database in write-ahead log
+        // mode, SQLite still adds a `-shm` file and an empty log if they are
+        // missing, rebuilds a stale `-shm` file, and gives an empty log the
+        // database's permissions. None of these hold anything from the
+        // backup, and SQLite expects them there.
+        let options = SqliteConnectOptions::new()
+            .filename(&file_name)
+            .read_only(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await
             .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error)))?;
+        // SQLite reads the file only when a query runs. Read the schema now,
+        // so that a database it cannot read is reported here.
+        query("SELECT count(*) FROM sqlite_master")
+            .execute(&pool)
+            .await
+            .map_err(|error| read_error(&file_name, error))?;
         Ok(Self {
             connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
         })
@@ -85,12 +112,41 @@ fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
     path::absolute(path)
 }
 
+/// Explains `error` from the first read of the database at `file_name`
+///
+/// A read-only connection fails with `SQLITE_READONLY_ROLLBACK` when a
+/// journal beside the database may hold a change that was never finished.
+/// A read-write connection would roll it back, or delete the journal if it
+/// turned out to hold none, but `SQLite` cannot tell which without writing,
+/// nor when it cannot read the journal. `SQLite` looks for the journal beside
+/// the file that links lead to, so that is the one named.
+///
+/// The error does not suggest rolling the journal back with another tool:
+/// in a crafted backup, that could delete a file the journal names.
+fn read_error(file_name: &Path, error: Error) -> DbErr {
+    if let Error::Database(database_error) = &error
+        && database_error.code().as_deref() == Some(SQLITE_READONLY_ROLLBACK)
+    {
+        let database = fs::canonicalize(file_name).unwrap_or_else(|_| file_name.to_path_buf());
+        return DbErr::Conn(RuntimeErr::Internal(format!(
+            "{name}-journal may hold an unfinished change to {name}, for example from \
+             an interrupted backup, which SQLite would roll back before reading. idig \
+             reads backups without changing them. If this is a backup that Finder made, \
+             backing up the device again should finish or undo the change.",
+            name = database.display()
+        )));
+    }
+    DbErr::Conn(RuntimeErr::SqlxError(error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
-    use sea_orm::sqlx::raw_sql;
+    use predicates::path;
+    use sea_orm::sqlx::{Connection as _, SqliteConnection, raw_sql};
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::process::Command;
 
     #[tokio::test]
@@ -130,6 +186,332 @@ mod tests {
 
             assert_eq!(row.try_get::<String>("", "name")?, "found", "{name}");
         }
+        Ok(())
+    }
+
+    /// Opens a single connection to the database at `path`, creating it
+    async fn connect_writer(path: &Path) -> anyhow::Result<SqliteConnection> {
+        Ok(SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await?)
+    }
+
+    /// Copies each of `names` from `from` to `to`
+    fn copy_files(from: &Path, to: &Path, names: &[&str]) -> anyhow::Result<()> {
+        for name in names {
+            fs::copy(from.join(name), to.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the name, length and a hash of the contents of every entry in
+    /// `dir`, sorted by name
+    fn snapshot(dir: &Path) -> anyhow::Result<Vec<(String, usize, u64)>> {
+        let mut entries = fs::read_dir(dir)?
+            .map(|entry| {
+                let entry = entry?;
+                let contents = fs::read(entry.path())?;
+                let mut hasher = DefaultHasher::new();
+                contents.hash(&mut hasher);
+                Ok((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    contents.len(),
+                    hasher.finish(),
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        entries.sort();
+        Ok(entries)
+    }
+
+    /// Writes `Manifest.db` and `Manifest.db-journal` into `dir` as they are
+    /// in the middle of a transaction whose change has reached the database
+    async fn write_interrupted_change(dir: &Path) -> anyhow::Result<()> {
+        let source = TempDir::new()?;
+        let mut writer = connect_writer(&source.path().join("Manifest.db")).await?;
+        // A cache of one page makes the change spill into the database file
+        // before it is committed.
+        raw_sql(
+            "PRAGMA cache_size = 1;
+             CREATE TABLE marker (name TEXT, data BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO marker SELECT 'before', zeroblob(1000) FROM n;
+             BEGIN;
+             UPDATE marker SET name = 'after', data = randomblob(1000);",
+        )
+        .execute(&mut writer)
+        .await?;
+        // A copy taken now has the half-written database and its journal.
+        copy_files(source.path(), dir, &["Manifest.db", "Manifest.db-journal"])?;
+        raw_sql("ROLLBACK").execute(&mut writer).await?;
+        writer.close().await?;
+        Ok(())
+    }
+
+    /// Reads `name` from the only row of `marker`, then closes the connection
+    async fn read_marker(connection: DatabaseConnection) -> anyhow::Result<String> {
+        use anyhow::Context as _;
+        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        let row = connection
+            .get_connection()
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM marker",
+            ))
+            .await?
+            .context("no row")?;
+        connection.get_connection().close_by_ref().await?;
+        Ok(row.try_get::<String>("", "name")?)
+    }
+
+    /// Reading a backup leaves its folder exactly as it was
+    #[tokio::test]
+    async fn test_open_leaves_the_database_unchanged() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.child("Manifest.db");
+        let mut writer = connect_writer(db.path()).await?;
+        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        let before = snapshot(dir.path())?;
+
+        let connection = DatabaseConnection::open(db.path()).await?;
+
+        assert_eq!(read_marker(connection).await?, "found");
+        assert_eq!(snapshot(dir.path())?, before);
+        Ok(())
+    }
+
+    /// A journal beside the database holds a change that was never finished,
+    /// for example by an interrupted backup. `SQLite` would roll it back into
+    /// the database when reading it, so it is reported and left as it is.
+    #[tokio::test]
+    async fn test_open_reports_an_unfinished_change_without_rolling_it_back() -> anyhow::Result<()>
+    {
+        let backup = TempDir::new()?;
+        write_interrupted_change(backup.path()).await?;
+        let before = snapshot(backup.path())?;
+
+        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("Manifest.db-journal"), "{error}");
+        assert!(error.contains("unfinished change"), "{error}");
+        assert_eq!(snapshot(backup.path())?, before);
+        Ok(())
+    }
+
+    /// Writes a `Manifest.db` into `dir`, and a journal beside it that holds
+    /// no pages but names `super_journal` as its "super-journal"
+    async fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
+        use std::ffi::c_char;
+        const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let mut writer = connect_writer(&dir.join("Manifest.db")).await?;
+        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        // The journal ends with the name, its length, its checksum and the
+        // magic number. SQLite sums the name as C `char`s, which are signed
+        // on some platforms.
+        let name = super_journal.as_os_str().as_encoded_bytes();
+        let checksum = name.iter().fold(0_u32, |sum, &byte| {
+            sum.wrapping_add(i32::from(c_char::from_ne_bytes([byte])).cast_unsigned())
+        });
+        let mut journal = JOURNAL_MAGIC.to_vec();
+        journal.resize(512, 0);
+        journal.extend_from_slice(name);
+        journal.extend_from_slice(&u32::try_from(name.len())?.to_be_bytes());
+        journal.extend_from_slice(&checksum.to_be_bytes());
+        journal.extend_from_slice(&JOURNAL_MAGIC);
+        fs::write(dir.join("Manifest.db-journal"), journal)?;
+        Ok(())
+    }
+
+    /// A journal can name a "super-journal" at any path, which `SQLite`
+    /// deletes after rolling the journal back. A crafted backup could use
+    /// this to delete any file you can delete, so the journal must never be
+    /// rolled back.
+    #[tokio::test]
+    async fn test_open_never_deletes_a_file_that_a_journal_names() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        // First check that SQLite honours the journal in this environment:
+        // writing to the database rolls it back and deletes the file.
+        let control = dir.child("control.txt");
+        control.write_str("deleted")?;
+        let control_backup = dir.child("control");
+        control_backup.create_dir_all()?;
+        write_journal_naming(control_backup.path(), control.path()).await?;
+        let mut writer = connect_writer(&control_backup.path().join("Manifest.db")).await?;
+        raw_sql("SELECT count(*) FROM marker")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        control.assert(path::missing());
+        let target = dir.child("notes.txt");
+        target.write_str("keep me")?;
+        let backup = dir.child("backup");
+        backup.create_dir_all()?;
+        write_journal_naming(backup.path(), target.path()).await?;
+
+        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("may hold an unfinished change"), "{error}");
+        target.assert("keep me");
+        Ok(())
+    }
+
+    /// An empty database holds no backup's file list. `SQLite` would delete a
+    /// write-ahead log beside it when reading it, even read-only, so it is
+    /// refused before `SQLite` opens it.
+    #[tokio::test]
+    async fn test_open_refuses_an_empty_database_without_touching_its_log() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("Manifest.db").touch()?;
+        dir.child("Manifest.db-wal")
+            .write_binary(b"committed changes")?;
+        let before = snapshot(dir.path())?;
+
+        let result = DatabaseConnection::open(&dir.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("is empty"), "{error}");
+        assert_eq!(snapshot(dir.path())?, before);
+        Ok(())
+    }
+
+    /// `SQLite` looks for the journal of a linked database beside the file the
+    /// link leads to, so that is the journal the error names
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_names_the_journal_beside_a_linked_database() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let target = TempDir::new()?;
+        write_interrupted_change(target.path()).await?;
+        let backup = TempDir::new()?;
+        symlink(
+            target.path().join("Manifest.db"),
+            backup.path().join("Manifest.db"),
+        )?;
+
+        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
+        assert!(error.contains(&journal.display().to_string()), "{error}");
+        Ok(())
+    }
+
+    /// Changes in a write-ahead log beside the database are read, and the log
+    /// is not written back into the database. `SQLite` may add a `-shm` file,
+    /// which only coordinates readers.
+    #[tokio::test]
+    async fn test_open_reads_a_write_ahead_log_without_applying_it() -> anyhow::Result<()> {
+        let source = TempDir::new()?;
+        let backup = TempDir::new()?;
+        let mut writer = connect_writer(&source.path().join("Manifest.db")).await?;
+        raw_sql(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE marker (name TEXT);
+             INSERT INTO marker VALUES ('in the log');",
+        )
+        .execute(&mut writer)
+        .await?;
+        // Copied while the writer is open, before closing it applies the log.
+        copy_files(
+            source.path(),
+            backup.path(),
+            &["Manifest.db", "Manifest.db-wal"],
+        )?;
+        writer.close().await?;
+        let before = snapshot(backup.path())?;
+
+        let connection = DatabaseConnection::open(&backup.path().join("Manifest.db")).await?;
+
+        assert_eq!(read_marker(connection).await?, "in the log");
+        let after = snapshot(backup.path())?
+            .into_iter()
+            .filter(|(name, _, _)| name != "Manifest.db-shm")
+            .collect::<Vec<_>>();
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    /// A database in write-ahead log mode that was closed cleanly has no log
+    /// beside it. `SQLite` adds an empty log and a `-shm` file to read it,
+    /// which hold nothing from the database, and leaves it unchanged.
+    #[tokio::test]
+    async fn test_open_reads_a_database_in_write_ahead_log_mode() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.child("Manifest.db");
+        let mut writer = connect_writer(db.path()).await?;
+        raw_sql(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE marker (name TEXT);
+             INSERT INTO marker VALUES ('found');",
+        )
+        .execute(&mut writer)
+        .await?;
+        writer.close().await?;
+        let before = snapshot(dir.path())?;
+
+        let connection = DatabaseConnection::open(db.path()).await?;
+
+        assert_eq!(read_marker(connection).await?, "found");
+        let after = snapshot(dir.path())?;
+        assert_eq!(after.first(), before.first());
+        let names = after
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Manifest.db", "Manifest.db-shm", "Manifest.db-wal"]);
+        assert_eq!(after.get(2).map(|(_, len, _)| *len), Some(0));
+        Ok(())
+    }
+
+    /// A backup in a folder that cannot be written to, such as a read-only
+    /// volume, can still be read
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_reads_a_database_in_a_read_only_folder() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = TempDir::new()?;
+        let dir = parent.child("backup");
+        dir.create_dir_all()?;
+        let db = dir.child("Manifest.db");
+        let mut writer = connect_writer(db.path()).await?;
+        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        fs::set_permissions(db.path(), fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))?;
+
+        let read = match DatabaseConnection::open(db.path()).await {
+            Ok(connection) => read_marker(connection).await,
+            Err(error) => Err(error.into()),
+        };
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+
+        assert_eq!(read?, "found");
         Ok(())
     }
 
