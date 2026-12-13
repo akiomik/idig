@@ -142,14 +142,15 @@ impl BackupFileSource for EncryptedBackup {
         let input =
             File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
         let len = input.metadata()?.len();
-        // Check before `File::create` truncates an earlier extraction
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a file of the wrong length is refused above, before this truncates an earlier extraction; a damaged file of the right length still truncates it (#133)"
-        )]
-        let output = File::create(destination)
+        // Only the current user can read decrypted data, as with the
+        // decrypted Manifest.db, also while it is being written.
+        let output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
             .with_context(|| format!("Failed to create {}", destination.display()))?;
         decrypt(
             &mut BufReader::new(input),
@@ -448,6 +449,7 @@ mod tests {
         use crate::infrastructure::database::entities::files::{ActiveModel, Entity};
         use crate::infrastructure::repositories::FileRepositoryImpl;
         use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
+        use std::os::unix::fs::PermissionsExt as _;
 
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -488,10 +490,12 @@ mod tests {
 
         assert_eq!(result.extracted_count, 1);
         assert!(result.errors.is_empty());
-        assert_eq!(
-            read(output.join("Library/Notes/notes.txt"))?,
-            contents.to_vec()
-        );
+        let extracted = output.join("Library/Notes/notes.txt");
+        assert_eq!(read(&extracted)?, contents.to_vec());
+        // Decrypted data is for the current user only, like the decrypted
+        // Manifest.db.
+        let mode = fs::metadata(&extracted)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         Ok(())
     }
 
