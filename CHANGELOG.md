@@ -68,6 +68,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   store there. A crafted backup could otherwise have another of your files,
   such as a private key, copied into the output
   ([#144](https://github.com/akiomik/idig/pull/144)).
+- `extract` copies only the data of an unencrypted backup's files, into files
+  readable and writable only by you, as it does for an encrypted backup. It no
+  longer keeps their permission bits, access control lists, extended
+  attributes or flags, so a crafted backup can no longer have a file extracted
+  that anyone could write, and a file with the immutable flag no longer fails.
+  On APFS, extracted files no longer share their storage with the backup
+  ([#155](https://github.com/akiomik/idig/pull/155)).
 - `search`, `extract` and `list` refuse a symbolic link at a backup's
   `Manifest.db`, `Manifest.plist` or `Info.plist`, or beside `Manifest.db`,
   and anything else there that is not a regular file, instead of reading what
