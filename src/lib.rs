@@ -3,6 +3,15 @@
 //!
 //! A tool for extracting files from iPhone backups.
 
+// The methods in clippy.toml are disallowed in production code only.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests use them to set up and inspect files"
+    )
+)]
+
 pub mod application;
 pub mod cli;
 pub mod domain;
@@ -15,8 +24,8 @@ pub use application::{
 };
 pub use cli::{Cli, Commands, DeviceCommands};
 pub use domain::entities::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, File, Metadata,
-    MetadataListing, MetadataLoadFailure,
+    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, File, FileListing,
+    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure,
 };
 pub use domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 pub use domain::repositories::{

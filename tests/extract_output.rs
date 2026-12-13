@@ -1,0 +1,126 @@
+//! Where the idig binary extracts to, given an output directory relative to
+//! its current directory
+
+#![cfg(target_os = "macos")]
+// The methods in clippy.toml are disallowed in production code only.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests use them to set up and inspect files"
+)]
+// `allow-print-in-tests` in clippy.toml does not reach the `Drop` below.
+#![allow(
+    clippy::print_stderr,
+    reason = "a test may print: a panic there only fails the test (#164)"
+)]
+
+use anyhow::{Result, ensure};
+use assert_fs::TempDir;
+use sea_orm::sqlx::sqlite::SqliteConnectOptions;
+use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// The ID that `notes.txt` is stored under in the backup
+const FILE_ID: &str = "da4b9237bacccdf19c0760cab7aec4a8359010b0";
+
+/// Creates an unencrypted backup in `dir` that holds `notes.txt`
+async fn create_backup(dir: &Path) -> Result<()> {
+    let stored = dir.join(&FILE_ID[..2]);
+    fs::create_dir_all(&stored)?;
+    fs::write(stored.join(FILE_ID), "hello")?;
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(dir.join("Manifest.db"))
+            .create_if_missing(true),
+    )
+    .await?;
+    let sql = format!(
+        "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+         flags INTEGER, file BLOB);
+         INSERT INTO Files VALUES ('{FILE_ID}', 'HomeDomain', 'notes.txt', 1, x'');"
+    );
+    db.execute(raw_sql(&sql)).await?;
+    db.close().await?;
+    Ok(())
+}
+
+/// Runs `idig extract` from the current directory `cwd`, into `.`
+fn extract_here(backup: &Path, cwd: &Path) -> Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_idig"))
+        .current_dir(cwd)
+        .arg("extract")
+        .arg("--backup-dir")
+        .arg(backup)
+        .args(["--output", ".", "--domain-exact", "HomeDomain"])
+        .output()?)
+}
+
+/// Runs `chmod` with `args` on `path`
+fn chmod(args: &[&str], path: &Path) -> Result<()> {
+    let status = Command::new("chmod").args(args).arg(path).status()?;
+    ensure!(status.success(), "chmod failed");
+    Ok(())
+}
+
+/// Removes the access control lists of everything in a directory when
+/// dropped, so that a test that fails or returns early leaves nothing that
+/// cannot be removed
+struct Denials<'a>(&'a Path);
+
+impl Drop for Denials<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = chmod(&["-R", "-N"], self.0) {
+            eprintln!("{}: {error:#}", self.0.display());
+        }
+    }
+}
+
+/// `-o .` is refused in the backup and extracts outside it, even when a
+/// directory above the current directory denies reading its attributes,
+/// which resolving `.` by its path would need (#159)
+#[tokio::test]
+async fn test_extract_into_the_current_directory_below_a_denied_directory() -> Result<()> {
+    let temp = TempDir::new()?;
+    let backup = temp.path().join("backup");
+    create_backup(&backup).await?;
+    let inside = backup.join("denied").join("cwd");
+    let outside = temp.path().join("denied").join("cwd");
+    fs::create_dir_all(&inside)?;
+    fs::create_dir_all(&outside)?;
+    let denials = Denials(temp.path());
+    for denied in [backup.join("denied"), temp.path().join("denied")] {
+        chmod(&["+a", "everyone deny readattr"], &denied)?;
+        ensure!(
+            fs::metadata(&denied).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied),
+            "reading the attributes of {} is not denied",
+            denied.display()
+        );
+    }
+
+    let refused = extract_here(&backup, &inside);
+    let extracted = extract_here(&backup, &outside);
+    drop(denials);
+
+    let refused = refused?;
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "Refusing to extract into the backup being read: . is {} or inside it",
+            backup.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&inside)?.count(), 0);
+    let extracted = extracted?;
+    assert_eq!(
+        extracted.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    assert_eq!(fs::read_to_string(outside.join("notes.txt"))?, "hello");
+    Ok(())
+}

@@ -25,6 +25,20 @@ const WRAP_PASSCODE: u32 = 2;
 /// `KTYP` of class keys that are AES keys
 const KEY_TYPE_AES: u32 = 0;
 
+/// The most iterations that `ITER`, the last derivation step, may ask for
+///
+/// iOS writes 10,000. A crafted keybag could ask for billions, so that
+/// deriving the key takes hours (#157). The limit leaves a hundred times as
+/// much room, and SHA-1 iterations are fast.
+const MAX_ITERATIONS: u32 = 1_000_000;
+
+/// The most iterations that `DPIC`, the first derivation step, may ask for
+///
+/// iOS writes 10,000,000, which takes a few seconds. The limit leaves ten
+/// times as much room, so a crafted keybag makes unlocking take at most
+/// about ten times as long as usual (#157).
+const MAX_FIRST_ITERATIONS: u32 = 100_000_000;
+
 /// An AES-256 key that is cleared from memory when dropped and hidden from
 /// `Debug` output
 pub type Key = SecretBox<[u8; KEY_LEN]>;
@@ -57,8 +71,8 @@ impl Keybag {
     /// Parses a keybag from its serialized form
     ///
     /// # Errors
-    /// Returns an error if the data is truncated or lacks the salt or the
-    /// iteration count
+    /// Returns an error if the data is truncated, lacks the salt or the
+    /// iteration count, or asks for more iterations than iOS would by far
     #[inline]
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut salt = None;
@@ -85,9 +99,13 @@ impl Keybag {
                 (b"KTYP", Some(key)) => key.key_type = read_u32(*tag, value)?,
                 (b"WPKY", Some(key)) => key.wrapped = Some(value.to_vec()),
                 (b"SALT", None) => salt = Some(value.to_vec()),
-                (b"ITER", None) => iterations = Some(read_count(*tag, value)?),
+                (b"ITER", None) => {
+                    iterations = Some(read_count(*tag, value, MAX_ITERATIONS)?);
+                }
                 (b"DPSL", None) => first_salt = Some(value.to_vec()),
-                (b"DPIC", None) => first_iterations = Some(read_count(*tag, value)?),
+                (b"DPIC", None) => {
+                    first_iterations = Some(read_count(*tag, value, MAX_FIRST_ITERATIONS)?);
+                }
                 _ => {}
             }
         }
@@ -256,8 +274,17 @@ fn read_u32(tag: [u8; 4], value: &[u8]) -> Result<u32> {
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn read_count(tag: [u8; 4], value: &[u8]) -> Result<NonZeroU32> {
-    NonZeroU32::new(read_u32(tag, value)?).with_context(|| {
+/// Reads an iteration count, which is neither zero nor more than `max`
+fn read_count(tag: [u8; 4], value: &[u8], max: u32) -> Result<NonZeroU32> {
+    let count = read_u32(tag, value)?;
+    if count > max {
+        bail!(
+            "The keybag's {} entry asks for {count} iterations, more than the {max} allowed: \
+             deriving the key would take too long",
+            String::from_utf8_lossy(&tag)
+        );
+    }
+    NonZeroU32::new(count).with_context(|| {
         format!(
             "The keybag's {} entry is zero",
             String::from_utf8_lossy(&tag)
@@ -437,6 +464,48 @@ pub(super) mod tests {
         for length in [3, 6, 20, bytes.len().saturating_sub(1)] {
             assert!(Keybag::parse(&bytes[..length]).is_err(), "length {length}");
         }
+        Ok(())
+    }
+
+    /// Iteration counts far above what iOS writes are refused before any
+    /// key is derived, and the largest allowed ones are read (#157)
+    #[test]
+    fn test_parse_limits_iteration_counts() -> Result<()> {
+        let with_counts = |iterations: u32, first: u32| {
+            let mut bytes = entry(*b"VERS", &5_u32.to_be_bytes());
+            bytes.extend(entry(*b"SALT", b"salt"));
+            bytes.extend(entry(*b"ITER", &iterations.to_be_bytes()));
+            bytes.extend(entry(*b"DPSL", b"first salt"));
+            bytes.extend(entry(*b"DPIC", &first.to_be_bytes()));
+            Keybag::parse(&bytes).map_err(|error| format!("{error:#}"))
+        };
+
+        let largest =
+            with_counts(MAX_ITERATIONS, MAX_FIRST_ITERATIONS).map_err(anyhow::Error::msg)?;
+        let too_many = with_counts(MAX_ITERATIONS.saturating_add(1), 10_000_000);
+        let too_many_first = with_counts(10_000, MAX_FIRST_ITERATIONS.saturating_add(1));
+        let most = with_counts(u32::MAX, u32::MAX);
+
+        assert_eq!(largest.iterations.get(), MAX_ITERATIONS);
+        assert_eq!(
+            largest.first_step.map(|(_, first)| first.get()),
+            Some(MAX_FIRST_ITERATIONS)
+        );
+        assert_eq!(
+            too_many.err().as_deref(),
+            Some(
+                "The keybag's ITER entry asks for 1000001 iterations, more than the 1000000 \
+                 allowed: deriving the key would take too long"
+            )
+        );
+        assert_eq!(
+            too_many_first.err().as_deref(),
+            Some(
+                "The keybag's DPIC entry asks for 100000001 iterations, more than the \
+                 100000000 allowed: deriving the key would take too long"
+            )
+        );
+        assert!(most.is_err());
         Ok(())
     }
 

@@ -15,6 +15,38 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `search` and `extract` open backups in folders whose path contains `?` or
+  `%`, instead of failing with a connection error
+  ([#121](https://github.com/akiomik/idig/pull/121)).
+- `device pull` refuses to follow symbolic links inside the output directory,
+  which could redirect writes outside it
+  ([#123](https://github.com/akiomik/idig/pull/123)).
+- `device pull` reports a device file whose name differs from an earlier one
+  only in case or in Unicode form, instead of overwriting the earlier file on
+  a volume that does not tell such names apart and counting both as pulled
+  ([#123](https://github.com/akiomik/idig/pull/123)).
+- `extract` reports a file whose backup data it cannot check, for example
+  because of permissions, instead of skipping it as if the backup held no data
+  for it. `list`, `search` and `extract` likewise report a backup directory or
+  `Manifest.db` they cannot check, instead of saying it does not exist
+  ([#130](https://github.com/akiomik/idig/pull/130)).
+- `search` and `extract` read the other rows of `Manifest.db` when one of them
+  holds no valid file, for example in a damaged backup, instead of failing as
+  a whole. `search` warns about such rows, and `extract` reports them as
+  errors ([#148](https://github.com/akiomik/idig/pull/148)).
+- `extract` reports a file that would land on one it extracted earlier in the
+  same run, instead of silently replacing it and counting both as extracted.
+  This happens to paths that differ only in case or in Unicode form on a
+  volume that does not tell them apart, and to the same path in two domains.
+  `extract` and `device pull` also check files whose attributes an access
+  control list hides, and refuse to replace something they cannot identify
+  ([#150](https://github.com/akiomik/idig/pull/150)).
+- idig no longer panics and exits with 101 when the reader of its output has
+  gone, as in `idig search … | head -1`. The rest of the output is dropped,
+  and the command ends as it would have. Messages that cannot be written to
+  stderr are skipped, and other failures to write to stdout, such as a full
+  disk, are reported as errors
+  ([#171](https://github.com/akiomik/idig/pull/171)).
 - `device backup` refuses any change the device asks for outside its own
   directory, `<OUTPUT>/<UDID>`, or through a symbolic link or special file
   inside it, which a backup never holds. `Info.plist` is checked the same way.
@@ -28,6 +60,83 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `device backup` replaces a directory when the device moves an item onto it,
   as libimobiledevice does, instead of failing the backup when the directory
   is not empty ([#124](https://github.com/akiomik/idig/pull/124)).
+
+### Security
+
+- `extract` refuses paths from the backup's file list that contain `..`, which
+  a crafted backup could use to write outside the output directory
+  ([#120](https://github.com/akiomik/idig/pull/120)).
+- `extract` refuses to follow symbolic links inside the output directory, and
+  replaces a link or hard link where a file goes instead of writing through
+  it. A backup extracted into its own directory could otherwise write outside
+  the output directory. It also refuses paths that end in `.` or `/`. A file
+  that fails to extract now keeps an earlier copy. In `extract` and
+  `device pull`, a file that replaces an earlier copy gets no wider
+  permissions than that copy had, and a temporary file that a failure leaves
+  behind is reported. Files extracted from an encrypted backup are readable
+  only by you ([#137](https://github.com/akiomik/idig/pull/137)).
+- `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
+  backup no longer changes it. Before, SQLite rolled back a journal beside
+  `Manifest.db`, which in a crafted backup could delete any file you can
+  delete, and applied a write-ahead log to it. A backup whose
+  `Manifest.db-journal` may hold an unfinished change, or whose `Manifest.db`
+  is empty, is now reported instead
+  ([#140](https://github.com/akiomik/idig/pull/140)).
+- `extract` refuses a symbolic link where a backup stores a file's data, or in
+  place of the directory that holds it, and anything else that Finder does not
+  store there. A crafted backup could otherwise have another of your files,
+  such as a private key, copied into the output
+  ([#144](https://github.com/akiomik/idig/pull/144)).
+- `extract` copies only the data of an unencrypted backup's files, into files
+  readable and writable only by you, as it does for an encrypted backup. It no
+  longer keeps their permission bits, access control lists, extended
+  attributes or flags, so a crafted backup can no longer have a file extracted
+  that anyone could write, and a file with the immutable flag no longer fails.
+  On APFS, extracted files no longer share their storage with the backup
+  ([#155](https://github.com/akiomik/idig/pull/155)).
+- `search`, `extract` and `list` refuse a symbolic link at a backup's
+  `Manifest.db`, `Manifest.plist` or `Info.plist`, or beside `Manifest.db`,
+  and anything else there that is not a regular file, instead of reading what
+  it leads to or waiting on a pipe. A crafted backup could otherwise have
+  another backup's file list or keys read instead. `device backup` does the
+  same for the files of the previous backup that the phone asks for, which a
+  link could otherwise have sent to the phone, and for the `Status.plist` it
+  checks ([#153](https://github.com/akiomik/idig/pull/153)).
+- All commands escape control characters, line and paragraph separators, and
+  the characters that change the direction of text, in names from a backup
+  or a device and in error messages, instead of printing them as they are. A
+  crafted backup could otherwise send escape sequences to the terminal, or
+  add lines to a table to forge its rows
+  ([#160](https://github.com/akiomik/idig/pull/160)).
+- `device pull` refuses files and folders whose names, as the phone lists
+  them, hold control characters, and reports each as an error. When a file on
+  the phone fails to close, idevice prints its path as it is, so a crafted
+  phone could otherwise send escape sequences to the terminal
+  ([#165](https://github.com/akiomik/idig/pull/165)).
+- `extract` refuses to write into the backup it reads. An output directory
+  that is the backup, or inside it, is refused before anything is created.
+  When the output directory holds the backup, a file whose path leads into the
+  backup is reported as an error, under any case or Unicode form of its
+  names. A crafted backup could otherwise have one of its own files, such as
+  `Manifest.db` or a stored file, replaced
+  ([#166](https://github.com/akiomik/idig/pull/166)).
+- A crafted Manifest.db can no longer make `search` and `extract` run until
+  they are stopped. Reading it gives up once idig has spent five minutes of
+  processor time since opening it, about sixty times what listing a million
+  files takes. Time spent waiting for the disk does not count. An
+  encrypted backup's keybag that asks for far more key derivation
+  iterations than iOS writes is refused: more than 100,000,000 for `DPIC`,
+  or 1,000,000 for `ITER`
+  ([#168](https://github.com/akiomik/idig/pull/168)).
+- idig refuses a `Manifest.plist`, `Info.plist` or `Status.plist`, or the
+  entry for a file in an encrypted backup's `Manifest.db`, that holds far
+  more than its size can, as a crafted binary list that refers to an array
+  more than once can. Such a list could make `list`, `search`, `extract` and
+  `device backup` use up memory. They also refuse one that nests arrays and
+  dictionaries more than 128 deep, instead of crashing, and one that holds a
+  date before the year 0, which made `list`, `search` and `extract` crash in
+  an `Info.plist` or `Manifest.plist`
+  ([#173](https://github.com/akiomik/idig/pull/173)).
 
 ## [0.3.0] - 2026-12-13
 

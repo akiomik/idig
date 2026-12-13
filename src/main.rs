@@ -1,7 +1,17 @@
 //! idig - A tool for extracting files from iPhone backups
 
-use anyhow::Result;
+// The methods in clippy.toml are disallowed in production code only.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests use them to set up and inspect files"
+    )
+)]
+
+use anyhow::{Context as _, Result};
 use clap::Parser as _;
+use idig::application::display_service::print_message;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
 use idig::infrastructure::encryption::{
@@ -17,6 +27,7 @@ use libc::c_int;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize as _;
 use std::env;
+use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -29,11 +40,27 @@ use tokio::signal::unix::{SignalKind, signal};
 /// instead of a prompt
 const PASSWORD_VARIABLE: &str = "IDIG_BACKUP_PASSWORD";
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// The context of an error from writing the results to stdout
+const STDOUT_FAILED: &str = "Failed to write to stdout";
 
+#[tokio::main]
+async fn main() -> process::ExitCode {
     let display_service = DisplayService::new();
+    match run(&display_service).await {
+        Ok(()) => process::ExitCode::SUCCESS,
+        Err(error) => {
+            // An error can quote names from a backup or a device (#147). As
+            // when Rust prints an error returned from `main`, a failure to
+            // write it is ignored, so that the exit code stays 1.
+            print_message(&format_args!("{}\n", display_service.format_error(&error)));
+            process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the command given on the command line
+async fn run(display_service: &DisplayService) -> Result<()> {
+    let cli = Cli::parse();
 
     match cli.command {
         Commands::List { backups_root } => {
@@ -48,9 +75,11 @@ async fn main() -> Result<()> {
             let listing = backup_list_service
                 .list_backups()
                 .await
-                .map_err(|e| anyhow::anyhow!("Error listing backups: {e}"))?;
+                .context("Error listing backups")?;
 
-            display_service.display_metadata_listing(&listing);
+            display_service
+                .display_metadata_listing(&mut io::stdout().lock(), &listing)
+                .context(STDOUT_FAILED)?;
         }
         Commands::Search {
             backup_dir,
@@ -67,8 +96,14 @@ async fn main() -> Result<()> {
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
 
-            let results = search_service.search(&file_repo, params).await?;
-            display_service.display_search_results(results);
+            let listing = search_service.search(&file_repo, params).await?;
+            // Rows of the file list that hold no valid file are warned about
+            // on stderr, after the files found (#122).
+            let warnings = display_service.format_file_load_failures(&listing.failures);
+            display_service
+                .display_search_results(&mut io::stdout().lock(), listing.files)
+                .context(STDOUT_FAILED)?;
+            print_message(&warnings);
         }
         Commands::Extract {
             backup_dir,
@@ -99,9 +134,11 @@ async fn main() -> Result<()> {
                 }
             };
 
-            display_service.display_extract_results(&result);
+            display_service
+                .display_extract_results(&mut io::stdout().lock(), &result)
+                .context(STDOUT_FAILED)?;
         }
-        Commands::Device { command } => run_device_command(command, &display_service).await?,
+        Commands::Device { command } => run_device_command(command, display_service).await?,
     }
 
     Ok(())
@@ -115,7 +152,9 @@ async fn run_device_command(
         DeviceCommands::List => {
             let device_list_service = DeviceListService::new(DeviceRepositoryImpl::new());
             let devices = device_list_service.list_devices().await?;
-            display_service.display_device_list(&devices);
+            display_service
+                .display_device_list(&mut io::stdout().lock(), &devices)
+                .context(STDOUT_FAILED)?;
         }
         DeviceCommands::Pull {
             path,
@@ -134,7 +173,9 @@ async fn run_device_command(
             let result = PullService::new()
                 .pull(&mut file_system, &path, expand_tilde(&output))
                 .await?;
-            display_service.display_pull_results(&result);
+            display_service
+                .display_pull_results(&mut io::stdout().lock(), &result)
+                .context(STDOUT_FAILED)?;
             if !result.errors.is_empty() {
                 return Err(anyhow::anyhow!(
                     "{} item(s) could not be pulled; see the errors above",
@@ -149,23 +190,22 @@ async fn run_device_command(
             let device_backup = DeviceBackup::new();
             let device = device_backup.device_details(&provider).await?;
 
-            eprintln!(
-                "Backing up {} ({}) to {}",
-                device.name,
-                device.udid,
-                output.display()
-            );
-            eprintln!("Keep the device connected until the backup finishes.");
+            print_message(&format_args!(
+                "{}\n",
+                display_service.format_backup_start(&device, &output)
+            ));
 
             let summary = device_backup
                 .run(&provider, device, &output, |update| {
                     let line = display_service.format_backup_progress(&update);
-                    eprint!("\r{line:<60}");
+                    print_message(&format_args!("\r{line:<60}"));
                 })
                 .await;
-            eprintln!();
+            print_message(&"\n");
 
-            display_service.display_backup_summary(&summary?);
+            display_service
+                .display_backup_summary(&mut io::stdout().lock(), &summary?)
+                .context(STDOUT_FAILED)?;
         }
     }
 
@@ -195,11 +235,20 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
-    if !manifest_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Manifest.db not found in backup directory: {}",
-            backup_path.display()
-        ));
+    // A link there is not followed, so a broken one is not missing: opening
+    // the database refuses it (#145).
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(anyhow::anyhow!(
+                "Manifest.db not found in backup directory: {}",
+                backup_path.display()
+            ));
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to check {}", manifest_path.display()));
+        }
     }
 
     // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
@@ -215,12 +264,10 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
         remove_decrypted_manifests_on_signal()?;
-        eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
+        print_message(&"Unlocking the encrypted backup. This takes a few seconds.\n");
         let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
-        // Paths with `?` or `%` break this URL, as below (#117)
-        let db_url = format!("sqlite://{}", manifest.path().display());
-        let db = DatabaseConnection::new(&db_url).await?;
+        let db = DatabaseConnection::open(manifest.path()).await?;
         return Ok(OpenedBackup {
             path: backup_path,
             db,
@@ -228,9 +275,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         });
     }
 
-    // Not escaped: a backup path with `?` or `%` cannot be opened (#117)
-    let db_url = format!("sqlite://{}", manifest_path.display());
-    let db = DatabaseConnection::new(&db_url).await?;
+    let db = DatabaseConnection::open(&manifest_path).await?;
     Ok(OpenedBackup {
         path: backup_path,
         db,
@@ -250,7 +295,8 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
         tokio::spawn(async move {
             if received.recv().await.is_some() {
                 remove_decrypted_manifests();
-                eprintln!();
+                // A failure to write must not end this task before it exits.
+                print_message(&"\n");
                 process::exit(status);
             }
         });

@@ -1,15 +1,13 @@
 //! Pull service for copying files from a connected device
 
+use super::output_dir::{
+    WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
+};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
-
-/// How many temporary names to try before giving up on a file
-const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -63,12 +61,13 @@ impl PullService {
         })?;
 
         let mut result = PullResult::default();
+        let mut written = WrittenFiles::default();
         let mut pending = vec![(root, root_kind)];
 
         while let Some((path, kind)) = pending.pop() {
             match kind {
                 DeviceEntryKind::File => {
-                    match Self::pull_file(file_system, &path, output_dir).await {
+                    match Self::pull_file(file_system, &path, output_dir, &mut written).await {
                         Ok(bytes) => {
                             result.pulled_count = result.pulled_count.saturating_add(1);
                             result.total_bytes = result.total_bytes.saturating_add(bytes);
@@ -98,38 +97,38 @@ impl PullService {
     /// Copies a single file, returning the number of bytes copied
     ///
     /// The file is written to a new temporary file next to its destination and
-    /// moved into place only once it is complete.
-    ///
-    /// Known gaps, deliberately left for now:
-    /// - Symbolic links already inside the output directory are followed, so a
-    ///   linked parent directory can lead outside it
-    ///   (<https://github.com/akiomik/idig/issues/110>).
-    /// - On a case-insensitive volume, device files whose names differ only in
-    ///   case replace one another (<https://github.com/akiomik/idig/issues/111>).
+    /// moved into place only once it is complete. A destination that already
+    /// holds another file from this pull is an error: on a case-insensitive
+    /// volume, device names that differ only in case map to the same file.
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
         output_dir: &Path,
+        written: &mut WrittenFiles,
     ) -> Result<u64> {
         let destination = local_path(output_dir, path);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory: {}", parent.display())
-            })?;
+            create_dirs_below(output_dir, parent, None)?;
+        }
+        if let Some(earlier) = written.written_to(&destination)? {
+            anyhow::bail!(
+                "{} already holds {earlier} from this pull; the names differ only in case \
+                 or in Unicode form, which this volume does not distinguish",
+                destination.display()
+            );
         }
 
-        let partial = create_partial_file(&destination)?;
+        let partial = unused_partial_path(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
-            Ok(bytes) => fs::rename(&partial, &destination)
-                .map(|()| bytes)
-                .with_context(|| format!("Failed to move {} into place", destination.display())),
+            // Recorded under its final name: some file systems, such as SMB
+            // shares without file IDs, derive the inode from the name.
+            Ok(bytes) => move_into_place(&partial, &destination).map(|()| {
+                written.record(&destination, path);
+                bytes
+            }),
             Err(error) => Err(error),
         };
-        if copied.is_err() {
-            // Best effort: this pull created the file, and a leftover is harmless.
-            drop(fs::remove_file(&partial));
-        }
-        copied
+        copied.map_err(|error| discard_partial(&partial, error))
     }
 
     /// Lists the directory at `path`, creates its local counterpart, and
@@ -144,9 +143,7 @@ impl PullService {
         let mut names = file_system.list_dir(path).await?;
         names.sort();
 
-        let local_dir = local_path(output_dir, path);
-        fs::create_dir_all(&local_dir)
-            .with_context(|| format!("Failed to create directory: {}", local_dir.display()))?;
+        create_dirs_below(output_dir, &local_path(output_dir, path), None)?;
 
         let mut children = Vec::with_capacity(names.len());
         let mut errors = Vec::new();
@@ -156,6 +153,13 @@ impl PullService {
                 errors.push(PullError {
                     path: child,
                     error: "Device returned an invalid entry name".to_owned(),
+                });
+                continue;
+            }
+            if has_control_character(&name) {
+                errors.push(PullError {
+                    path: child,
+                    error: "Device returned a name with control characters".to_owned(),
                 });
                 continue;
             }
@@ -242,36 +246,15 @@ fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
-/// Creates an empty temporary file next to `destination` and returns its path
+/// Returns whether `name` has a C0 or C1 control character or DEL
 ///
-/// The file is created exclusively, so it never replaces an existing file,
-/// and only this pull writes to it.
-fn create_partial_file(destination: &Path) -> Result<PathBuf> {
-    let pid = process::id();
-    for attempt in 0..PARTIAL_NAME_ATTEMPTS {
-        let path = partial_path(destination, pid, attempt);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to create temporary file: {}", path.display())
-                });
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "Failed to find a free temporary name next to {}",
-        destination.display()
-    ))
-}
-
-/// Returns a temporary path next to `destination`, unique to process `pid`
-/// and `attempt`
-///
-/// The name is short, so it fits wherever the destination's name fits.
-fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
-    destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
+/// Such a name is not pulled. idevice prints the path of a file it fails to
+/// close as it is, so the name could send escape sequences to the terminal
+/// (#162). Other characters that `escape_controls` escapes, such as a
+/// right-to-left mark, cannot control a terminal and can be part of an
+/// ordinary name, so they are pulled.
+fn has_control_character(name: &str) -> bool {
+    name.chars().any(char::is_control)
 }
 
 /// Maps a normalized device path to its location under `output_dir`
@@ -287,13 +270,16 @@ fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::output_dir::partial_path;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
     use pretty_assertions::assert_eq;
     use std::collections::{BTreeMap, HashSet};
+    use std::io::ErrorKind;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::process;
 
     enum MockEntry {
         File(Vec<u8>),
@@ -308,6 +294,8 @@ mod tests {
         interrupted_reads: HashSet<String>,
         failing_lists: HashSet<String>,
         extra_names: BTreeMap<String, Vec<String>>,
+        /// Every path passed to `entry_kind`, `list_dir` or `copy_file`
+        used: Vec<String>,
     }
 
     impl MockFileSystem {
@@ -320,6 +308,7 @@ mod tests {
                 interrupted_reads: HashSet::new(),
                 failing_lists: HashSet::new(),
                 extra_names: BTreeMap::new(),
+                used: Vec::new(),
             }
         }
 
@@ -369,6 +358,7 @@ mod tests {
 
     impl DeviceFileSystem for MockFileSystem {
         async fn entry_kind(&mut self, path: &str) -> Result<DeviceEntryKind> {
+            self.used.push(path.to_owned());
             match self.entries.get(path) {
                 Some(MockEntry::File(_)) => Ok(DeviceEntryKind::File),
                 Some(MockEntry::Directory) => Ok(DeviceEntryKind::Directory),
@@ -378,6 +368,7 @@ mod tests {
         }
 
         async fn list_dir(&mut self, path: &str) -> Result<Vec<String>> {
+            self.used.push(path.to_owned());
             if self.failing_lists.contains(path) {
                 return Err(anyhow::anyhow!("Permission denied"));
             }
@@ -400,6 +391,7 @@ mod tests {
         }
 
         async fn copy_file(&mut self, path: &str, destination: &Path) -> Result<u64> {
+            self.used.push(path.to_owned());
             if self.failing_reads.contains(path) {
                 return Err(anyhow::anyhow!("Permission denied"));
             }
@@ -456,6 +448,49 @@ mod tests {
         assert_eq!(result.pulled_count, 1);
         assert_eq!(result.total_bytes, 3);
         output.child("Downloads/report.pdf").assert("pdf");
+        Ok(())
+    }
+
+    /// A file whose attributes cannot be read by its path is checked through a
+    /// descriptor instead, so a later pull still replaces it
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_copes_with_unreadable_file_attributes() -> Result<()> {
+        use std::process::Command;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Downloads")
+            .file("/Downloads/report.pdf", "pdf");
+        let output = TempDir::new()?;
+        let downloads = output.child("Downloads");
+        downloads.create_dir_all()?;
+        // Files created in Downloads deny reading their attributes, even to
+        // their owner. Downloads itself stays readable.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(downloads.path())
+            .status()?;
+        assert!(denied.success());
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(
+                PullService::new()
+                    .pull(&mut file_system, "Downloads/report.pdf", output.path())
+                    .await,
+            );
+        }
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(output.path())
+            .status()?;
+        assert!(allowed.success());
+
+        for result in results {
+            let result = result?;
+            assert_eq!(result.errors, Vec::new());
+            assert_eq!(result.pulled_count, 1);
+        }
+        downloads.child("report.pdf").assert("pdf");
         Ok(())
     }
 
@@ -726,6 +761,75 @@ mod tests {
         Ok(())
     }
 
+    /// Names of every file and folder under `dir`, at any depth
+    fn names_below(dir: &Path) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(current)? {
+                let entry = entry?;
+                names.push(entry.file_name().to_string_lossy().into_owned());
+                if entry.file_type()?.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// A name with a control character never reaches the device's file
+    /// functions, because idevice prints the path of a file it fails to close
+    /// as it is (#162). A right-to-left mark cannot control a terminal, and
+    /// can be part of an ordinary name, so it is pulled.
+    #[tokio::test]
+    async fn test_pull_refuses_names_with_control_characters() -> Result<()> {
+        let title = "/Media/\u{1b}]0;title\u{7}.txt";
+        let line = "/Media/a\nb.txt";
+        let erase = "/Media/\u{9b}2J";
+        let deleted = "/Media/x\u{7f}.txt";
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/ok.txt", "ok")
+            .file("/Media/\u{200f}name.txt", "right to left")
+            .file(title, "x")
+            .file(line, "x")
+            .file(deleted, "x")
+            .dir(erase)
+            .file(&format!("{erase}/inner.txt"), "x");
+        let output = TempDir::new()?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 2);
+        let mut refused: Vec<(&str, &str)> = result
+            .errors
+            .iter()
+            .map(|error| (error.path.as_str(), error.error.as_str()))
+            .collect();
+        refused.sort_unstable();
+        let message = "Device returned a name with control characters";
+        let mut expected = vec![
+            (title, message),
+            (line, message),
+            (deleted, message),
+            (erase, message),
+        ];
+        expected.sort_unstable();
+        assert_eq!(refused, expected);
+        let reached: Vec<&String> = file_system
+            .used
+            .iter()
+            .filter(|path| path.chars().any(char::is_control))
+            .collect();
+        assert_eq!(reached, Vec::<&String>::new());
+        let mut written = names_below(output.path())?;
+        written.sort_unstable();
+        assert_eq!(written, ["Media", "ok.txt", "\u{200f}name.txt"]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_pull_missing_path_is_an_error() -> Result<()> {
         let mut file_system = MockFileSystem::new();
@@ -776,14 +880,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_path() {
-        assert_eq!(
-            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
-            PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
-        );
-    }
-
-    #[test]
     fn test_local_path() {
         let output = Path::new("/tmp/out");
         assert_eq!(local_path(output, "/"), PathBuf::from("/tmp/out"));
@@ -791,5 +887,105 @@ mod tests {
             local_path(output, "/DCIM/100APPLE/a.jpg"),
             PathBuf::from("/tmp/out/DCIM/100APPLE/a.jpg")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_refuses_linked_directory_in_output() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/DCIM")
+            .file("/DCIM/IMG_0001.HEIC", "photo")
+            .dir("/Books")
+            .file("/Books/a.epub", "book");
+        let output = TempDir::new()?;
+        let elsewhere = TempDir::new()?;
+        symlink(elsewhere.path(), output.path().join("DCIM"))?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        output.child("Books/a.epub").assert("book");
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(failed, vec!["/DCIM"]);
+        assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_file_refuses_linked_parent_in_output() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/DCIM")
+            .dir("/DCIM/100APPLE")
+            .file("/DCIM/100APPLE/IMG_0001.HEIC", "photo");
+        let output = TempDir::new()?;
+        let elsewhere = TempDir::new()?;
+        output.child("DCIM").create_dir_all()?;
+        symlink(elsewhere.path(), output.path().join("DCIM/100APPLE"))?;
+
+        let result = PullService::new()
+            .pull(
+                &mut file_system,
+                "/DCIM/100APPLE/IMG_0001.HEIC",
+                output.path(),
+            )
+            .await?;
+
+        assert_eq!(result.pulled_count, 0);
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(failed, vec!["/DCIM/100APPLE/IMG_0001.HEIC"]);
+        assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Device names that a volume may not tell apart: differing in case, in
+    /// Unicode form, and in a case pair that plain lowercasing misses
+    #[tokio::test]
+    async fn test_pull_never_silently_overwrites_name_variants() -> Result<()> {
+        let pairs = [
+            ("Report.pdf", "report.pdf"),
+            ("\u{e9}.txt", "e\u{301}.txt"),
+            ("\u{3a3}.txt", "\u{3c2}.txt"),
+        ];
+        for (one, other) in pairs {
+            // The device lists names in byte order, so `first` is pulled first.
+            let (first, second) = if one < other {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let mut file_system = MockFileSystem::new()
+                .dir("/Docs")
+                .file(&format!("/Docs/{first}"), "first")
+                .file(&format!("/Docs/{second}"), "second");
+            let output = TempDir::new()?;
+            // Probed separately, so a wrong result cannot pick the branch
+            // that accepts it.
+            output.child(first).touch()?;
+            let distinct = fs::symlink_metadata(output.path().join(second))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+
+            let result = PullService::new()
+                .pull(&mut file_system, "/Docs", output.path())
+                .await?;
+
+            let entries = fs::read_dir(output.path().join("Docs"))?.count();
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            if distinct {
+                assert_eq!(entries, 2, "{first}");
+                assert_eq!(result.pulled_count, 2, "{first}");
+                assert!(failed.is_empty(), "{first}: {failed:?}");
+                output.child(format!("Docs/{second}")).assert("second");
+            } else {
+                // The second file is reported, and the first one is kept.
+                assert_eq!(entries, 1, "{first}");
+                assert_eq!(result.pulled_count, 1, "{first}");
+                assert_eq!(failed, vec![format!("/Docs/{second}")], "{first}");
+            }
+            output.child(format!("Docs/{first}")).assert("first");
+        }
+        Ok(())
     }
 }

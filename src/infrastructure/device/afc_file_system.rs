@@ -7,7 +7,7 @@ use idevice::afc::opcode::AfcFopenMode;
 use idevice::house_arrest::HouseArrestClient;
 use idevice::provider::UsbmuxdProvider;
 use std::path::Path;
-use tokio::fs::File;
+use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::domain::repositories::DeviceFileSystem;
@@ -106,7 +106,10 @@ impl DeviceFileSystem for AfcFileSystem {
             .with_context(|| format!("Failed to open {path}"))?;
 
         let copied = async {
-            let mut output = File::create(destination)
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)
                 .await
                 .with_context(|| format!("Failed to create {}", destination.display()))?;
             let mut total: u64 = 0;
@@ -130,7 +133,9 @@ impl DeviceFileSystem for AfcFileSystem {
         .await;
 
         // Close the handle even if the copy failed, so the device does not
-        // keep it open for the rest of the session.
+        // keep it open for the rest of the session. If the close fails,
+        // idevice prints `path` itself, as it is, which is why `device pull`
+        // refuses names with control characters (#162).
         let closed = file.close().await;
         let total = copied?;
         closed.with_context(|| format!("Failed to close {path}"))?;

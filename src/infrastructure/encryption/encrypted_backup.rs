@@ -17,8 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::cipher::{check_lengths, decrypt};
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
+use crate::application::stored_files::{open_backup_file, stored_file};
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
+use crate::infrastructure::plist::bounded;
 
 /// Attempts at finding an unused name for the decrypted Manifest.db
 const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
@@ -54,12 +56,14 @@ impl EncryptedBackup {
     /// This takes a few seconds, as intended by the backup's key derivation.
     ///
     /// # Errors
-    /// Returns an error if Manifest.plist cannot be read or lacks the keys, or
-    /// the password is wrong
+    /// Returns an error if Manifest.plist is missing, a symbolic link, cannot
+    /// be read or lacks the keys, or the password is wrong
     #[inline]
     pub fn unlock(backup_dir: &Path, password: &SecretString) -> Result<Self> {
         let manifest_path = backup_dir.join("Manifest.plist");
-        let manifest = Value::from_file(&manifest_path)
+        let file = open_backup_file(&manifest_path)?
+            .with_context(|| format!("{} does not exist", manifest_path.display()))?;
+        let manifest: Value = bounded::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
         let manifest = manifest
             .as_dictionary()
@@ -88,7 +92,8 @@ impl EncryptedBackup {
     /// user can read, and that is deleted when the result is dropped
     ///
     /// # Errors
-    /// Returns an error if the key does not unwrap, or reading or writing fails
+    /// Returns an error if the key does not unwrap, Manifest.db is missing or
+    /// a symbolic link, or reading or writing fails
     #[inline]
     pub fn decrypt_manifest(&self) -> Result<DecryptedManifest> {
         let key = self
@@ -96,8 +101,8 @@ impl EncryptedBackup {
             .unwrap_class_prefixed_key(&self.manifest_key)
             .context("Failed to unwrap the key of Manifest.db")?;
         let source = self.backup_dir.join("Manifest.db");
-        let input =
-            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let input = open_backup_file(&source)?
+            .with_context(|| format!("{} does not exist", source.display()))?;
         let len = input.metadata()?.len();
 
         let (manifest, output) = DecryptedManifest::create()?;
@@ -111,18 +116,17 @@ impl EncryptedBackup {
         .context("Failed to decrypt Manifest.db")?;
         Ok(manifest)
     }
-
-    fn stored_path(&self, file: &BackupFile) -> PathBuf {
-        let id = file.id().to_string();
-        let prefix = id.get(..2).unwrap_or_default();
-        self.backup_dir.join(prefix).join(&id)
-    }
 }
 
 impl BackupFileSource for EncryptedBackup {
     #[inline]
-    fn has_data(&self, file: &BackupFile) -> bool {
-        self.stored_path(file).is_file()
+    fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
+    #[inline]
+    fn has_data(&self, file: &BackupFile) -> Result<bool> {
+        Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
 
     #[inline]
@@ -133,14 +137,24 @@ impl BackupFileSource for EncryptedBackup {
             .keybag
             .unwrap_class_prefixed_key(&file_key.wrapped_key)?;
 
-        let source = self.stored_path(file);
-        let input =
-            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let source = stored_file(&self.backup_dir, file.id())?
+            .context("The backup holds no data for this file")?;
+        // Without following a link that replaced the file after the check
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source)
+            .with_context(|| format!("Failed to open {}", source.display()))?;
         let len = input.metadata()?.len();
-        // Check before `File::create` truncates an earlier extraction
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
-        let output = File::create(destination)
+        // Only the current user can read decrypted data, as with the
+        // decrypted Manifest.db, also while it is being written.
+        let output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
             .with_context(|| format!("Failed to create {}", destination.display()))?;
         decrypt(
             &mut BufReader::new(input),
@@ -357,8 +371,96 @@ mod tests {
         backup.write_file(&file, &destination)?;
 
         assert_eq!(read(manifest.path())?, manifest_db);
-        assert!(backup.has_data(&file));
+        assert!(backup.has_data(&file)?);
         assert_eq!(read_to_string(&destination)?, "secret contents");
+        Ok(())
+    }
+
+    /// Data that is missing is reported as missing, and data that cannot be
+    /// checked as an error
+    #[cfg(unix)]
+    #[test]
+    fn test_has_data_tells_missing_from_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let metadata = write_backup(temp.path(), &[0; 1024], id, b"x")?;
+        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let file = backup_file(id, metadata.clone())?;
+        let missing = backup_file("b1b2c3d4e5f60718293a4b5c6d7e8f9012345678", metadata)?;
+        let prefix = temp.path().join("a1");
+
+        let missing_data = backup.has_data(&missing)?;
+        // Without search permission, the file in it cannot be checked.
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o600))?;
+        let unreadable = backup.has_data(&file);
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+
+        assert!(!missing_data);
+        assert!(unreadable.is_err());
+        Ok(())
+    }
+
+    /// A crafted backup could store a link to another of your files where a
+    /// file's data goes, or make the directory holding it a link. It is
+    /// refused, not decrypted (#136).
+    #[cfg(unix)]
+    #[test]
+    fn test_refuses_links_in_the_backup() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        for link_the_directory in [false, true] {
+            let temp = assert_fs::TempDir::new()?;
+            let backup_dir = temp.path().join("backup");
+            fs::create_dir_all(&backup_dir)?;
+            let metadata = write_backup(&backup_dir, &[0; 1024], id, b"secret contents")?;
+            let link = if link_the_directory {
+                backup_dir.join(&id[..2])
+            } else {
+                backup_dir.join(&id[..2]).join(id)
+            };
+            let elsewhere = temp.path().join("elsewhere");
+            fs::rename(&link, &elsewhere)?;
+            symlink(&elsewhere, &link)?;
+            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let file = backup_file(id, metadata)?;
+            let destination = temp.path().join("out.txt");
+
+            let checked = backup.has_data(&file);
+            let written = backup.write_file(&file, &destination);
+
+            for result in [checked.map(|_| ()), written] {
+                let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            assert!(!destination.exists());
+        }
+        Ok(())
+    }
+
+    /// A crafted backup could store links at `Manifest.plist` and
+    /// `Manifest.db`, for example to another backup's. They are refused, not
+    /// read (#145).
+    #[cfg(unix)]
+    #[test]
+    fn test_refuses_links_at_the_backups_own_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        for name in ["Manifest.plist", "Manifest.db"] {
+            let temp = assert_fs::TempDir::new()?;
+            let backup_dir = temp.path().join("backup");
+            fs::create_dir_all(&backup_dir)?;
+            write_backup(&backup_dir, &[0; 1024], id, b"secret contents")?;
+            let elsewhere = temp.path().join("elsewhere");
+            fs::rename(backup_dir.join(name), &elsewhere)?;
+            symlink(&elsewhere, backup_dir.join(name))?;
+
+            let result = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))
+                .and_then(|backup| backup.decrypt_manifest());
+
+            let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(message.contains("is a symbolic link"), "{name}: {message}");
+        }
         Ok(())
     }
 
@@ -373,7 +475,7 @@ mod tests {
         let file = backup_file(id, metadata)?;
         let destination = temp.path().join("out.txt");
         backup.write_file(&file, &destination)?;
-        let stored = backup.stored_path(&file);
+        let stored = temp.path().join(&id[..2]).join(id);
         fs::OpenOptions::new()
             .write(true)
             .open(&stored)?
@@ -409,11 +511,27 @@ mod tests {
     /// does: through the decrypted Manifest.db, opened by `SQLite`
     #[tokio::test]
     async fn test_extract_from_encrypted_backup() -> Result<()> {
+        extract_from_encrypted_backup(None).await
+    }
+
+    /// An encrypted backup whose directory denies listing it and reading its
+    /// attributes can still be read by name. It cannot be identified, but
+    /// extracting it elsewhere still works (#159)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_from_encrypted_backup_that_denies_listing() -> Result<()> {
+        extract_from_encrypted_backup(Some("list,readattr")).await
+    }
+
+    /// Extracts a file from an encrypted backup into a new directory beside
+    /// it, with `denied` rights denied on the backup's directory
+    async fn extract_from_encrypted_backup(denied: Option<&str>) -> Result<()> {
         use crate::application::{ExtractService, SearchParams};
         use crate::infrastructure::database::DatabaseConnection;
         use crate::infrastructure::database::entities::files::{ActiveModel, Entity};
         use crate::infrastructure::repositories::FileRepositoryImpl;
         use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
+        use std::os::unix::fs::PermissionsExt as _;
 
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -441,24 +559,53 @@ mod tests {
         let backup_dir = temp.path().join("backup");
         fs::create_dir_all(&backup_dir)?;
         write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;
+        if let Some(rights) = denied {
+            chmod(&["+a", &format!("everyone deny {rights}")], &backup_dir)?;
+        }
 
-        let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
-        let manifest = backup.decrypt_manifest()?;
-        let db =
-            DatabaseConnection::new(&format!("sqlite://{}", manifest.path().display())).await?;
-        let repository = FileRepositoryImpl::new(db);
         let output = temp.path().join("out");
-        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
-        let result = ExtractService::new()
-            .extract_from(&repository, &backup, &output, params)
-            .await?;
+        // Fails rather than returns, so that the denial is always lifted
+        let outcome = async {
+            if denied.is_some() {
+                // Then the directory can only be opened to search it, and its
+                // attributes cannot be read through that either.
+                anyhow::ensure!(
+                    fs::read_dir(&backup_dir).is_err() && fs::metadata(&backup_dir).is_err(),
+                    "{} can still be listed or its attributes read",
+                    backup_dir.display()
+                );
+            }
+            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let manifest = backup.decrypt_manifest()?;
+            let db = DatabaseConnection::open(manifest.path()).await?;
+            let repository = FileRepositoryImpl::new(db);
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+            ExtractService::new()
+                .extract_from(&repository, &backup, &output, params)
+                .await
+        }
+        .await;
+        if denied.is_some() {
+            chmod(&["-N"], &backup_dir)?;
+        }
+        let result = outcome?;
 
         assert_eq!(result.extracted_count, 1);
         assert!(result.errors.is_empty());
-        assert_eq!(
-            read(output.join("Library/Notes/notes.txt"))?,
-            contents.to_vec()
-        );
+        let extracted = output.join("Library/Notes/notes.txt");
+        assert_eq!(read(&extracted)?, contents.to_vec());
+        // Decrypted data is for the current user only, like the decrypted
+        // Manifest.db.
+        let mode = fs::metadata(&extracted)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// Runs `chmod` with `args` on `path`
+    fn chmod(args: &[&str], path: &Path) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod").args(args).arg(path).status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
         Ok(())
     }
 
@@ -543,6 +690,19 @@ mod tests {
             .context("unlocked")?;
 
         assert_eq!(error.to_string(), "The backup password is incorrect");
+        Ok(())
+    }
+
+    /// A Manifest.plist that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_unlock_refuses_a_manifest_that_expands() -> Result<()> {
+        use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
+        let temp = assert_fs::TempDir::new()?;
+        write(temp.path().join("Manifest.plist"), expanding(20)?)?;
+
+        let error = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD)).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 
