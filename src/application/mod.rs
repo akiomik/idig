@@ -7,6 +7,7 @@ pub mod list_service;
 mod output_dir;
 pub mod pull_service;
 pub mod search_service;
+pub(crate) mod stored_files;
 
 pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;

@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::cipher::{check_lengths, decrypt};
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
+use crate::application::stored_files::stored_file;
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
 
@@ -111,23 +112,12 @@ impl EncryptedBackup {
         .context("Failed to decrypt Manifest.db")?;
         Ok(manifest)
     }
-
-    fn stored_path(&self, file: &BackupFile) -> PathBuf {
-        let id = file.id().to_string();
-        let prefix = id.get(..2).unwrap_or_default();
-        self.backup_dir.join(prefix).join(&id)
-    }
 }
 
 impl BackupFileSource for EncryptedBackup {
     #[inline]
     fn has_data(&self, file: &BackupFile) -> Result<bool> {
-        let path = self.stored_path(file);
-        match fs::metadata(&path) {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("Failed to check {}", path.display())),
-        }
+        Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
 
     #[inline]
@@ -138,9 +128,14 @@ impl BackupFileSource for EncryptedBackup {
             .keybag
             .unwrap_class_prefixed_key(&file_key.wrapped_key)?;
 
-        let source = self.stored_path(file);
-        let input =
-            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let source = stored_file(&self.backup_dir, file.id())?
+            .context("The backup holds no data for this file")?;
+        // Without following a link that replaced the file after the check
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source)
+            .with_context(|| format!("Failed to open {}", source.display()))?;
         let len = input.metadata()?.len();
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
@@ -397,6 +392,43 @@ mod tests {
         Ok(())
     }
 
+    /// A crafted backup could store a link to another of your files where a
+    /// file's data goes, or make the directory holding it a link. It is
+    /// refused, not decrypted (#136).
+    #[cfg(unix)]
+    #[test]
+    fn test_refuses_links_in_the_backup() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        for link_the_directory in [false, true] {
+            let temp = assert_fs::TempDir::new()?;
+            let backup_dir = temp.path().join("backup");
+            fs::create_dir_all(&backup_dir)?;
+            let metadata = write_backup(&backup_dir, &[0; 1024], id, b"secret contents")?;
+            let link = if link_the_directory {
+                backup_dir.join(&id[..2])
+            } else {
+                backup_dir.join(&id[..2]).join(id)
+            };
+            let elsewhere = temp.path().join("elsewhere");
+            fs::rename(&link, &elsewhere)?;
+            symlink(&elsewhere, &link)?;
+            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let file = backup_file(id, metadata)?;
+            let destination = temp.path().join("out.txt");
+
+            let checked = backup.has_data(&file);
+            let written = backup.write_file(&file, &destination);
+
+            for result in [checked.map(|_| ()), written] {
+                let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            assert!(!destination.exists());
+        }
+        Ok(())
+    }
+
     // Damages the file into a partial block only; a check for whole blocks
     // alone would also pass (#119).
     #[test]
@@ -408,7 +440,7 @@ mod tests {
         let file = backup_file(id, metadata)?;
         let destination = temp.path().join("out.txt");
         backup.write_file(&file, &destination)?;
-        let stored = backup.stored_path(&file);
+        let stored = temp.path().join(&id[..2]).join(id);
         fs::OpenOptions::new()
             .write(true)
             .open(&stored)?
