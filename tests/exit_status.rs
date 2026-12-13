@@ -89,8 +89,12 @@ async fn create_backup(dir: &Path) -> Result<()> {
 
 /// Runs `idig extract` on all of `backup`'s files in `HomeDomain`, into
 /// `output`
+///
+/// Without backtraces, which CI turns on, the error is all of stderr.
 fn extract_home_domain(backup: &Path, output: &Path) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_idig"))
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
         .arg("extract")
         .arg("--backup-dir")
         .arg(backup)
@@ -98,6 +102,22 @@ fn extract_home_domain(backup: &Path, output: &Path) -> io::Result<Output> {
         .arg(output)
         .args(["--domain-exact", "HomeDomain"])
         .output()
+}
+
+/// Returns the count in the row `name` of the table of counts that `extract`
+/// shows
+fn count<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let cells: Vec<&str> = line
+            .split('│')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        match cells.as_slice() {
+            [row, count] if *row == name => Some(*count),
+            _ => None,
+        }
+    })
 }
 
 /// `extract` extracts the files it can, shows the ones it could not, and
@@ -131,6 +151,8 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stdout}{stderr}");
     assert_eq!(read_to_string(output.path().join("notes.txt"))?, "notes");
+    assert_eq!(count(&stdout, "Extracted"), Some("1"), "{stdout}");
+    assert_eq!(count(&stdout, "Errors"), Some("1"), "{stdout}");
     assert!(stdout.contains("../escaping.txt"), "{stdout}");
     assert_eq!(
         stderr,
@@ -149,8 +171,11 @@ async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
 
     let result = extract_home_domain(backup.path(), output.path())?;
 
+    let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(0), "{stderr}");
+    assert_eq!(result.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(count(&stdout, "Skipped"), Some("1"), "{stdout}");
+    assert_eq!(count(&stdout, "Errors"), Some("0"), "{stdout}");
     assert_eq!(stderr, "");
     Ok(())
 }
