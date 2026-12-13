@@ -21,7 +21,8 @@ use tabled::{Table, Tabled, settings::Style};
 /// So are line and paragraph separators, and the format characters that
 /// change the direction of text, which could make a name read as another.
 /// Everything else, including a backslash, is shown as it is, so that
-/// ordinary names stay readable.
+/// ordinary names stay readable. Other invisible characters, such as U+200B,
+/// are left for #163.
 #[must_use]
 #[inline]
 pub fn escape_controls(text: &str) -> Cow<'_, str> {
@@ -73,6 +74,130 @@ impl Display for Shown {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
+}
+
+/// Text that a function writes as it is formatted. Tables with a row per file
+/// are written this way, so that a large one is not held in memory whole.
+struct Rendered<F>(F);
+
+impl<F: Fn(&mut fmt::Formatter<'_>) -> fmt::Result> Display for Rendered<F> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (self.0)(formatter)
+    }
+}
+
+/// Returns what `write` writes as text to display
+const fn rendered<F: Fn(&mut fmt::Formatter<'_>) -> fmt::Result>(write: F) -> Rendered<F> {
+    Rendered(write)
+}
+
+/// Returns a table of the counts of files done as `done`, skipped and failed
+fn stats_table(done: &str, done_count: usize, skipped_count: usize, error_count: usize) -> Table {
+    let rows = [
+        ExtractionStatsRow {
+            status: done.to_owned(),
+            count: done_count,
+        },
+        ExtractionStatsRow {
+            status: "Skipped".to_owned(),
+            count: skipped_count,
+        },
+        ExtractionStatsRow {
+            status: "Errors".to_owned(),
+            count: error_count,
+        },
+    ];
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+    table
+}
+
+/// Returns a table of the paths in `errors` and their errors, or `None` if
+/// there are none
+fn error_table<'error>(
+    errors: impl ExactSizeIterator<Item = (&'error str, &'error str)>,
+) -> Option<Table> {
+    if errors.len() == 0 {
+        return None;
+    }
+    let rows: Vec<ExtractionErrorRow> = errors
+        .map(|(path, error)| ExtractionErrorRow {
+            path: Shown::new(path),
+            error: Shown::new(error),
+        })
+        .collect();
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+    Some(table)
+}
+
+/// Returns the search results `results` as `search` prints them
+fn search_results(results: Vec<File>) -> impl Display {
+    let found = (!results.is_empty()).then(|| {
+        let count = results.len();
+        let rows: Vec<FileTableRow> = results
+            .into_iter()
+            .map(|file| FileTableRow {
+                id: Shown::new(file.id().value()),
+                domain: Shown::new(file.domain().value()),
+                path: Shown::new(file.relative_path().value()),
+            })
+            .collect();
+        let mut table = Table::new(rows);
+        table.with(Style::rounded());
+        (count, table)
+    });
+    rendered(move |formatter| match &found {
+        None => formatter.write_str("No files found matching the search criteria."),
+        Some((count, table)) => write!(formatter, "Found {count} file(s):\n{table}"),
+    })
+}
+
+/// Returns the result `result` as `extract` prints it
+fn extract_results(result: &ExtractResult) -> impl Display {
+    let stats = stats_table(
+        "Extracted",
+        result.extracted_count,
+        result.skipped_count,
+        result.errors.len(),
+    );
+    let errors = error_table(
+        result
+            .errors
+            .iter()
+            .map(|error| (error.relative_path.as_str(), error.error.as_str())),
+    );
+    rendered(move |formatter| {
+        write!(formatter, "Extraction completed:\n{stats}")?;
+        if let Some(errors) = &errors {
+            write!(formatter, "\n\nError details:\n{errors}")?;
+        }
+        Ok(())
+    })
+}
+
+/// Returns the result `result` as `device pull` prints it
+fn pull_results(result: &PullResult) -> impl Display {
+    let stats = stats_table(
+        "Pulled",
+        result.pulled_count,
+        result.skipped_count,
+        result.errors.len(),
+    );
+    let errors = error_table(
+        result
+            .errors
+            .iter()
+            .map(|error| (error.path.as_str(), error.error.as_str())),
+    );
+    let total = format_bytes(result.total_bytes);
+    rendered(move |formatter| {
+        write!(formatter, "Pull completed ({total}):\n{stats}")?;
+        if let Some(errors) = &errors {
+            write!(formatter, "\nError details:\n{errors}")?;
+        }
+        Ok(())
+    })
 }
 
 /// Represents a device connection for table display
@@ -169,13 +294,13 @@ impl DisplayService {
     /// Display search results to stdout
     #[inline]
     pub fn display_search_results(&self, results: Vec<File>) {
-        println!("{}", self.format_search_results(results));
+        println!("{}", search_results(results));
     }
 
     /// Display extract results to stdout
     #[inline]
     pub fn display_extract_results(&self, result: &ExtractResult) {
-        println!("{}", self.format_extract_results(result));
+        println!("{}", extract_results(result));
     }
 
     /// Display backup list in a formatted table
@@ -248,70 +373,14 @@ impl DisplayService {
     #[must_use]
     #[inline]
     pub fn format_search_results(&self, results: Vec<File>) -> String {
-        if results.is_empty() {
-            "No files found matching the search criteria.".to_owned()
-        } else {
-            let mut output = format!("Found {} file(s):\n", results.len());
-            let table_rows: Vec<FileTableRow> = results
-                .into_iter()
-                .map(|file| FileTableRow {
-                    id: Shown::new(file.id().value()),
-                    domain: Shown::new(file.domain().value()),
-                    path: Shown::new(file.relative_path().value()),
-                })
-                .collect();
-
-            let mut table = Table::new(table_rows);
-            table.with(Style::rounded());
-            output.push_str(&table.to_string());
-            output
-        }
+        search_results(results).to_string()
     }
 
     /// Format extract results as a string (useful for testing)
     #[must_use]
     #[inline]
     pub fn format_extract_results(&self, result: &ExtractResult) -> String {
-        let mut output = "Extraction completed:\n".to_owned();
-
-        // Format statistics table
-        let stats_rows = vec![
-            ExtractionStatsRow {
-                status: "Extracted".to_owned(),
-                count: result.extracted_count,
-            },
-            ExtractionStatsRow {
-                status: "Skipped".to_owned(),
-                count: result.skipped_count,
-            },
-            ExtractionStatsRow {
-                status: "Errors".to_owned(),
-                count: result.errors.len(),
-            },
-        ];
-
-        let mut stats_table = Table::new(stats_rows);
-        stats_table.with(Style::rounded());
-        output.push_str(&stats_table.to_string());
-
-        // Format errors table if there are any errors
-        if !result.errors.is_empty() {
-            output.push_str("\n\nError details:\n");
-            let error_rows: Vec<ExtractionErrorRow> = result
-                .errors
-                .iter()
-                .map(|error| ExtractionErrorRow {
-                    path: Shown::new(&error.relative_path),
-                    error: Shown::new(&error.error),
-                })
-                .collect();
-
-            let mut error_table = Table::new(error_rows);
-            error_table.with(Style::rounded());
-            output.push_str(&error_table.to_string());
-        }
-
-        output
+        extract_results(result).to_string()
     }
 
     /// Display connected devices to stdout
@@ -345,45 +414,14 @@ impl DisplayService {
     /// Display pull results to stdout
     #[inline]
     pub fn display_pull_results(&self, result: &PullResult) {
-        println!("{}", self.format_pull_results(result));
+        println!("{}", pull_results(result));
     }
 
     /// Format pull results as a string
     #[must_use]
     #[inline]
     pub fn format_pull_results(&self, result: &PullResult) -> String {
-        let mut output = format!("Pull completed ({}):\n", format_bytes(result.total_bytes));
-
-        let stats_rows = vec![
-            ExtractionStatsRow {
-                status: "Pulled".to_owned(),
-                count: result.pulled_count,
-            },
-            ExtractionStatsRow {
-                status: "Skipped".to_owned(),
-                count: result.skipped_count,
-            },
-            ExtractionStatsRow {
-                status: "Errors".to_owned(),
-                count: result.errors.len(),
-            },
-        ];
-        output.push_str(&Table::new(stats_rows).with(Style::rounded()).to_string());
-
-        if !result.errors.is_empty() {
-            output.push_str("\nError details:\n");
-            let error_rows: Vec<ExtractionErrorRow> = result
-                .errors
-                .iter()
-                .map(|error| ExtractionErrorRow {
-                    path: Shown::new(&error.path),
-                    error: Shown::new(&error.error),
-                })
-                .collect();
-            output.push_str(&Table::new(error_rows).with(Style::rounded()).to_string());
-        }
-
-        output
+        pull_results(result).to_string()
     }
 
     /// Formats the lines shown before a backup of `device` to `output` starts
@@ -609,7 +647,7 @@ mod tests {
         assert!(output.contains('3'));
         assert!(output.contains('1'));
         assert!(output.contains('2'));
-        assert!(output.contains("Error details:"));
+        assert!(output.contains("╯\n\nError details:\n╭"), "{output}");
         assert!(output.contains("Documents/test.txt"));
         assert!(output.contains("Permission denied"));
         assert!(output.contains("Photos/image.jpg"));
@@ -668,9 +706,12 @@ mod tests {
 
         let output = service.format_pull_results(&result);
 
-        assert!(output.contains("Pull completed (3.0 MiB)"));
+        assert!(
+            output.starts_with("Pull completed (3.0 MiB):\n╭"),
+            "{output}"
+        );
         assert!(output.contains("Pulled"));
-        assert!(output.contains("Error details"));
+        assert!(output.contains("╯\nError details:\n╭"), "{output}");
         assert!(output.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
         assert!(output.contains("Permission denied"));
     }
@@ -796,8 +837,10 @@ mod tests {
         let output = service.format_search_results(vec![file]);
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
-        assert!(output.contains(SHOWN), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
         assert!(output.contains(&format!("Documents/{SHOWN}")), "{output}");
+        // The heading, then the table's borders, header and one row
+        assert_eq!(output.lines().count(), 6, "{output}");
         Ok(())
     }
 
@@ -818,10 +861,14 @@ mod tests {
         let output = service.format_extract_results(&result);
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
         assert!(
             output.contains(&format!("Failed to create {SHOWN}")),
             "{output}"
         );
+        // The error table's borders, header and one row
+        let error_table = output.split("Error details:\n").nth(1).unwrap_or_default();
+        assert_eq!(error_table.lines().count(), 5, "{output}");
     }
 
     /// A device can send any name, and so can a backup's Info.plist
@@ -839,7 +886,9 @@ mod tests {
         let output = service.format_device_list(&devices);
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
-        assert!(output.contains(SHOWN), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 4, "{output}");
+        // The table's borders, header and one row, then the count
+        assert_eq!(output.lines().count(), 7, "{output}");
     }
 
     #[test]
@@ -858,10 +907,14 @@ mod tests {
         let output = service.format_pull_results(&result);
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
         assert!(
             output.contains(&format!("Failed to read {SHOWN}")),
             "{output}"
         );
+        // The error table's borders, header and one row
+        let error_table = output.split("Error details:\n").nth(1).unwrap_or_default();
+        assert_eq!(error_table.lines().count(), 5, "{output}");
     }
 
     #[test]
@@ -881,8 +934,10 @@ mod tests {
 
         let output = service.format_backup_summary(&summary);
 
-        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
-        assert!(output.contains(&format!("/backups/{SHOWN}")), "{output}");
+        assert_eq!(
+            output,
+            format!("Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}")
+        );
     }
 
     #[test]
@@ -902,16 +957,15 @@ mod tests {
         let backup_output = service.format_metadata_load_failures(&backups);
 
         assert_eq!(
-            unescaped_controls(&file_output),
-            Vec::<char>::new(),
-            "{file_output}"
+            file_output,
+            format!("Warning: skipped a row of Manifest.db: Invalid FileId: {SHOWN}\n")
         );
         assert_eq!(
-            unescaped_controls(&backup_output),
-            Vec::<char>::new(),
-            "{backup_output}"
+            backup_output,
+            format!(
+                "Warning: could not read the backup in /backups/{SHOWN}: Failed to parse {SHOWN}\n"
+            )
         );
-        assert!(backup_output.contains(&format!("/backups/{SHOWN}: Failed to parse {SHOWN}")));
     }
 
     #[test]
@@ -1008,8 +1062,10 @@ mod tests {
 
         assert_eq!(service.format_metadata_list(&[]), "No backups found.");
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
-        assert!(output.contains(SHOWN), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 3, "{output}");
         assert!(output.contains("2026-12-13 01:02:03 UTC"), "{output}");
+        // The table's borders, header and one row, then the count
+        assert_eq!(output.lines().count(), 7, "{output}");
         assert!(output.ends_with("\n\nFound 1 backup(s)"), "{output}");
         Ok(())
     }
