@@ -106,6 +106,10 @@ impl DeviceFileSystem for AfcFileSystem {
             .with_context(|| format!("Failed to open {path}"))?;
 
         let copied = async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the pull passes a new temporary file and moves it into place only after the copy"
+            )]
             let mut output = File::create(destination)
                 .await
                 .with_context(|| format!("Failed to create {}", destination.display()))?;

@@ -43,7 +43,10 @@ impl MetadataRepositoryImpl {
 impl MetadataRepository for MetadataRepositoryImpl {
     #[inline]
     async fn find_by_id(&self, id: &MetadataId) -> Result<Metadata> {
-        if !self.backup_root.exists() {
+        if !fs::try_exists(&self.backup_root)
+            .await
+            .with_context(|| format!("Failed to check {}", self.backup_root.display()))?
+        {
             return Err(anyhow::anyhow!(
                 "Backup root directory does not exist: {}",
                 self.backup_root.display()
@@ -52,7 +55,10 @@ impl MetadataRepository for MetadataRepositoryImpl {
 
         // Look for a directory with this ID
         let backup_dir = self.backup_root.join(id.value());
-        if !backup_dir.exists() {
+        if !fs::try_exists(&backup_dir)
+            .await
+            .with_context(|| format!("Failed to check {}", backup_dir.display()))?
+        {
             return Err(anyhow::anyhow!(
                 "Backup directory does not exist: {}",
                 backup_dir.display()
@@ -64,7 +70,10 @@ impl MetadataRepository for MetadataRepositoryImpl {
 
     #[inline]
     async fn find_all(&self) -> Result<MetadataListing> {
-        if !self.backup_root.exists() {
+        if !fs::try_exists(&self.backup_root)
+            .await
+            .with_context(|| format!("Failed to check {}", self.backup_root.display()))?
+        {
             return Err(anyhow::anyhow!(
                 "Backup root directory does not exist: {}",
                 self.backup_root.display()
@@ -127,7 +136,10 @@ impl MetadataRepositoryImpl {
     ) -> Result<Metadata> {
         let backup_directory = backup_directory.as_ref();
 
-        if !backup_directory.is_dir() {
+        let metadata = fs::metadata(backup_directory)
+            .await
+            .with_context(|| format!("Failed to check {}", backup_directory.display()))?;
+        if !metadata.is_dir() {
             return Err(anyhow::anyhow!(
                 "Path is not a directory: {}",
                 backup_directory.display()
