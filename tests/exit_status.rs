@@ -139,6 +139,16 @@ fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
     root.child("00008140-001234567890801E")
         .child("Info.plist")
         .write_str("<plist><dict><key>Last Backup Date</key><date>9999-12-31T23:59:59-01:00</date></dict></plist>")?;
+    root.child("00008140-00123456789A801E")
+        .child("Info.plist")
+        .write_str(
+            "<plist><dict>\
+             <key>Device Name</key><string>Healthy iPhone</string>\
+             <key>Last Backup Date</key><date>2024-01-15T10:30:00Z</date>\
+             <key>Product Name</key><string>iPhone16,1</string>\
+             <key>Unique Identifier</key><string>00008140-00123456789A801E</string>\
+             </dict></plist>",
+        )?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_idig"))
         .arg("list")
@@ -146,16 +156,16 @@ fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
         .arg(root.path())
         .output()?;
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "No backups found.\n"
-    );
+    assert!(stdout.contains("Healthy iPhone"), "{stdout}");
+    assert!(!stdout.contains("00008140-001234567890801E"), "{stdout}");
     assert!(
         stderr.starts_with("Warning: could not read the backup in "),
         "{stderr}"
     );
+    assert!(stderr.contains("00008140-001234567890801E"), "{stderr}");
     assert!(stderr.contains("panics on"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
     Ok(())

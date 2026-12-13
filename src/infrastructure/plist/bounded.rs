@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Once;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many values a property list of `size` bytes may hold: strings,
@@ -148,6 +149,13 @@ impl<I: Iterator<Item = Result<OwnedEvent, plist::Error>>> Iterator for Limited<
     }
 }
 
+// `without_panics` turns panics into errors by unwinding, which
+// `panic = "abort"` turns off, and #174 would come back.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "`bounded` catches the panics of `plist` by unwinding, so it needs panic = \"unwind\" (#174)"
+);
+
 thread_local! {
     /// Whether this thread is in `without_panics`, whose panics are errors
     /// rather than messages on stderr
@@ -160,17 +168,27 @@ thread_local! {
 /// reaches the limits: its XML reader on a date that is after 9999 in UTC,
 /// such as `9999-12-31T23:59:59-01:00`. While `read` runs, the panic hook
 /// leaves this thread's panics out of stderr, since the error says what the
-/// panic did. A build with `panic = "abort"` would still abort.
+/// panic did.
+///
+/// That leaves out every panic on this thread while `read` runs, also one in
+/// the reader or in `T`'s `Deserialize`, which a caller might catch itself.
+/// idig's readers are files and byte slices, and its types derive
+/// `Deserialize`, so all such panics come from `plist`.
 fn without_panics<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
     static QUIET_HOOK: Once = Once::new();
-    QUIET_HOOK.call_once(|| {
-        let earlier = panic::take_hook();
-        panic::set_hook(Box::new(move |info| {
-            if !CATCHING.with(Cell::get) {
-                earlier(info);
-            }
-        }));
-    });
+    // A thread that is panicking, as in a `Drop` while unwinding, cannot set
+    // the hook: trying would poison `QUIET_HOOK` for every later read. Its
+    // panics are still caught, only not left out of stderr.
+    if !thread::panicking() {
+        QUIET_HOOK.call_once(|| {
+            let earlier = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                if !CATCHING.with(Cell::get) {
+                    earlier(info);
+                }
+            }));
+        });
+    }
     let catching = CATCHING.with(|catching| catching.replace(true));
     let result = panic::catch_unwind(AssertUnwindSafe(read));
     CATCHING.with(|now| now.set(catching));

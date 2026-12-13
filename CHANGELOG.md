@@ -126,8 +126,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   ([#173](https://github.com/akiomik/idig/pull/173)).
 - A property list in a backup with a date after 9999 in UTC, such as
   `9999-12-31T23:59:59-01:00` in an XML list, no longer makes `list`,
-  `search`, `extract` and `device backup` crash. It is reported as a list
-  that cannot be read, so `list`, for one, still shows the other backups
+  `search`, `extract` and `device backup` crash. Such a list is treated as
+  any other that cannot be read, so `list`, for one, still shows the other
+  backups
   ([#176](https://github.com/akiomik/idig/pull/176)).
 
 ## [0.3.0] - 2026-12-13
