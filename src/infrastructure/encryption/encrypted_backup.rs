@@ -119,6 +119,11 @@ impl EncryptedBackup {
 
 impl BackupFileSource for EncryptedBackup {
     #[inline]
+    fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
+    #[inline]
     fn has_data(&self, file: &BackupFile) -> Result<bool> {
         Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
@@ -505,6 +510,21 @@ mod tests {
     /// does: through the decrypted Manifest.db, opened by `SQLite`
     #[tokio::test]
     async fn test_extract_from_encrypted_backup() -> Result<()> {
+        extract_from_encrypted_backup(None).await
+    }
+
+    /// An encrypted backup whose directory denies listing it and reading its
+    /// attributes can still be read by name. It cannot be identified, but
+    /// extracting it elsewhere still works (#159)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_from_encrypted_backup_that_denies_listing() -> Result<()> {
+        extract_from_encrypted_backup(Some("list,readattr")).await
+    }
+
+    /// Extracts a file from an encrypted backup into a new directory beside
+    /// it, with `denied` rights denied on the backup's directory
+    async fn extract_from_encrypted_backup(denied: Option<&str>) -> Result<()> {
         use crate::application::{ExtractService, SearchParams};
         use crate::infrastructure::database::DatabaseConnection;
         use crate::infrastructure::database::entities::files::{ActiveModel, Entity};
@@ -538,16 +558,36 @@ mod tests {
         let backup_dir = temp.path().join("backup");
         fs::create_dir_all(&backup_dir)?;
         write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;
+        if let Some(rights) = denied {
+            chmod(&["+a", &format!("everyone deny {rights}")], &backup_dir)?;
+        }
 
-        let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
-        let manifest = backup.decrypt_manifest()?;
-        let db = DatabaseConnection::open(manifest.path()).await?;
-        let repository = FileRepositoryImpl::new(db);
         let output = temp.path().join("out");
-        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
-        let result = ExtractService::new()
-            .extract_from(&repository, &backup, &output, params)
-            .await?;
+        // Fails rather than returns, so that the denial is always lifted
+        let outcome = async {
+            if denied.is_some() {
+                // Then the directory can only be opened to search it, and its
+                // attributes cannot be read through that either.
+                anyhow::ensure!(
+                    fs::read_dir(&backup_dir).is_err() && fs::metadata(&backup_dir).is_err(),
+                    "{} can still be listed or its attributes read",
+                    backup_dir.display()
+                );
+            }
+            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let manifest = backup.decrypt_manifest()?;
+            let db = DatabaseConnection::open(manifest.path()).await?;
+            let repository = FileRepositoryImpl::new(db);
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+            ExtractService::new()
+                .extract_from(&repository, &backup, &output, params)
+                .await
+        }
+        .await;
+        if denied.is_some() {
+            chmod(&["-N"], &backup_dir)?;
+        }
+        let result = outcome?;
 
         assert_eq!(result.extracted_count, 1);
         assert!(result.errors.is_empty());
@@ -557,6 +597,14 @@ mod tests {
         // Manifest.db.
         let mode = fs::metadata(&extracted)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// Runs `chmod` with `args` on `path`
+    fn chmod(args: &[&str], path: &Path) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod").args(args).arg(path).status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
         Ok(())
     }
 

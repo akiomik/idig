@@ -7,6 +7,11 @@ use crate::domain::entities::File;
 
 /// Reads the contents of files stored in a backup
 pub trait BackupFileSource {
+    /// Returns the directory that holds the backup
+    ///
+    /// Nothing is extracted into it (#159).
+    fn backup_dir(&self) -> &Path;
+
     /// Returns whether the backup holds data for `file`
     ///
     /// Directories and some empty files have no data in a backup.

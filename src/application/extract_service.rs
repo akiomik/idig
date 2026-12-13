@@ -1,14 +1,14 @@
 //! Extract service for copying files from iPhone backups
 
 use super::output_dir::{
-    WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
+    SourceDir, WrittenFiles, create_dirs_below, discard_partial, move_into_place,
+    unused_partial_path,
 };
 use super::stored_files::{copy_stored_file, stored_file};
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Service for extracting files from iPhone backups
@@ -58,6 +58,7 @@ impl ExtractService {
     /// Returns an error if:
     /// - Search fails
     /// - The output directory cannot be created
+    /// - The output directory is the backup that `source` reads, or inside it
     #[allow(
         clippy::future_not_send,
         reason = "Repository trait doesn't guarantee Send futures"
@@ -97,18 +98,15 @@ impl ExtractService {
             return Ok(result);
         }
 
-        // Create output directory if it doesn't exist
+        // Nothing is created or written in the backup, which the output
+        // directory may hold (#159).
         let output_dir = output_dir.as_ref();
-        fs::create_dir_all(output_dir).with_context(|| {
-            format!(
-                "Failed to create output directory: {}",
-                output_dir.display()
-            )
-        })?;
+        let backup = SourceDir::new(source.backup_dir())?;
+        backup.create_output_dir(output_dir)?;
 
         let mut written = WrittenFiles::default();
         for file in files {
-            match Self::extract_single_file(&file, source, output_dir, &mut written) {
+            match Self::extract_single_file(&file, source, output_dir, &backup, &mut written) {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -140,6 +138,7 @@ impl ExtractService {
         file: &File,
         source: &S,
         output_dir: &Path,
+        backup: &SourceDir,
         written: &mut WrittenFiles,
     ) -> Result<bool> {
         // Skip files the backup holds no data for. A directory or symbolic
@@ -154,8 +153,9 @@ impl ExtractService {
 
         // The output directory may hold links that someone else placed, for
         // example when it overlaps the backup, so none are followed (#133).
+        // Nor is the backup itself entered (#159).
         if let Some(parent) = dest_path.parent() {
-            create_dirs_below(output_dir, parent)?;
+            create_dirs_below(output_dir, parent, Some(backup))?;
         }
         if let Some(earlier) = written.written_to(&dest_path)? {
             anyhow::bail!(
@@ -224,6 +224,10 @@ struct UnencryptedBackupFiles {
 }
 
 impl BackupFileSource for UnencryptedBackupFiles {
+    fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
     fn has_data(&self, file: &File) -> Result<bool> {
         Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
@@ -282,6 +286,7 @@ mod tests {
     use predicates::path;
     use pretty_assertions::assert_eq;
     use std::cell::RefCell;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -558,12 +563,16 @@ mod tests {
 
     /// A source that records whether anything was at the path it was given,
     /// then writes there
-    #[derive(Default)]
     struct RecordingSource {
+        backup: TempDir,
         found: RefCell<Vec<bool>>,
     }
 
     impl BackupFileSource for RecordingSource {
+        fn backup_dir(&self) -> &Path {
+            self.backup.path()
+        }
+
         fn has_data(&self, _file: &File) -> Result<bool> {
             Ok(true)
         }
@@ -583,7 +592,10 @@ mod tests {
     async fn test_extract_gives_writers_an_unused_path() -> Result<()> {
         let output = TempDir::new()?;
         output.child("notes.txt").write_str("earlier copy")?;
-        let source = RecordingSource::default();
+        let source = RecordingSource {
+            backup: TempDir::new()?,
+            found: RefCell::default(),
+        };
         let repo = MockFileRepository::new(vec![
             create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
             create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "new.txt")?,
@@ -604,11 +616,16 @@ mod tests {
     /// temporary file it was given cannot be removed
     #[cfg(unix)]
     struct LockingSource {
+        backup: TempDir,
         dir: PathBuf,
     }
 
     #[cfg(unix)]
     impl BackupFileSource for LockingSource {
+        fn backup_dir(&self) -> &Path {
+            self.backup.path()
+        }
+
         fn has_data(&self, _file: &File) -> Result<bool> {
             Ok(true)
         }
@@ -629,6 +646,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let output = TempDir::new()?;
         let source = LockingSource {
+            backup: TempDir::new()?,
             dir: output.path().to_path_buf(),
         };
         let repo = MockFileRepository::new(vec![create_test_file_with_params(
@@ -684,6 +702,153 @@ mod tests {
             .child(LINK_TEST_ID)
             .write_str("from the backup")?;
         Ok(backup)
+    }
+
+    /// Extracting into the backup being read, or into a folder inside it, is
+    /// refused before anything is created, so that a crafted path cannot
+    /// replace one of the backup's own files (#159). The same holds when the
+    /// output directory is a link to the backup, or below one, or reaches the
+    /// backup through `..`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_refuses_an_output_inside_the_backup() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let link = temp.child("link");
+        symlink(backup.path(), link.path())?;
+        let stored = format!("da/{LINK_TEST_ID}");
+        let stored_inode = inode_of(backup.child("da").child(LINK_TEST_ID).path())?;
+
+        for output in [
+            backup.path().to_path_buf(),
+            backup.path().join("da"),
+            backup.path().join("new"),
+            backup.path().join("new/deeper"),
+            link.path().to_path_buf(),
+            link.path().join("new"),
+            temp.path().join("other/../backup/new"),
+        ] {
+            let result = extract_to(backup.path(), &stored, &output).await;
+
+            let error = result.err().map(|error| format!("{error:#}"));
+            assert!(
+                error.as_deref().is_some_and(
+                    |error| error.contains("Refusing to extract into the backup being read")
+                ),
+                "{}: {error:?}",
+                output.display()
+            );
+            assert_eq!(
+                inode_of(backup.child("da").child(LINK_TEST_ID).path())?,
+                stored_inode,
+                "{}",
+                output.display()
+            );
+            backup.child("new").assert(path::missing());
+        }
+        assert_eq!(
+            fs::read_dir(backup.child("da").path())?.count(),
+            1,
+            "no temporary file is left in the backup"
+        );
+        Ok(())
+    }
+
+    /// The inode of the file at `path`, which a rename onto it would change
+    #[cfg(unix)]
+    fn inode_of(path: &Path) -> Result<u64> {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(fs::metadata(path)?.ino())
+    }
+
+    /// When the output directory holds the backup, a path that leads into
+    /// the backup is refused, and nothing is created below it (#159). Other
+    /// files are still extracted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_refuses_paths_into_a_backup_inside_the_output() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let stored_inode = inode_of(backup.child("da").child(LINK_TEST_ID).path())?;
+        let repo = MockFileRepository::new(vec![
+            create_test_file_with_params(
+                LINK_TEST_ID,
+                "HomeDomain",
+                &format!("backup/da/{LINK_TEST_ID}"),
+            )?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "backup/new/notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "./backup/notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
+        ]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract(&repo, backup.path(), temp.path(), params)
+            .await?;
+
+        assert_eq!(result.extracted_count, 1);
+        let refused: Vec<&str> = result
+            .errors
+            .iter()
+            .filter(|error| {
+                error
+                    .error
+                    .contains("Refusing to write into the backup being read")
+            })
+            .map(|error| error.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                format!("backup/da/{LINK_TEST_ID}").as_str(),
+                "backup/new/notes.txt",
+                "./backup/notes.txt",
+            ],
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            inode_of(backup.child("da").child(LINK_TEST_ID).path())?,
+            stored_inode
+        );
+        backup.child("new").assert(path::missing());
+        backup.child("notes.txt").assert(path::missing());
+        temp.child("notes.txt").assert("from the backup");
+        Ok(())
+    }
+
+    /// On a volume that does not tell apart names that differ only in case,
+    /// such as APFS by default, another case of the backup's name leads into
+    /// it too, and is refused (#159)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_refuses_the_backup_under_another_case() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let other_case = temp.child("BACKUP");
+        let same_dir = fs::metadata(other_case.path()).is_ok_and(|metadata| {
+            metadata.ino() == fs::metadata(backup.path()).map_or(0, |m| m.ino())
+        });
+
+        let result = extract_to(backup.path(), "BACKUP/notes.txt", temp.path()).await?;
+
+        if same_dir {
+            assert_eq!(result.extracted_count, 0);
+            assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+            assert!(
+                error_messages(&result)
+                    .iter()
+                    .all(|error| error.contains("Refusing to write into the backup being read")),
+                "{:?}",
+                result.errors
+            );
+            backup.child("notes.txt").assert(path::missing());
+        } else {
+            assert_eq!(error_messages(&result), Vec::<&str>::new());
+            other_case.child("notes.txt").assert("from the backup");
+        }
+        Ok(())
     }
 
     fn error_messages(result: &ExtractResult) -> Vec<&str> {
@@ -1237,6 +1402,43 @@ mod tests {
             "{messages:?}"
         );
         output.child("Documents/notes.txt").assert("first");
+        Ok(())
+    }
+
+    /// A directory above the output directory that denies reading its
+    /// attributes by its path, as an access control list can, is still
+    /// identified, through a descriptor. So extracting below it works, as it
+    /// did before the check for the backup (#159).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_below_a_directory_whose_attributes_are_denied() -> Result<()> {
+        use std::process::Command;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let parent = temp.child("parent");
+        let existing = parent.child("existing");
+        existing.create_dir_all()?;
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr"])
+            .arg(parent.path())
+            .status()?;
+        assert!(denied.success());
+
+        let into_existing = extract_to(backup.path(), "notes.txt", existing.path()).await;
+        let into_new = extract_to(backup.path(), "notes.txt", &parent.path().join("new")).await;
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(temp.path())
+            .status()?;
+        assert!(allowed.success());
+
+        assert_eq!(error_messages(&into_existing?), Vec::<&str>::new());
+        assert_eq!(error_messages(&into_new?), Vec::<&str>::new());
+        existing.child("notes.txt").assert("from the backup");
+        parent
+            .child("new")
+            .child("notes.txt")
+            .assert("from the backup");
         Ok(())
     }
 

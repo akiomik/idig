@@ -94,6 +94,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the phone fails to close, idevice prints its path as it is, so a crafted
   phone could otherwise send escape sequences to the terminal
   ([#165](https://github.com/akiomik/idig/pull/165)).
+- `extract` refuses to write into the backup it reads. An output directory
+  that is the backup, or inside it, is refused before anything is created.
+  When the output directory holds the backup, a file whose path leads into the
+  backup is reported as an error, under any case or Unicode form of its
+  names. A crafted backup could otherwise have one of its own files, such as
+  `Manifest.db` or a stored file, replaced
+  ([#166](https://github.com/akiomik/idig/pull/166)).
 
 ## [0.3.0] - 2026-12-13
 
