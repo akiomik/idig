@@ -126,9 +126,11 @@ impl ExtractService {
     ) -> Result<bool> {
         let dest_path = Self::destination(output_dir, file.relative_path().value())?;
 
-        // Skip files the backup holds no data for. A directory never has
-        // any, so its data is not looked for, which could fail.
-        if file.flags().is_directory() || !source.has_data(file)? {
+        // Skip files the backup holds no data for. A directory or symbolic
+        // link never has any (a link's target is in Manifest.db), so its data
+        // is not looked for, which could fail.
+        let flags = file.flags();
+        if flags.is_directory() || flags.is_symbolic_link() || !source.has_data(file)? {
             return Ok(false);
         }
 
@@ -441,36 +443,40 @@ mod tests {
         Ok(())
     }
 
-    /// A directory has no data in a backup, so it is skipped without looking
-    /// for any, even where that lookup would fail
+    /// A directory or symbolic link has no data in a backup (a link's target
+    /// is in Manifest.db), so it is skipped without looking for any, even
+    /// where that lookup would fail
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_extract_service_skips_directories_without_checking_data() -> Result<()> {
+    async fn test_extract_service_skips_directories_and_links_without_checking_data() -> Result<()>
+    {
         use std::os::unix::fs::PermissionsExt as _;
         let id = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-        let directory = File::new(
-            FileId::new(id)?,
-            Domain::new("HomeDomain".to_owned())?,
-            RelativePath::new("Library".to_owned())?,
-            FileFlags::DIRECTORY,
-            Vec::new(),
-        );
-        let repo = MockFileRepository::new(vec![directory]);
-        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
-        let temp_backup = TempDir::new()?;
-        let temp_output = TempDir::new()?;
-        let prefix = temp_backup.child("da");
-        prefix.create_dir_all()?;
-        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
+        for flags in [FileFlags::DIRECTORY, FileFlags::SYMBOLIC_LINK] {
+            let entry = File::new(
+                FileId::new(id)?,
+                Domain::new("HomeDomain".to_owned())?,
+                RelativePath::new("Library/entry".to_owned())?,
+                flags.clone(),
+                Vec::new(),
+            );
+            let repo = MockFileRepository::new(vec![entry]);
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+            let temp_backup = TempDir::new()?;
+            let temp_output = TempDir::new()?;
+            let prefix = temp_backup.child("da");
+            prefix.create_dir_all()?;
+            fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
 
-        let result = ExtractService::new()
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
-            .await;
-        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
+            let result = ExtractService::new()
+                .extract(&repo, temp_backup.path(), temp_output.path(), params)
+                .await;
+            fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
 
-        let result = result?;
-        assert_eq!(result.errors, Vec::new());
-        assert_eq!(result.skipped_count, 1);
+            let result = result?;
+            assert_eq!(result.errors, Vec::new(), "{flags:?}");
+            assert_eq!(result.skipped_count, 1, "{flags:?}");
+        }
         Ok(())
     }
 
