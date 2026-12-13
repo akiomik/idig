@@ -11,7 +11,8 @@ exclude_globs = [
 ]
 
 exclude_re = [
-    # The parts of other files that talk to a connected device
-    "replace DeviceBackup::(run|back_up|transfer) ",
-    "replace (connected_devices|provider_for) ",
+    # The parts of other files that talk to a connected device. Each pattern
+    # names its file, so a function of the same name elsewhere is kept.
+    '^src/infrastructure/device/backup\.rs:\d+:\d+: replace DeviceBackup::(run|back_up|transfer) ',
+    '^src/infrastructure/device/usbmux\.rs:\d+:\d+: replace (connected_devices|provider_for) ',
 ]

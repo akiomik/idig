@@ -52,7 +52,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          # The merge commit and its parents
+          fetch-depth: 2
           persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
@@ -60,12 +61,15 @@ jobs:
         uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-mutants@27.1.0
+      # HEAD is the pull request merged into the base, and HEAD^1 is that
+      # base. Unlike the base branch, both stay the same when the job is
+      # rerun. Git quotes non-ASCII file names unless quotePath is off, and
+      # cargo-mutants cannot read quoted names.
       - name: Mutate the changed code
         run: |
-          git diff "origin/${BASE_REF}...HEAD" > pr.diff
+          git -c core.quotePath=false diff HEAD^1 HEAD -- > pr.diff
           cargo mutants --in-place --in-diff pr.diff
         env:
-          BASE_REF: ${{ github.base_ref }}
           TZ: 'Asia/Tokyo'
       - name: Keep the results
         if: always()
