@@ -5,7 +5,8 @@
 //! in a real directory. A crafted backup could store a symbolic link to
 //! another of your files instead, or make `XX` a link, to have that file
 //! copied into the output (#136). Both are refused. The backup directory
-//! itself may be a link, for example to an external drive.
+//! itself may be a link, for example to an external drive. Links at the
+//! backup's own files, such as `Manifest.db`, are not checked here (#145).
 
 use anyhow::{Context as _, Result, bail};
 use std::fs::{self, Metadata};

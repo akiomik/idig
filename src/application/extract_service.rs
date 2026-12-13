@@ -207,7 +207,8 @@ impl BackupFileSource for UnencryptedBackupFiles {
             .context("The backup holds no data for this file")?;
         // Nothing is at `destination` yet, so on APFS this clones the file
         // instead of copying its data. Either way, it copies an immutable
-        // flag too, which keeps the file from being moved into place (#139).
+        // flag too, which keeps the file from being moved into place (#139),
+        // and the file's permission bits, even world-writable ones (#146).
         fs::copy(&source_path, destination).with_context(|| {
             format!(
                 "Failed to copy file from {} to {}",
