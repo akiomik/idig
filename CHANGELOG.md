@@ -101,6 +101,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   names. A crafted backup could otherwise have one of its own files, such as
   `Manifest.db` or a stored file, replaced
   ([#166](https://github.com/akiomik/idig/pull/166)).
+- A crafted backup can no longer make `search` and `extract` run until they
+  are stopped. A `Files` in Manifest.db that is a view, a virtual table, or
+  a table with a column computed each time it is read is refused. So is an
+  encrypted backup's keybag that asks for far more key derivation
+  iterations than iOS writes: more than 100,000,000 for `DPIC`, or
+  1,000,000 for `ITER`
+  ([#168](https://github.com/akiomik/idig/pull/168)).
 
 ## [0.3.0] - 2026-12-13
 

@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use futures_util::StreamExt as _;
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait as _, EntityTrait as _, FromQueryResult as _,
-    QueryFilter as _, QueryOrder as _, QueryResult, QueryTrait as _, StreamTrait as _,
+    ColumnTrait as _, ConnectionTrait, DbBackend, EntityTrait as _, FromQueryResult as _,
+    QueryFilter as _, QueryOrder as _, QueryResult, QueryTrait as _, Statement, StreamTrait as _,
 };
 use std::pin::pin;
 
@@ -26,6 +26,48 @@ impl FileRepositoryImpl {
     #[inline]
     pub const fn new(db: DatabaseConnection) -> Self {
         Self { db }
+    }
+
+    /// Fails if reading `Files` might never end
+    ///
+    /// A crafted backup can make `Files` a view over a recursive query that
+    /// never ends, so that a search runs until it is stopped (#157). A virtual
+    /// table, or a column computed each time it is read, can take as long.
+    /// Reading the values that a table stores ends, as the file holds only so
+    /// many. A missing `Files` is left for the search to report.
+    async fn ensure_files_ends(connection: &impl ConnectionTrait) -> Result<()> {
+        let kind = connection
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT type FROM pragma_table_list \
+                 WHERE schema = 'main' AND name = 'Files' COLLATE NOCASE",
+            ))
+            .await?;
+        let Some(kind) = kind else {
+            return Ok(());
+        };
+        let kind: String = kind.try_get("", "type")?;
+        if kind != "table" {
+            bail!(
+                "Files in Manifest.db is a {kind} rather than an ordinary table, so reading it \
+                 might never end"
+            );
+        }
+        let computed = connection
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                // 2 marks a generated column that is not stored.
+                "SELECT name FROM pragma_table_xinfo('Files', 'main') WHERE hidden = 2",
+            ))
+            .await?;
+        if let Some(column) = computed {
+            let name: String = column.try_get("", "name")?;
+            bail!(
+                "Files in Manifest.db computes its column {name} each time it is read, so \
+                 reading it might never end"
+            );
+        }
+        Ok(())
     }
 
     fn apply_basic_query(
@@ -95,6 +137,8 @@ impl FileRepositoryImpl {
 impl FileRepository for FileRepositoryImpl {
     #[inline]
     async fn search(&self, query: FileQuery) -> Result<FileListing> {
+        let connection = self.db.get_connection();
+        Self::ensure_files_ends(connection).await?;
         let mut db_query = Entity::find();
 
         // Apply query conditions
@@ -114,7 +158,6 @@ impl FileRepository for FileRepositoryImpl {
         // damaged or crafted backup holds does not hide the others (#122). An
         // error from the query itself, such as a missing table or a damaged
         // page, still fails the search: the rows after it would be missing.
-        let connection = self.db.get_connection();
         let statement = db_query.build(connection.get_database_backend());
         let mut rows = pin!(connection.stream(statement).await?);
         let mut listing = FileListing::default();
@@ -579,6 +622,102 @@ mod tests {
         assert_eq!(results[3].domain().value(), "com.example.app");
         assert_eq!(results[3].relative_path().value(), "Documents/file2.txt");
 
+        Ok(())
+    }
+
+    /// Searches a database that `sql` sets up, giving up after ten seconds
+    /// rather than running until it is stopped
+    async fn search_in(sql: &str) -> Result<Result<FileListing, String>> {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        let db = Database::connect("sqlite::memory:").await?;
+        db.execute_unprepared(sql).await?;
+        let repo = FileRepositoryImpl::new(DatabaseConnection::new_from_connection(db));
+        let search = repo.search(FileQuery::domain_contains("Home"));
+        let result = timeout(Duration::from_secs(10), search).await?;
+        Ok(result.map_err(|error| format!("{error:#}")))
+    }
+
+    /// The columns of Manifest.db's `Files`, as a view selects them from a
+    /// recursive query that never ends
+    const ENDLESS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+         SELECT printf('%040d', i) AS fileID, 'HomeDomain' AS domain, \
+         'notes.txt' AS relativePath, 1 AS flags, x'' AS file FROM n";
+
+    /// A `Files` that reading might never end, as a crafted backup can hold,
+    /// is refused before it is read (#157)
+    #[tokio::test]
+    async fn test_search_refuses_files_that_might_never_end() -> Result<()> {
+        let view = search_in(&format!("CREATE VIEW Files AS {ENDLESS}")).await?;
+        let lowercase = search_in(&format!("CREATE VIEW files AS {ENDLESS}")).await?;
+        let computed = search_in(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
+             relativePath TEXT GENERATED ALWAYS AS (printf('%.*c', 1000, 'x')) VIRTUAL, \
+             flags INTEGER, file BLOB)",
+        )
+        .await?;
+
+        for result in [view, lowercase] {
+            assert_eq!(
+                result.err().as_deref(),
+                Some(
+                    "Files in Manifest.db is a view rather than an ordinary table, so reading \
+                     it might never end"
+                )
+            );
+        }
+        assert_eq!(
+            computed.err().as_deref(),
+            Some(
+                "Files in Manifest.db computes its column relativePath each time it is read, \
+                 so reading it might never end"
+            )
+        );
+        Ok(())
+    }
+
+    /// A virtual table is refused too, as its module decides what reading it
+    /// does (#157)
+    #[tokio::test]
+    async fn test_search_refuses_a_virtual_files_table() -> Result<()> {
+        let virtual_table = search_in(
+            "CREATE VIRTUAL TABLE Files USING fts5(fileID, domain, relativePath, flags, file)",
+        )
+        .await?;
+
+        assert_eq!(
+            virtual_table.err().as_deref(),
+            Some(
+                "Files in Manifest.db is a virtual rather than an ordinary table, so reading it \
+                 might never end"
+            )
+        );
+        Ok(())
+    }
+
+    /// A table whose computed column is stored is only read, and a missing
+    /// `Files` is reported by the search, as before (#157)
+    #[tokio::test]
+    async fn test_search_reads_stored_values_and_reports_a_missing_table() -> Result<()> {
+        let stored = search_in(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
+             relativePath TEXT GENERATED ALWAYS AS ('notes.txt') STORED, flags INTEGER, \
+             file BLOB);
+             INSERT INTO Files (fileID, domain, flags, file)
+             VALUES ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 1, x'');",
+        )
+        .await?;
+        let missing = search_in("CREATE TABLE Other (id INTEGER)").await?;
+
+        let stored = stored.map_err(anyhow::Error::msg)?;
+        assert_eq!(stored.files.len(), 1, "{:?}", stored.failures);
+        let missing = missing.err();
+        assert!(
+            missing
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table: Files")),
+            "{missing:?}"
+        );
         Ok(())
     }
 }
