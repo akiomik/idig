@@ -168,13 +168,14 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// This is best effort, like the collision checks of `device pull`. If the
 /// attributes of `destination` cannot be read, for example because an access
 /// control list denies it, the new file keeps its own permissions. If those
-/// of `partial` cannot be read by its path, they are read through a
-/// descriptor, but only where they may need narrowing.
+/// of `partial` cannot be read by its path, they are read and narrowed
+/// through a descriptor where that is allowed. Where it is not, the new file
+/// keeps its own permissions, as before.
 ///
 /// # Errors
-/// Returns an error if `partial` is not a regular file, if its permissions
-/// need narrowing and that fails (see [`narrow_permissions`]), or if it
-/// cannot be moved
+/// Returns an error if `partial` is not a regular file, if its permissions,
+/// read by its path, need narrowing and that fails (see
+/// [`narrow_permissions`]), or if it cannot be moved
 pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
     let new = fs::symlink_metadata(partial).ok();
     if let Some(new) = &new {
@@ -188,12 +189,17 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
         && earlier.is_file()
     {
         let allowed = earlier.permissions().mode();
-        let fits = new.is_some_and(|new| {
+        let fits = new.as_ref().is_some_and(|new| {
             let mode = new.permissions().mode() & 0o7777;
             mode & allowed == mode
         });
         if !fits {
-            narrow_permissions(partial, allowed)?;
+            match narrow_permissions(partial, allowed) {
+                // Its permissions are unknown, as may be its type, so it is
+                // moved as it is.
+                Err(_) if new.is_none() => {}
+                result => result?,
+            }
         }
     }
     fs::rename(partial, destination)
@@ -1033,37 +1039,72 @@ mod tests {
     }
 
     /// A new file whose attributes cannot be read by its path, for example
-    /// because an access control list denies it, is still narrowed, through a
-    /// descriptor
+    /// because an access control list denies it, is still narrowed through a
+    /// descriptor where that is allowed. Where it is not, it is moved as it
+    /// is, as before.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_move_into_place_narrows_a_file_whose_attributes_are_denied() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::Command;
         let output = TempDir::new()?;
-        let destination = output.path().join("destination");
-        fs::write(&destination, "earlier")?;
-        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-        let partial = output.path().join("partial");
-        fs::write(&partial, "new")?;
-        fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
-        let denied = Command::new("chmod")
-            .args(["+a", "everyone deny readattr"])
-            .arg(&partial)
-            .status()?;
-        anyhow::ensure!(denied.success(), "chmod failed");
-        anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
+        let move_denied = |name: &str, permissions: u32| -> Result<(Result<()>, u32)> {
+            let destination = output.path().join(name);
+            fs::write(&destination, "earlier")?;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+            let partial = output.path().join(format!("{name}.partial"));
+            fs::write(&partial, "new")?;
+            fs::set_permissions(&partial, fs::Permissions::from_mode(permissions))?;
+            let denied = Command::new("chmod")
+                .args(["+a", "everyone deny readattr"])
+                .arg(&partial)
+                .status()?;
+            anyhow::ensure!(denied.success(), "chmod failed");
+            anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
 
-        let result = move_into_place(&partial, &destination);
-        let allowed = Command::new("chmod").arg("-N").arg(&destination).status()?;
-        anyhow::ensure!(allowed.success(), "chmod failed");
+            let result = move_into_place(&partial, &destination);
+            let allowed = Command::new("chmod").arg("-N").arg(&destination).status()?;
+            anyhow::ensure!(allowed.success(), "chmod failed");
+            let mode = fs::metadata(&destination)?.permissions().mode() & 0o777;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+            anyhow::ensure!(fs::read_to_string(&destination)? == "new", "not moved");
+            Ok((result, mode))
+        };
 
-        result?;
-        assert_eq!(fs::read_to_string(&destination)?, "new");
-        assert_eq!(
-            fs::metadata(&destination)?.permissions().mode() & 0o777,
-            0o600
-        );
+        for (name, permissions, expected) in [
+            // Readable, so its attributes can be read through a descriptor.
+            ("readable", 0o644, 0o600),
+            // Only writable, and macOS denies the attributes through a
+            // descriptor that is only open for writing.
+            ("writable", 0o200, 0o200),
+            // Neither readable nor writable, so it cannot be opened.
+            ("closed", 0o000, 0o000),
+        ] {
+            let (result, mode) = move_denied(name, permissions)?;
+            result?;
+            assert_eq!(mode, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    /// `narrow_permissions` opens the file without following a link, so a
+    /// link swapped in after the check of the file's type is refused
+    #[cfg(unix)]
+    #[test]
+    fn test_narrow_permissions_refuses_a_link() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let yours = output.path().join("yours");
+        fs::write(&yours, "yours")?;
+        fs::set_permissions(&yours, fs::Permissions::from_mode(0o644))?;
+        let link = output.path().join("link");
+        symlink(&yours, &link)?;
+
+        let result = narrow_permissions(&link, 0o600);
+
+        assert!(result.is_err());
+        assert_eq!(fs::metadata(&yours)?.permissions().mode() & 0o777, 0o644);
         Ok(())
     }
 
