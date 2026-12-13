@@ -189,8 +189,11 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 /// Finder's backup directory may be such a link, as after its backups were
 /// moved to a volume that is not mounted. Creating the directory it leads to
 /// would make it lead there. Unlike [`resolve_path`], `..` after a name that
-/// does not exist is kept: macOS resolves the link only once that name
-/// exists, and idig creates only resolved paths, so never such a name.
+/// does not exist is kept, since macOS resolves the link only once that name
+/// exists. Creating the output may create that name, as with the output
+/// `Staging` for a link to `Staging/../Backups`. Where the link then leads
+/// into the device's directory, the area check in [`prepare_backup_dir`]
+/// refuses it once the directories are created.
 ///
 /// # Errors
 /// Returns an error if `path` cannot be resolved, or if resolving it follows
@@ -1423,9 +1426,9 @@ mod tests {
         Ok(())
     }
 
-    /// In a link's target, `..` after a name that does not exist is kept: macOS
-    /// resolves the link only once that name exists, which idig never
-    /// creates, as it creates only resolved paths
+    /// In a link's target, `..` after a name that does not exist is kept, as
+    /// macOS resolves the link only once that name exists, so a backup next
+    /// to where it would lead goes ahead
     #[cfg(unix)]
     #[test]
     fn test_ensure_outside_keeps_parent_directories_in_finder_links() -> anyhow::Result<()> {
