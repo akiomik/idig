@@ -74,7 +74,8 @@ impl ExtractService {
             .await
             .context("Failed to search for files")?;
         // Rows that hold no valid file are reported, and the other files
-        // still extracted (#122).
+        // still extracted (#122). Like other paths, the path is printed as
+        // stored (#147).
         let errors = failures
             .into_iter()
             .map(|failure| ExtractError {
