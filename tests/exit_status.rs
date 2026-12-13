@@ -166,10 +166,15 @@ fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
         stderr.starts_with("Warning: could not read the backup in "),
         "{stderr}"
     );
-    assert_eq!(stderr.matches("Warning:").count(), 1, "{stderr}");
+    let warnings = stderr.lines().filter(|line| line.starts_with("Warning: "));
+    assert_eq!(warnings.count(), 1, "{stderr}");
     assert!(stderr.contains("00008140-001234567890801E"), "{stderr}");
     assert!(!stderr.contains("00008140-00123456789A801E"), "{stderr}");
-    assert!(stderr.contains("panics on"), "{stderr}");
+    // The message of `time`, which panics for `plist`
+    assert!(
+        stderr.contains("panics on (local datetime out of valid range)"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("panicked"), "{stderr}");
     Ok(())
 }
