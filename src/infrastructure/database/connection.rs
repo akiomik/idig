@@ -1,12 +1,17 @@
+use crate::application::stored_files::open_backup_file;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sea_orm::sqlx::{Error, query};
 use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read as _};
 use std::path::{self, Path, PathBuf};
 
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// The files that `SQLite` keeps beside a database, by suffix: a rollback
+/// journal, a write-ahead log, and the log's shared-memory index
+const FILES_BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 /// `SQLite`'s extended result code `SQLITE_READONLY_ROLLBACK`, as sqlx reports it
 const SQLITE_READONLY_ROLLBACK: &str = "776";
@@ -33,9 +38,27 @@ impl DatabaseConnection {
                 path.display()
             )))
         })?;
-        // An empty file holds no backup's file list, and SQLite would delete a
-        // write-ahead log beside it on the first read, even read-only.
-        if fs::metadata(&file_name).is_ok_and(|metadata| metadata.len() == 0) {
+        // Finder stores a regular file here, and only regular files beside
+        // it. SQLite would follow a link here, and read the journal beside
+        // its target (#145). It would wait for a writer to open a pipe here
+        // or at the journal. It does not open a link beside the database,
+        // but depending on the file and what the link leads to, it takes the
+        // link for a journal that holds a change, ignores it, or fails with
+        // "unable to open database file". An empty file holds no backup's
+        // file list, and SQLite would delete a write-ahead log beside it on
+        // the first read, even read-only. If nothing is here, SQLite reports
+        // it.
+        let check = |candidate: &Path| {
+            open_backup_file(candidate)
+                .map_err(|error| DbErr::Conn(RuntimeErr::Internal(format!("{error:#}"))))
+        };
+        let file = check(&file_name)?;
+        for suffix in FILES_BESIDE {
+            let mut beside = file_name.clone().into_os_string();
+            beside.push(suffix);
+            check(Path::new(&beside))?;
+        }
+        if file.is_some_and(|file| file.metadata().is_ok_and(|metadata| metadata.len() == 0)) {
             return Err(DbErr::Conn(RuntimeErr::Internal(format!(
                 "{} is empty",
                 file_name.display()
@@ -74,18 +97,16 @@ impl DatabaseConnection {
     ///
     /// An encrypted backup's `Manifest.db` is such a file, while a decrypted
     /// one starts with the header. Anything that cannot be checked, such as a
-    /// missing, short, or non-regular file, gives `false`, so that opening the
-    /// database reports the actual problem. Non-regular files are not opened,
-    /// because opening a pipe can block.
+    /// missing, short, or non-regular file, or a symbolic link, gives
+    /// `false`, so that opening the database reports the actual problem.
     #[must_use]
     #[inline]
     pub fn has_non_sqlite_header(path: &Path) -> bool {
-        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        let Ok(Some(mut file)) = open_backup_file(path) else {
             return false;
-        }
+        };
         let mut header = [0_u8; 16];
-        File::open(path)
-            .and_then(|mut file| file.read_exact(&mut header))
+        file.read_exact(&mut header)
             .is_ok_and(|()| &header != SQLITE_HEADER)
     }
 
@@ -142,6 +163,7 @@ fn read_error(file_name: &Path, error: Error) -> DbErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::stored_files::tests::without_blocking;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
@@ -394,14 +416,90 @@ mod tests {
         Ok(())
     }
 
-    /// `SQLite` looks for the journal of a linked database beside the file the
-    /// link leads to, so that is the journal the error names
+    /// A backup folder may be a link, for example to an external drive.
+    /// `SQLite` looks for the journal beside the file that links lead to, so
+    /// that is the journal the error names.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_open_names_the_journal_beside_a_linked_database() -> anyhow::Result<()> {
+    async fn test_open_names_the_journal_in_a_linked_backup_folder() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
         let target = TempDir::new()?;
         write_interrupted_change(target.path()).await?;
+        let links = TempDir::new()?;
+        let backup = links.path().join("backup");
+        symlink(target.path(), &backup)?;
+
+        let result = DatabaseConnection::open(&backup.join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
+        assert!(error.contains(&journal.display().to_string()), "{error}");
+        Ok(())
+    }
+
+    /// `SQLite` also opens the files beside the database, and would wait for
+    /// a writer to open a pipe at the journal. Finder stores only regular
+    /// files there, so a pipe or a link is refused before `SQLite` opens
+    /// anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_refuses_what_finder_does_not_store_beside_the_database() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        use tokio::runtime::Builder;
+        let elsewhere = TempDir::new()?;
+        let elsewhere_file = elsewhere.child("file");
+        elsewhere_file.write_str("data")?;
+        for (suffix, pipe) in [("-journal", true), ("-wal", false), ("-shm", false)] {
+            let dir = TempDir::new()?;
+            let database = dir.path().join("Manifest.db");
+            let mut writer = connect_writer(&database).await?;
+            raw_sql("CREATE TABLE marker (value TEXT)")
+                .execute(&mut writer)
+                .await?;
+            writer.close().await?;
+            let beside = dir.path().join(format!("Manifest.db{suffix}"));
+            if pipe {
+                assert!(Command::new("mkfifo").arg(&beside).status()?.success());
+            } else {
+                symlink(elsewhere_file.path(), &beside)?;
+            }
+
+            // Opening a pipe without a writer would block forever, and with
+            // it the runtime that runs the test.
+            let error = without_blocking(move || -> anyhow::Result<String> {
+                let runtime = Builder::new_current_thread().enable_all().build()?;
+                Ok(runtime
+                    .block_on(DatabaseConnection::open(&database))
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default())
+            })??;
+
+            let expected = if pipe {
+                "is not a regular file"
+            } else {
+                "is a symbolic link"
+            };
+            assert!(error.contains(expected), "{suffix}: {error}");
+        }
+        elsewhere_file.assert("data");
+        Ok(())
+    }
+
+    /// A crafted backup could store a link to another database of yours at
+    /// `Manifest.db`. It is refused before `SQLite` opens it, which would also
+    /// read the journal beside the link's target (#145).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_refuses_a_linked_database() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let target = TempDir::new()?;
+        write_interrupted_change(target.path()).await?;
+        let before = snapshot(target.path())?;
         let backup = TempDir::new()?;
         symlink(
             target.path().join("Manifest.db"),
@@ -414,8 +512,8 @@ mod tests {
             .err()
             .map(|error| error.to_string())
             .unwrap_or_default();
-        let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
-        assert!(error.contains(&journal.display().to_string()), "{error}");
+        assert!(error.contains("is a symbolic link"), "{error}");
+        assert_eq!(snapshot(target.path())?, before);
         Ok(())
     }
 
@@ -567,15 +665,34 @@ mod tests {
         Ok(())
     }
 
+    /// A link is not followed, even to a file that is not `SQLite`, so that
+    /// opening the database reports the link
     #[cfg(unix)]
     #[test]
-    fn test_has_non_sqlite_header_does_not_open_pipes() -> anyhow::Result<()> {
+    fn test_has_non_sqlite_header_does_not_follow_links() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new()?;
+        let encrypted = dir.child("encrypted.db");
+        encrypted.write_binary(&[0x17; 17])?;
+        let link = dir.path().join("link.db");
+        symlink(encrypted.path(), &link)?;
+
+        assert!(DatabaseConnection::has_non_sqlite_header(encrypted.path()));
+        assert!(!DatabaseConnection::has_non_sqlite_header(&link));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_has_non_sqlite_header_does_not_block_on_pipes() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         let pipe = dir.path().join("pipe.db");
         assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
 
         // Opening a pipe without a writer would block forever.
-        assert!(!DatabaseConnection::has_non_sqlite_header(&pipe));
+        assert!(!without_blocking(move || {
+            DatabaseConnection::has_non_sqlite_header(&pipe)
+        })?);
         Ok(())
     }
 }

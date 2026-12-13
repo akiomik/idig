@@ -1,7 +1,7 @@
+use crate::application::stored_files::open_backup_file;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
-use std::fs::{self, File};
-use std::io::{BufReader, ErrorKind};
+use std::io::BufReader;
 use std::path::Path;
 
 /// Represents the parts of a backup's `Manifest.plist` that idig uses
@@ -19,24 +19,14 @@ impl BackupManifest {
     /// backup has none
     ///
     /// # Errors
-    /// Returns an error if `Manifest.plist` cannot be opened for a reason other
-    /// than not existing, is not a regular file, or cannot be read or parsed.
-    /// Non-regular files are not opened, because opening a pipe can block.
+    /// Returns an error if `Manifest.plist` is a symbolic link or not a
+    /// regular file, or cannot be opened, read or parsed
     #[inline]
     pub fn load(backup_dir: &Path) -> Result<Option<Self>> {
         let path = backup_dir.join("Manifest.plist");
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to open {}", path.display()));
-            }
+        let Some(file) = open_backup_file(&path)? else {
+            return Ok(None);
         };
-        if !metadata.is_file() {
-            return Err(anyhow::anyhow!("{} is not a regular file", path.display()));
-        }
-        let file =
-            File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
         let manifest = plist::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", path.display()))?;
         Ok(Some(manifest))
@@ -46,6 +36,8 @@ impl BackupManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::application::stored_files::tests::without_blocking;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use pretty_assertions::assert_eq;
@@ -127,13 +119,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_load_does_not_open_pipes() -> Result<()> {
+    fn test_load_does_not_block_on_pipes() -> Result<()> {
         let dir = TempDir::new()?;
         let pipe = dir.path().join("Manifest.plist");
         assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
 
         // Opening a pipe without a writer would block forever.
-        assert!(BackupManifest::load(dir.path()).is_err());
+        let backup_dir = dir.path().to_path_buf();
+        assert!(without_blocking(
+            move || BackupManifest::load(&backup_dir).is_err()
+        )?);
+        Ok(())
+    }
+
+    /// A crafted backup could store a link to another of your files at
+    /// `Manifest.plist`. It is refused, not read (#145).
+    #[cfg(unix)]
+    #[test]
+    fn test_load_refuses_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new()?;
+        dir.child("elsewhere.plist")
+            .write_str(&manifest_plist("<key>IsEncrypted</key><true/>"))?;
+        let backup = dir.child("backup");
+        backup.create_dir_all()?;
+        symlink(
+            dir.path().join("elsewhere.plist"),
+            backup.path().join("Manifest.plist"),
+        )?;
+
+        let message = BackupManifest::load(backup.path())
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
 

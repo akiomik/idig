@@ -26,6 +26,7 @@ use libc::c_int;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize as _;
 use std::env;
+use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -208,14 +209,20 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
-    if !manifest_path
-        .try_exists()
-        .with_context(|| format!("Failed to check {}", manifest_path.display()))?
-    {
-        return Err(anyhow::anyhow!(
-            "Manifest.db not found in backup directory: {}",
-            backup_path.display()
-        ));
+    // A link there is not followed, so a broken one is not missing: opening
+    // the database refuses it (#145).
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(anyhow::anyhow!(
+                "Manifest.db not found in backup directory: {}",
+                backup_path.display()
+            ));
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to check {}", manifest_path.display()));
+        }
     }
 
     // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
