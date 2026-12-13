@@ -12,9 +12,10 @@ use assert_fs::prelude::*;
 use rustix::fs::{OFlags, fcntl_setfl};
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
 use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+use std::fs::read_to_string;
 use std::io::{self, ErrorKind, PipeWriter, Write as _};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 /// Returns the writing end of a pipe whose reader has gone, so that writing
 /// to it fails with EPIPE, as when `head` has read the lines it wants
@@ -54,22 +55,128 @@ fn test_error_exits_with_1_when_stderr_is_closed() -> io::Result<()> {
     Ok(())
 }
 
-/// Creates an unencrypted backup in `dir` whose Manifest.db lists one file
-async fn create_backup(dir: &Path) -> Result<()> {
+/// The file ID of `notes.txt` in `HomeDomain`
+const NOTES_ID: &str = "da4b9237bacccdf19c0760cab7aec4a8359010b0";
+
+/// Creates an unencrypted backup in `dir` whose Manifest.db lists `rows`, as
+/// SQL values of `(fileID, domain, relativePath, flags, file)`
+async fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
     let mut db = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(dir.join("Manifest.db"))
             .create_if_missing(true),
     )
     .await?;
-    db.execute(raw_sql(
+    db.execute(raw_sql(&format!(
         "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
          flags INTEGER, file BLOB);
-         INSERT INTO Files VALUES \
-         ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'notes.txt', 1, x'');",
-    ))
+         INSERT INTO Files VALUES {rows};"
+    )))
     .await?;
     db.close().await?;
+    Ok(())
+}
+
+/// Creates an unencrypted backup in `dir` whose Manifest.db lists one file,
+/// `notes.txt`, without its data
+async fn create_backup(dir: &Path) -> Result<()> {
+    create_backup_listing(
+        dir,
+        &format!("('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x'')"),
+    )
+    .await
+}
+
+/// Runs `idig extract` on all of `backup`'s files in `HomeDomain`, into
+/// `output`
+///
+/// Without backtraces, which CI turns on, the error is all of stderr.
+fn extract_home_domain(backup: &Path, output: &Path) -> io::Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_idig"))
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .arg("extract")
+        .arg("--backup-dir")
+        .arg(backup)
+        .arg("--output")
+        .arg(output)
+        .args(["--domain-exact", "HomeDomain"])
+        .output()
+}
+
+/// Returns the count in the row `name` of the table of counts that `extract`
+/// shows
+fn count<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let cells: Vec<&str> = line
+            .split('│')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        match cells.as_slice() {
+            [row, count] if *row == name => Some(*count),
+            _ => None,
+        }
+    })
+}
+
+/// `extract` extracts the files it can, shows the ones it could not, and
+/// then exits with 1, so that a script can tell that the extraction is
+/// incomplete (#151)
+#[tokio::test]
+async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
+    let backup = TempDir::new()?;
+    let escaping = "0000000000000000000000000000000000000000";
+    create_backup_listing(
+        backup.path(),
+        &format!(
+            "('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x''), \
+             ('{escaping}', 'HomeDomain', '../escaping.txt', 1, x'')"
+        ),
+    )
+    .await?;
+    backup
+        .child(&NOTES_ID[..2])
+        .child(NOTES_ID)
+        .write_str("notes")?;
+    backup
+        .child(&escaping[..2])
+        .child(escaping)
+        .write_str("escaping")?;
+    let output = TempDir::new()?;
+
+    let result = extract_home_domain(backup.path(), output.path())?;
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "notes");
+    assert_eq!(count(&stdout, "Extracted"), Some("1"), "{stdout}");
+    assert_eq!(count(&stdout, "Errors"), Some("1"), "{stdout}");
+    assert!(stdout.contains("../escaping.txt"), "{stdout}");
+    assert_eq!(
+        stderr,
+        "Error: 1 file(s) could not be extracted; see the errors above\n"
+    );
+    Ok(())
+}
+
+/// Files that the backup holds no data for, such as directories, are skipped
+/// and do not fail the extraction (#151)
+#[tokio::test]
+async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
+    let backup = TempDir::new()?;
+    create_backup(backup.path()).await?;
+    let output = TempDir::new()?;
+
+    let result = extract_home_domain(backup.path(), output.path())?;
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(count(&stdout, "Skipped"), Some("1"), "{stdout}");
+    assert_eq!(count(&stdout, "Errors"), Some("0"), "{stdout}");
+    assert_eq!(stderr, "");
     Ok(())
 }
 
