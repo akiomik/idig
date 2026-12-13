@@ -1427,8 +1427,9 @@ mod tests {
     }
 
     /// In a link's target, `..` after a name that does not exist is kept, as
-    /// macOS resolves the link only once that name exists, so a backup next
-    /// to where it would lead goes ahead
+    /// macOS resolves the link only once that name exists. Until then, the
+    /// link leads nowhere, so a backup into the directory that it would lead
+    /// to goes ahead.
     #[cfg(unix)]
     #[test]
     fn test_ensure_outside_keeps_parent_directories_in_finder_links() -> anyhow::Result<()> {
