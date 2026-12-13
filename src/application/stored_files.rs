@@ -64,11 +64,17 @@ pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        // `O_NOFOLLOW` refuses a link with `ELOOP`.
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => bail!(
-            "{} is a symbolic link, which a backup made by Finder never holds",
-            path.display()
-        ),
+        // `O_NOFOLLOW` refuses a link with `ELOOP`, which a loop in the
+        // directories leading to `path` also gives.
+        Err(error)
+            if error.raw_os_error() == Some(libc::ELOOP)
+                && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) =>
+        {
+            bail!(
+                "{} is a symbolic link, which a backup made by Finder never holds",
+                path.display()
+            )
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to open {}", path.display()));
         }
@@ -322,6 +328,21 @@ pub mod tests {
             let message = error_of(open_backup_file(&backup.path().join(name)));
             assert!(message.contains("is a symbolic link"), "{name}: {message}");
         }
+        Ok(())
+    }
+
+    /// A loop in the directories leading to a backup's file is not taken for
+    /// a link at the file itself, though both fail with `ELOOP`
+    #[test]
+    fn test_reports_a_loop_above_a_backup_file_as_it_is() -> Result<()> {
+        let temp = TempDir::new()?;
+        let looping = temp.path().join("loop");
+        symlink(&looping, &looping)?;
+
+        let message = error_of(open_backup_file(&looping.join("Manifest.plist")));
+
+        assert!(message.starts_with("Failed to open"), "{message}");
+        assert!(!message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
 

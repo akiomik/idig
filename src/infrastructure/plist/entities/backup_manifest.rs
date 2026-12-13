@@ -119,7 +119,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_load_does_not_open_pipes() -> Result<()> {
+    fn test_load_does_not_block_on_pipes() -> Result<()> {
         let dir = TempDir::new()?;
         let pipe = dir.path().join("Manifest.plist");
         assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
