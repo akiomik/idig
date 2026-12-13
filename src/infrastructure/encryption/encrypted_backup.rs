@@ -20,6 +20,7 @@ use super::keybag::{Keybag, UnlockedKeybag};
 use crate::application::stored_files::{open_backup_file, stored_file};
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
+use crate::infrastructure::plist::bounded;
 
 /// Attempts at finding an unused name for the decrypted Manifest.db
 const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
@@ -62,7 +63,7 @@ impl EncryptedBackup {
         let manifest_path = backup_dir.join("Manifest.plist");
         let file = open_backup_file(&manifest_path)?
             .with_context(|| format!("{} does not exist", manifest_path.display()))?;
-        let manifest = Value::from_reader(BufReader::new(file))
+        let manifest: Value = bounded::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
         let manifest = manifest
             .as_dictionary()
@@ -689,6 +690,19 @@ mod tests {
             .context("unlocked")?;
 
         assert_eq!(error.to_string(), "The backup password is incorrect");
+        Ok(())
+    }
+
+    /// A Manifest.plist that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_unlock_refuses_a_manifest_that_expands() -> Result<()> {
+        use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
+        let temp = assert_fs::TempDir::new()?;
+        write(temp.path().join("Manifest.plist"), expanding(20)?)?;
+
+        let error = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD)).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 

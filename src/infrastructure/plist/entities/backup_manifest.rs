@@ -1,4 +1,5 @@
 use crate::application::stored_files::open_backup_file;
+use crate::infrastructure::plist::bounded;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use std::io::BufReader;
@@ -27,7 +28,7 @@ impl BackupManifest {
         let Some(file) = open_backup_file(&path)? else {
             return Ok(None);
         };
-        let manifest = plist::from_reader(BufReader::new(file))
+        let manifest = bounded::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", path.display()))?;
         Ok(Some(manifest))
     }
@@ -162,6 +163,19 @@ mod tests {
         dir.child("Manifest.plist").write_str("not a plist")?;
 
         assert!(BackupManifest::load(dir.path()).is_err());
+        Ok(())
+    }
+
+    /// A property list that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_load_refuses_a_list_that_expands() -> Result<()> {
+        use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
+        let dir = TempDir::new()?;
+        dir.child("Manifest.plist").write_binary(&expanding(20)?)?;
+
+        let error = BackupManifest::load(dir.path()).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 }

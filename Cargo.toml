@@ -22,7 +22,10 @@ dirs = "7.0"
 futures-util = { version = "0.3.31", default-features = false }
 idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "house_arrest", "mobilebackup2"] }
 libc = "0.2"
-plist = "1.10.3"
+# The stream reader and `Deserializer` let idig limit how far a crafted
+# property list expands (#170). They are behind this feature, which may break
+# in a minor version, so the version is pinned to 1.10.x as plist's docs ask.
+plist = { version = "~1.10.3", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ring = "0.17"
 rpassword = "7"
 rustix = { version = "1.1", features = ["fs", "time"] }
