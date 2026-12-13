@@ -443,9 +443,12 @@ mod tests {
         // Each signal starts ignored in one child and not in another. Each
         // handled signal stops a child, which then exits with its status.
         for (ignored, stop, status) in [
+            // As under `nohup`
             ("SIGHUP", libc::SIGINT, 130),
             ("SIGHUP", libc::SIGTERM, 143),
             ("SIGHUP", libc::SIGQUIT, 131),
+            // As a background job
+            ("SIGINT SIGQUIT", libc::SIGTERM, 143),
             ("SIGINT SIGTERM SIGQUIT", libc::SIGHUP, 129),
         ] {
             let output = process::Command::new(env::current_exe()?)
@@ -505,18 +508,29 @@ mod tests {
 
         // Then the handlers are registered: only the signals that were not
         // ignored get one (#119). Handlers cannot be removed again, so each
-        // child checks one start. Under `nohup`, only SIGHUP is ignored.
-        let (ignored, handled) = if start_ignored == "SIGHUP" {
-            (
-                vec![libc::SIGHUP],
-                vec![libc::SIGTERM, libc::SIGINT, libc::SIGQUIT],
-            )
-        } else {
-            (
-                vec![libc::SIGINT, libc::SIGTERM, libc::SIGQUIT],
-                vec![libc::SIGHUP],
-            )
-        };
+        // child checks one start.
+        let names = [
+            ("SIGINT", libc::SIGINT),
+            ("SIGTERM", libc::SIGTERM),
+            ("SIGHUP", libc::SIGHUP),
+            ("SIGQUIT", libc::SIGQUIT),
+        ];
+        let ignored = start_ignored
+            .to_str()
+            .context("The ignored signals are not UTF-8")?
+            .split_whitespace()
+            .map(|name| {
+                names
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|&(_, number)| number)
+                    .with_context(|| format!("Unknown signal {name}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let handled: Vec<c_int> = all
+            .into_iter()
+            .filter(|number| !ignored.contains(number))
+            .collect();
         for number in all {
             set_disposition(number, libc::SIG_DFL);
         }
@@ -537,6 +551,9 @@ mod tests {
                     assert!(is_ignored(number)?, "signal {number} is no longer ignored");
                 }
                 assert!(handled.contains(&stop), "signal {stop} is not handled");
+                // The handlers' tasks run meanwhile, and must wait for a
+                // signal rather than exit.
+                time::sleep(Duration::from_millis(50)).await;
                 println!("{CHECKED}");
 
                 // The handler exits with the signal's status, which the parent
@@ -574,14 +591,15 @@ mod tests {
     /// to ensure.
     #[test]
     fn test_take_password_wipes_the_original() {
+        // Spaces are part of the password, so they are kept.
         let mut typed = Typed {
-            text: "correct horse".to_owned(),
+            text: " correct horse ".to_owned(),
             wiped: false,
         };
 
         let password = take_password(&mut typed);
 
-        assert_eq!(password.expose_secret(), "correct horse");
+        assert_eq!(password.expose_secret(), " correct horse ");
         assert!(typed.wiped);
         assert!(typed.text.is_empty());
 
