@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
 use super::sync_lock::SyncLock;
+use crate::application::output_dir::{discard_partial, unused_partial_path};
 use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 use crate::infrastructure::plist::bounded;
@@ -625,7 +626,12 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 /// Every destination is checked against `area` before it is written, because
 /// an existing entry inside `dst` may be a link. Backups hold only regular
 /// files and directories, so other kinds of entries are not copied.
-async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> io::Result<()> {
+///
+/// A file is copied to a new file next to its destination, which is then
+/// renamed over it. So an existing file there is replaced rather than
+/// written into: a hard link to it keeps what it held (#134), and a file
+/// copied onto itself keeps its content.
+async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
         area.ensure_changeable(&to)?;
@@ -637,11 +643,24 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> io::Result<()> 
                 pending.push((entry.path(), to.join(entry.file_name())));
             }
         } else if file_type.is_file() {
+            // Created next to `to`, so the check above covers the way to it.
+            let partial = unused_partial_path(&to)?;
             #[expect(
                 clippy::disallowed_methods,
-                reason = "Only partly guarded. `from` is checked to be a regular file above, but opened again by its path, and reads are not confined yet (#126). `to` is checked against the area above, but written by its path, so a process racing the backup could swap a link in between. The copy writes into an existing file, so through a hard link (#134)"
+                reason = "Only partly guarded. `from` is checked to be a regular file above, but opened again by its path, and reads are not confined yet (#126). `partial` was unused just above, but is written by its path, so a process racing the backup could put a link there in between"
             )]
-            fs::copy(&from, &to).await?;
+            let copied = fs::copy(&from, &partial).await;
+            let moved = match copied {
+                Ok(_) => fs::rename(&partial, &to).await.with_context(|| {
+                    format!("Failed to move {} to {}", partial.display(), to.display())
+                }),
+                Err(error) => {
+                    Err(error).with_context(|| format!("Failed to copy {}", from.display()))
+                }
+            };
+            // A failed copy may have created `partial`. Nothing else was at its
+            // name, short of a race as above, so it is removed either way.
+            moved.map_err(|error| discard_partial(&partial, error))?;
         }
     }
     Ok(())
@@ -1164,7 +1183,7 @@ where
         Box::pin(async move {
             copy_tree(src, dst, &self.area)
                 .await
-                .map_err(|error| IdeviceError::InternalError(error.to_string()))
+                .map_err(|error| IdeviceError::InternalError(format!("{error:#}")))
         })
     }
 
@@ -1211,8 +1230,8 @@ mod tests {
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
     use std::fs::{
-        create_dir_all, metadata, read_dir, read_to_string, remove_file, set_permissions,
-        symlink_metadata, write,
+        create_dir_all, hard_link, metadata, read_dir, read_to_string, remove_file,
+        set_permissions, symlink_metadata, write,
     };
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -1785,6 +1804,67 @@ mod tests {
         assert_eq!(read_to_string(dst.join("a.txt"))?, "a");
         assert_eq!(read_to_string(dst.join("nested/deeper/b.txt"))?, "b");
         assert_eq!(read_to_string(temp.path().join("c.txt"))?, "a");
+        Ok(())
+    }
+
+    /// A copy onto an existing file replaces it rather than writing into it,
+    /// so a hard link to it keeps what it held (#134)
+    #[tokio::test]
+    async fn test_delegate_copy_replaces_hard_linked_files() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("src"))?;
+        write(dir.join("src/file"), "new")?;
+        create_dir_all(dir.join("dst"))?;
+        write(dir.join("dst/file"), "earlier")?;
+        write(dir.join("single"), "earlier")?;
+        // As in a snapshot of the backup made with `cp -al`
+        let snapshot = temp.path().join("snapshot");
+        create_dir_all(&snapshot)?;
+        hard_link(dir.join("dst/file"), snapshot.join("file"))?;
+        hard_link(dir.join("single"), snapshot.join("single"))?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+        delegate.copy(&dir.join("src"), &dir.join("dst")).await?;
+        delegate
+            .copy(&dir.join("src/file"), &dir.join("single"))
+            .await?;
+
+        assert_eq!(read_to_string(dir.join("dst/file"))?, "new");
+        assert_eq!(read_to_string(dir.join("single"))?, "new");
+        assert_eq!(read_to_string(snapshot.join("file"))?, "earlier");
+        assert_eq!(read_to_string(snapshot.join("single"))?, "earlier");
+        Ok(())
+    }
+
+    /// A file copied onto itself keeps its content, and a failed copy leaves
+    /// no temporary file behind
+    #[tokio::test]
+    async fn test_delegate_copy_leaves_no_temporary_file() -> anyhow::Result<()> {
+        let names = |dir: &Path| -> anyhow::Result<Vec<String>> {
+            let mut names = read_dir(dir)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(dir.join("taken/inside"))?;
+        write(dir.join("file"), "data")?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+        delegate.copy(&dir.join("file"), &dir.join("file")).await?;
+
+        assert_eq!(read_to_string(dir.join("file"))?, "data");
+        assert_eq!(names(&dir)?, ["file", "taken"]);
+
+        // A directory cannot be replaced by a file, so the copy fails.
+        let result = delegate.copy(&dir.join("file"), &dir.join("taken")).await;
+
+        assert!(result.is_err());
+        assert_eq!(names(&dir)?, ["file", "taken"]);
+        assert_eq!(names(&dir.join("taken"))?, ["inside"]);
         Ok(())
     }
 
