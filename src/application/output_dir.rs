@@ -170,7 +170,8 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// control list denies it, the new file keeps its own permissions. If those
 /// of `partial` cannot be read by its path, they are read and narrowed
 /// through a descriptor where that is allowed. Where it is not, the new file
-/// keeps its own permissions, as before.
+/// keeps its own permissions, as before, but a link or anything else that is
+/// not a regular file is still refused.
 ///
 /// # Errors
 /// Returns an error if `partial` is not a regular file, if its permissions,
@@ -194,12 +195,16 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
             mode & allowed == mode
         });
         if !fits {
-            match narrow_permissions(partial, allowed) {
-                // Its permissions are unknown, as may be its type, so it is
-                // moved as it is.
-                Err(_) if new.is_none() => {}
-                result => result?,
-            }
+            let narrowed = narrow_permissions(partial, allowed)?;
+            // Where its mode was read by path and needs narrowing, it is not
+            // moved, rather than replace a private file with one that others
+            // can read. Where it is unknown, it is moved as it is, as before.
+            anyhow::ensure!(
+                narrowed || new.is_none(),
+                "Failed to narrow the permissions of {}: it can be opened neither for \
+                 reading nor for writing (#187)",
+                partial.display()
+            );
         }
     }
     fs::rename(partial, destination)
@@ -211,25 +216,33 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
 /// The mode is read again and set through one descriptor, opened without
 /// following a link. Where another account can write to the output
 /// directory, it may swap `partial` between the steps, but whatever is there
-/// then only loses bits, and a link is refused (#183). It is called only when
-/// the mode needs narrowing, so a file that its owner cannot open, as with a
-/// umask that leaves the owner no access, is still moved when it needs none.
+/// then only loses bits, and a link is refused (#183).
+///
+/// Returns `false`, changing nothing, if the attributes cannot be read
+/// through a descriptor: the file can be opened neither for reading nor for
+/// writing, as with a umask that leaves its owner no access, or an access
+/// control list denies them. Narrowing through the descriptor that wrote the
+/// file would avoid this (#187).
 ///
 /// # Errors
 /// Returns an error if `partial` is a link or not a regular file, or if it
-/// can be opened neither for reading nor for writing. Moving it into place
-/// regardless could leave a file with wider permissions than the one it
-/// replaces.
-fn narrow_permissions(partial: &Path, allowed: u32) -> Result<()> {
-    let file = open_without_following(partial).with_context(|| {
-        format!(
-            "Failed to open {} to set its permissions",
-            partial.display()
-        )
-    })?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("Failed to read the attributes of {}", partial.display()))?;
+/// cannot be opened or its permissions set for another reason
+fn narrow_permissions(partial: &Path, allowed: u32) -> Result<bool> {
+    let file = match open_without_following(partial) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to open {} to set its permissions",
+                    partial.display()
+                )
+            });
+        }
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Ok(false);
+    };
     anyhow::ensure!(
         metadata.is_file(),
         "{} is no longer a regular file",
@@ -241,7 +254,7 @@ fn narrow_permissions(partial: &Path, allowed: u32) -> Result<()> {
         file.set_permissions(fs::Permissions::from_mode(narrowed))
             .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Opens the file at `path` without following a link, for reading, or for
@@ -1084,6 +1097,43 @@ mod tests {
             result?;
             assert_eq!(mode, expected, "{name}");
         }
+        Ok(())
+    }
+
+    /// A link whose own attributes cannot be read is not taken for a file
+    /// whose permissions are unknown: opening it refuses it, and the move
+    /// fails
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_move_into_place_refuses_a_link_whose_attributes_are_denied() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        let output = TempDir::new()?;
+        let yours = output.path().join("yours");
+        fs::write(&yours, "yours")?;
+        let destination = output.path().join("destination");
+        fs::write(&destination, "earlier")?;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+        let partial = output.path().join("partial");
+        symlink(&yours, &partial)?;
+        let denied = Command::new("chmod")
+            .args(["-h", "+a", "everyone deny readattr"])
+            .arg(&partial)
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
+
+        let result = move_into_place(&partial, &destination);
+        let allowed = Command::new("chmod")
+            .args(["-h", "-N"])
+            .arg(&partial)
+            .status()?;
+        anyhow::ensure!(allowed.success(), "chmod failed");
+
+        assert!(result.is_err());
+        assert!(fs::symlink_metadata(&destination)?.is_file());
+        assert_eq!(fs::read_to_string(&destination)?, "earlier");
         Ok(())
     }
 
