@@ -19,6 +19,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `%`, instead of failing with a connection error
   ([#121](https://github.com/akiomik/idig/pull/121)).
 
+### Security
+
+- `extract` refuses paths from the backup's file list that contain `..`, which
+  a crafted backup could use to write outside the output directory
+  ([#120](https://github.com/akiomik/idig/pull/120)).
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
