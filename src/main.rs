@@ -388,8 +388,69 @@ fn read_password() -> Result<SecretString> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::slice;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use tokio::runtime;
+
+    /// The allocator of this test binary, which checks the buffer in
+    /// [`WATCHED`] when it is freed
+    #[global_allocator]
+    static ALLOCATOR: WatchingAllocator = WatchingAllocator;
+
+    /// The address of the buffer to check when it is freed, or 0
+    static WATCHED: AtomicUsize = AtomicUsize::new(0);
+    /// How many bytes at its start to check, all initialized before it was
+    /// watched
+    static WATCHED_LENGTH: AtomicUsize = AtomicUsize::new(0);
+    /// What the check found: [`NOT_FREED`], [`FREED_ZEROED`] or
+    /// [`FREED_WITH_DATA`]
+    static WATCHED_STATE: AtomicU8 = AtomicU8::new(NOT_FREED);
+    const NOT_FREED: u8 = 0;
+    const FREED_ZEROED: u8 = 1;
+    const FREED_WITH_DATA: u8 = 2;
+
+    /// Forwards to the system allocator. When the watched buffer is freed, it
+    /// records whether its first bytes were all zero, and stops watching,
+    /// since its address may be reused.
+    ///
+    /// This observes a buffer only while it is still allocated, so it stays
+    /// sound whatever the code under test does with it, unlike reading it
+    /// through a pointer kept from before.
+    struct WatchingAllocator;
+
+    // SAFETY: every call is forwarded to `System` with the caller's arguments.
+    // The check only reads the buffer being freed, before it is freed, and
+    // allocates nothing.
+    unsafe impl GlobalAlloc for WatchingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's guarantees for `alloc` hold for `System`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let address = ptr.addr();
+            if address != 0
+                && WATCHED
+                    .compare_exchange(address, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let length = WATCHED_LENGTH.load(Ordering::SeqCst).min(layout.size());
+                // SAFETY: `ptr` is still allocated, with at least `length`
+                // bytes. The test initialized them before it watched the
+                // buffer, and safe code cannot make them uninitialized again.
+                let bytes = unsafe { slice::from_raw_parts(ptr, length) };
+                let state = if bytes.iter().all(|&byte| byte == 0) {
+                    FREED_ZEROED
+                } else {
+                    FREED_WITH_DATA
+                };
+                WATCHED_STATE.store(state, Ordering::SeqCst);
+            }
+            // SAFETY: the caller's guarantees for `dealloc` hold for `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
 
     /// Set in the child process that [`test_signal_dispositions`] starts
     const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
@@ -463,38 +524,42 @@ mod tests {
         set_disposition(libc::SIGQUIT, libc::SIG_IGN);
         assert_eq!(signals_to_handle()?, [(libc::SIGTERM, 143)]);
 
-        // Only those signals get a handler; the ignored ones stay ignored
-        // (#119).
+        // Under `nohup`, every signal but SIGHUP gets a handler, and SIGHUP
+        // stays ignored (#119). Handlers cannot be removed again, so this is
+        // checked once.
+        set_disposition(libc::SIGINT, libc::SIG_DFL);
+        set_disposition(libc::SIGQUIT, libc::SIG_DFL);
         runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async { remove_decrypted_manifests_on_signal() })?;
-        let handler = disposition(libc::SIGTERM)?;
-        assert_ne!(handler, libc::SIG_DFL);
-        assert_ne!(handler, libc::SIG_IGN);
-        for number in [libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-            assert!(is_ignored(number)?, "signal {number} is no longer ignored");
+        for number in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT] {
+            let handler = disposition(number)?;
+            assert_ne!(handler, libc::SIG_DFL, "signal {number} has no handler");
+            assert_ne!(handler, libc::SIG_IGN, "signal {number} is ignored");
         }
+        assert!(is_ignored(libc::SIGHUP)?, "SIGHUP is no longer ignored");
         Ok(())
     }
 
     /// The typed password's bytes are overwritten, not only forgotten as
-    /// `String::clear` would (#119)
+    /// `String::clear` would, also those deleted with Backspace, which remain
+    /// past its end (#119)
     #[test]
     fn test_take_password_clears_the_original() {
         let mut typed = String::with_capacity(64);
-        typed.push_str("correct horse");
-        let length = typed.len();
+        typed.push_str("correct horse battery");
+        let written = typed.len();
+        typed.truncate("correct horse".len());
+        WATCHED_LENGTH.store(written, Ordering::SeqCst);
+        WATCHED.store(typed.as_ptr().addr(), Ordering::SeqCst);
 
         let password = take_password(&mut typed);
+        let emptied = typed.is_empty();
+        drop(typed);
 
         assert_eq!(password.expose_secret(), "correct horse");
-        assert!(typed.is_empty());
-        assert_eq!(typed.capacity(), 64);
-        // SAFETY: `typed` still owns its buffer of 64 bytes, as its capacity
-        // shows, and its first `length` bytes were initialized by `push_str`.
-        // Clearing a string never deinitializes bytes, so they can be read.
-        let buffer = unsafe { slice::from_raw_parts(typed.as_ptr(), length) };
-        assert_eq!(buffer, vec![0; length]);
+        assert!(emptied);
+        assert_eq!(WATCHED_STATE.load(Ordering::SeqCst), FREED_ZEROED);
     }
 }

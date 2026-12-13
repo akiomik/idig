@@ -472,7 +472,7 @@ mod tests {
 
     /// The output is created with `create_new`, so whatever is already at its
     /// path is refused rather than written, such as a file or link put there
-    /// after its path was chosen (#119)
+    /// after its path was chosen, even a link that leads nowhere (#119)
     #[cfg(unix)]
     #[test]
     fn test_write_file_refuses_an_existing_destination() -> Result<()> {
@@ -486,12 +486,22 @@ mod tests {
         fs::write(&earlier, "earlier")?;
         let link = temp.path().join("link.txt");
         symlink(&earlier, &link)?;
+        // A check that the path exists would follow this link and miss it.
+        let missing = temp.path().join("missing.txt");
+        let nowhere = temp.path().join("nowhere.txt");
+        symlink(&missing, &nowhere)?;
 
-        for destination in [&earlier, &link] {
+        for destination in [&earlier, &link, &nowhere] {
             let result = backup.write_file(&file, destination);
 
-            assert!(result.is_err(), "{}", destination.display());
+            let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(
+                message.starts_with("Failed to create"),
+                "{}: {message}",
+                destination.display()
+            );
             assert_eq!(fs::read_to_string(&earlier)?, "earlier");
+            assert!(!missing.try_exists()?);
         }
         Ok(())
     }
