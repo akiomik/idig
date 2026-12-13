@@ -1,6 +1,6 @@
 //! Pull service for copying files from a connected device
 
-use super::output_dir::{create_dirs_below, create_partial_file, discard_partial, move_into_place};
+use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
@@ -118,7 +118,7 @@ impl PullService {
             );
         }
 
-        let partial = create_partial_file(&destination)?;
+        let partial = unused_partial_path(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
             // Recorded under its final name: some file systems, such as SMB
             // shares without file IDs, derive the inode from the name.

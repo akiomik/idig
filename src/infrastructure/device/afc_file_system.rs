@@ -7,7 +7,7 @@ use idevice::afc::opcode::AfcFopenMode;
 use idevice::house_arrest::HouseArrestClient;
 use idevice::provider::UsbmuxdProvider;
 use std::path::Path;
-use tokio::fs::File;
+use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::domain::repositories::DeviceFileSystem;
@@ -106,11 +106,10 @@ impl DeviceFileSystem for AfcFileSystem {
             .with_context(|| format!("Failed to open {path}"))?;
 
         let copied = async {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the pull passes a new temporary file and moves it into place only after the copy"
-            )]
-            let mut output = File::create(destination)
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)
                 .await
                 .with_context(|| format!("Failed to create {}", destination.display()))?;
             let mut total: u64 = 0;

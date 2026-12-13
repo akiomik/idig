@@ -43,7 +43,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that fails to extract now keeps an earlier copy. In `extract` and
   `device pull`, a file that replaces an earlier copy gets no wider
   permissions than that copy had, and a temporary file that a failure leaves
-  behind is reported ([#137](https://github.com/akiomik/idig/pull/137)).
+  behind is reported. Files extracted from an encrypted backup are readable
+  only by you ([#137](https://github.com/akiomik/idig/pull/137)).
 
 ## [0.3.0] - 2026-12-13
 

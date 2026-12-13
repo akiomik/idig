@@ -7,13 +7,13 @@
 //!
 //! - Directories are created one at a time, and a symbolic link below the
 //!   output directory is refused rather than followed.
-//! - Each file is written to a new temporary file next to its destination,
-//!   which is then moved into place. A link or hard link at the destination
-//!   is replaced, not written through, and a failed write keeps an earlier
-//!   copy.
+//! - Each file is written to a new file at a temporary name next to its
+//!   destination, which is then moved into place. A link or hard link at the
+//!   destination is replaced, not written through, and a failed write keeps
+//!   an earlier copy.
 
 use anyhow::{Context as _, Result};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -75,26 +75,26 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-/// Creates an empty temporary file next to `destination` and returns its path
+/// Returns a temporary path next to `destination` that nothing has yet
 ///
-/// The file is created exclusively, so it never replaces an existing file,
-/// and only this process writes to it. It is never `destination` itself,
-/// even if that is named like a temporary file. Move it into place with
-/// [`move_into_place`], or remove it with [`discard_partial`].
-pub fn create_partial_file(destination: &Path) -> Result<PathBuf> {
+/// The caller creates a new file there, which on APFS lets `fs::copy` clone
+/// a file rather than copy its data, then moves it into place with
+/// [`move_into_place`] or removes it with [`discard_partial`]. A name that
+/// something already has, such as a link that someone placed, is skipped,
+/// and the path is never `destination` itself, even if that is named like a
+/// temporary file.
+pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
     let pid = process::id();
     for attempt in 0..PARTIAL_NAME_ATTEMPTS {
         let path = partial_path(destination, pid, attempt);
         if path == destination {
             continue;
         }
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
+            Ok(_) => {}
             Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to create temporary file: {}", path.display())
-                });
+                return Err(error).with_context(|| format!("Failed to check {}", path.display()));
             }
         }
     }
@@ -130,7 +130,8 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
 /// Removes the temporary file `partial` after writing it failed with `error`
 ///
 /// The file may hold part of the data, decrypted, so a file that cannot be
-/// removed is added to the error rather than left behind silently.
+/// removed is added to the error rather than left behind silently. One being
+/// written when idig is stopped is still left behind (#139).
 pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
     match fs::remove_file(partial) {
         Ok(()) => error,
@@ -164,14 +165,33 @@ mod tests {
         );
     }
 
+    /// A temporary name that something already has, such as a link that
+    /// someone placed, is skipped rather than written through
+    #[cfg(unix)]
+    #[test]
+    fn test_unused_partial_path_skips_taken_names() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let destination = output.path().join("x");
+        let pid = process::id();
+        symlink("/nonexistent", partial_path(&destination, pid, 0))?;
+        fs::create_dir(partial_path(&destination, pid, 1))?;
+
+        assert_eq!(
+            unused_partial_path(&destination)?,
+            partial_path(&destination, pid, 2)
+        );
+        Ok(())
+    }
+
     /// A file may be named like a temporary file; its temporary file must
     /// still be another one
     #[test]
-    fn test_partial_file_is_never_the_destination() -> Result<()> {
+    fn test_unused_partial_path_is_never_the_destination() -> Result<()> {
         let output = TempDir::new()?;
         let destination = partial_path(&output.path().join("x"), process::id(), 0);
 
-        let partial = create_partial_file(&destination)?;
+        let partial = unused_partial_path(&destination)?;
 
         assert_ne!(partial, destination);
         Ok(())
@@ -224,7 +244,8 @@ mod tests {
     fn test_discard_partial_reports_a_file_it_cannot_remove() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let output = TempDir::new()?;
-        let partial = create_partial_file(&output.path().join("x"))?;
+        let partial = unused_partial_path(&output.path().join("x"))?;
+        fs::write(&partial, "part of the data")?;
         fs::set_permissions(output.path(), fs::Permissions::from_mode(0o500))?;
 
         let kept = discard_partial(&partial, anyhow::anyhow!("copy failed"));
@@ -261,7 +282,7 @@ mod tests {
 
         let checked = create_dirs_below(output.path(), &unsearchable.join("a"));
         let created = create_dirs_below(output.path(), &read_only.join("a"));
-        let partial = create_partial_file(&read_only.join("file"));
+        let partial = unused_partial_path(&unsearchable.join("file"));
         for dir in [&unsearchable, &read_only] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
@@ -275,10 +296,7 @@ mod tests {
             "{created}"
         );
         let partial = message(partial.map(|_| ())).unwrap_or_default();
-        assert!(
-            partial.starts_with("Failed to create temporary file"),
-            "{partial}"
-        );
+        assert!(partial.starts_with("Failed to check"), "{partial}");
         Ok(())
     }
 
