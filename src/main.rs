@@ -25,7 +25,7 @@ use idig::{
 };
 use libc::c_int;
 use secrecy::SecretString;
-use secrecy::zeroize::Zeroize as _;
+use secrecy::zeroize::Zeroize;
 use std::env;
 use std::fs;
 use std::io;
@@ -337,6 +337,12 @@ fn signals_to_handle() -> Result<Vec<(c_int, i32)>> {
 
 /// Returns whether the signal `number` is currently ignored
 fn is_ignored(number: c_int) -> Result<bool> {
+    Ok(disposition(number)? == libc::SIG_IGN)
+}
+
+/// Returns the current disposition of the signal `number`: `SIG_DFL`,
+/// `SIG_IGN` or a handler
+fn disposition(number: c_int) -> Result<libc::sighandler_t> {
     // SAFETY: `sigaction` is a plain C struct, valid when all zero.
     let mut current: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: with a null new action, `sigaction` only writes the current
@@ -348,16 +354,18 @@ fn is_ignored(number: c_int) -> Result<bool> {
     // Read only the handler, which `sigaction` sets on success. The C library
     // need not leave the rest of the struct initialized (glibc copies parts
     // of a temporary), so the struct is never used as a whole.
-    Ok(current.sa_sigaction == libc::SIG_IGN)
+    Ok(current.sa_sigaction)
 }
 
 /// Moves `password` into a `SecretString` and clears the original
 ///
 /// `SecretString::from(String)` can reallocate when it shrinks the buffer,
 /// leaving the old buffer uncleared, so this copies into an exactly sized
-/// buffer instead.
-fn take_password(password: &mut String) -> SecretString {
-    let secret = SecretString::from(password.as_str());
+/// buffer instead. The original is wiped with `Zeroize`, which overwrites a
+/// `String`'s whole buffer, also the bytes past its end, before clearing it.
+/// It takes any such type, so that a test can check that it is wiped (#119).
+fn take_password<P: AsRef<str> + Zeroize>(password: &mut P) -> SecretString {
+    let secret = SecretString::from(password.as_ref());
     password.zeroize();
     secret
 }
@@ -382,9 +390,35 @@ fn read_password() -> Result<SecretString> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
+    use std::ffi::OsStr;
+    use std::time::Duration;
+    use tokio::runtime;
+    use tokio::time;
 
-    /// Set in the child process that [`test_signal_dispositions`] starts
+    /// Set in the child processes that [`test_signal_dispositions`] starts,
+    /// to the signals that they start with ignored
     const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
+    /// Set in those child processes to the signal that stops them
+    const SIGNAL_TO_RAISE: &str = "IDIG_TEST_SIGNAL_TO_RAISE";
+    /// Printed by a child once its checks have passed, before a signal stops
+    /// it
+    const CHECKED: &str = "signal dispositions checked";
+
+    /// Unblocks the signal `number` in this thread, which may have inherited
+    /// a mask that blocks it from whatever started the tests
+    fn unblock(number: c_int) -> Result<()> {
+        // SAFETY: `sigset_t` is a plain C type, valid when all zero.
+        let mut set: libc::sigset_t = unsafe { mem::zeroed() };
+        // SAFETY: `set` is valid for writes.
+        unsafe { libc::sigemptyset(&raw mut set) };
+        // SAFETY: `set` is initialized, and `number` is a valid signal.
+        unsafe { libc::sigaddset(&raw mut set, number) };
+        // SAFETY: `set` is initialized, and the old mask may be null.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, ptr::null_mut()) };
+        anyhow::ensure!(result == 0, "Failed to unblock signal {number}: {result}");
+        Ok(())
+    }
 
     /// Sets the disposition of the signal `number` in this process
     fn set_disposition(number: c_int, handler: libc::sighandler_t) {
@@ -395,35 +429,52 @@ mod tests {
 
     /// Checks which signals idig handles, starting from known dispositions
     ///
-    /// Dispositions belong to the whole process and are inherited from
-    /// whatever started the tests (`nohup` or a background job ignores
-    /// some). So the checks run in a child process, this test binary run again
-    /// with only this test, which sets every disposition it relies on.
+    /// Dispositions and signal masks are inherited from whatever started the
+    /// tests (`nohup` or a background job ignores some). So the checks run in
+    /// child processes, this test binary run again with only this test, which
+    /// set every disposition and unblock every signal they rely on.
     #[test]
     fn test_signal_dispositions() -> Result<()> {
-        if env::var_os(SIGNAL_CHILD).is_some() {
-            return check_signal_dispositions();
+        if let (Some(ignored), Some(stop)) =
+            (env::var_os(SIGNAL_CHILD), env::var(SIGNAL_TO_RAISE).ok())
+        {
+            return check_signal_dispositions(&ignored, stop.parse()?);
         }
-        let output = process::Command::new(env::current_exe()?)
-            .args(["--exact", "tests::test_signal_dispositions", "--nocapture"])
-            .env(SIGNAL_CHILD, "1")
-            .output()?;
+        // Each signal starts ignored in one child and not in another. Each
+        // handled signal stops a child, which then exits with its status.
+        for (ignored, stop, status) in [
+            // As under `nohup`
+            ("SIGHUP", libc::SIGINT, 130),
+            ("SIGHUP", libc::SIGTERM, 143),
+            ("SIGHUP", libc::SIGQUIT, 131),
+            // As a background job
+            ("SIGINT SIGQUIT", libc::SIGTERM, 143),
+            ("SIGINT SIGTERM SIGQUIT", libc::SIGHUP, 129),
+        ] {
+            let output = process::Command::new(env::current_exe()?)
+                .args(["--exact", "tests::test_signal_dispositions", "--nocapture"])
+                .env(SIGNAL_CHILD, ignored)
+                .env(SIGNAL_TO_RAISE, stop.to_string())
+                .output()?;
 
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Make sure the child ran the checks rather than filtering them out.
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "{ignored}, signal {stop}: {stdout}{stderr}"
+            );
+            // Make sure the child ran the checks rather than filtering them out.
+            assert!(stdout.contains(CHECKED), "{ignored}: {stdout}{stderr}");
+        }
         Ok(())
     }
 
-    fn check_signal_dispositions() -> Result<()> {
+    fn check_signal_dispositions(start_ignored: &OsStr, stop: c_int) -> Result<()> {
         let all = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
         for number in all {
             set_disposition(number, libc::SIG_DFL);
+            unblock(number)?;
         }
         set_disposition(libc::SIGUSR2, libc::SIG_DFL);
         assert!(!is_ignored(libc::SIGUSR2)?);
@@ -454,18 +505,115 @@ mod tests {
         set_disposition(libc::SIGINT, libc::SIG_IGN);
         set_disposition(libc::SIGQUIT, libc::SIG_IGN);
         assert_eq!(signals_to_handle()?, [(libc::SIGTERM, 143)]);
-        Ok(())
+
+        // Then the handlers are registered: only the signals that were not
+        // ignored get one (#119). Handlers cannot be removed again, so each
+        // child checks one start.
+        let names = [
+            ("SIGINT", libc::SIGINT),
+            ("SIGTERM", libc::SIGTERM),
+            ("SIGHUP", libc::SIGHUP),
+            ("SIGQUIT", libc::SIGQUIT),
+        ];
+        let ignored = start_ignored
+            .to_str()
+            .context("The ignored signals are not UTF-8")?
+            .split_whitespace()
+            .map(|name| {
+                names
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|&(_, number)| number)
+                    .with_context(|| format!("Unknown signal {name}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let handled: Vec<c_int> = all
+            .into_iter()
+            .filter(|number| !ignored.contains(number))
+            .collect();
+        for number in all {
+            set_disposition(number, libc::SIG_DFL);
+        }
+        for &number in &ignored {
+            set_disposition(number, libc::SIG_IGN);
+        }
+        runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                remove_decrypted_manifests_on_signal()?;
+                for &number in &handled {
+                    let current = disposition(number)?;
+                    assert_ne!(current, libc::SIG_DFL, "signal {number} has no handler");
+                    assert_ne!(current, libc::SIG_IGN, "signal {number} is ignored");
+                }
+                for &number in &ignored {
+                    assert!(is_ignored(number)?, "signal {number} is no longer ignored");
+                }
+                assert!(handled.contains(&stop), "signal {stop} is not handled");
+                // The handlers' tasks run meanwhile, and must wait for a
+                // signal rather than exit.
+                time::sleep(Duration::from_millis(50)).await;
+                println!("{CHECKED}");
+
+                // The handler exits with the signal's status, which the parent
+                // checks.
+                // SAFETY: `raise` only sends a signal to this thread, and this
+                // child process runs no other test.
+                unsafe { libc::raise(stop) };
+                time::sleep(Duration::from_secs(10)).await;
+                anyhow::bail!("signal {stop} did not stop the process")
+            })
     }
 
-    // Checks the length only, which `String::clear` would also pass (#119).
+    /// A typed password that records whether it was wiped
+    struct Typed {
+        text: String,
+        wiped: bool,
+    }
+
+    impl AsRef<str> for Typed {
+        fn as_ref(&self) -> &str {
+            &self.text
+        }
+    }
+
+    impl Zeroize for Typed {
+        fn zeroize(&mut self) {
+            self.text.zeroize();
+            self.wiped = true;
+        }
+    }
+
+    /// The typed password is wiped with `Zeroize`, which overwrites its bytes,
+    /// rather than only forgotten, as `String::clear` would (#119). That
+    /// `Zeroize` overwrites a `String`'s whole buffer is the `zeroize` crate's
+    /// to ensure.
     #[test]
-    fn test_take_password_clears_the_original() {
-        let mut typed = String::with_capacity(64);
-        typed.push_str("correct horse");
+    fn test_take_password_wipes_the_original() {
+        // Spaces are part of the password, so they are kept.
+        let mut typed = Typed {
+            text: " correct horse ".to_owned(),
+            wiped: false,
+        };
 
         let password = take_password(&mut typed);
 
-        assert_eq!(password.expose_secret(), "correct horse");
-        assert!(typed.is_empty());
+        assert_eq!(password.expose_secret(), " correct horse ");
+        assert!(typed.wiped);
+        assert!(typed.text.is_empty());
+
+        // A password deleted with Backspace is empty, but its bytes may still
+        // be in the buffer, so it is wiped too.
+        let mut deleted = Typed {
+            text: "correct horse".to_owned(),
+            wiped: false,
+        };
+        deleted.text.clear();
+
+        let empty = take_password(&mut deleted);
+
+        assert_eq!(empty.expose_secret(), "");
+        assert!(deleted.wiped);
     }
 }
