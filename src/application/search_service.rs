@@ -1,6 +1,6 @@
 //! Search service for handling file search operations
 
-use crate::{File, FileQuery, FileRepository};
+use crate::{FileListing, FileQuery, FileRepository};
 use anyhow::Result;
 
 /// Service for handling file search operations
@@ -118,7 +118,7 @@ impl SearchService {
         &self,
         file_repo: &R,
         params: SearchParams,
-    ) -> Result<Vec<File>> {
+    ) -> Result<FileListing> {
         let query = params.build_query()?;
         file_repo.search(query).await
     }
