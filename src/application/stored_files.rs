@@ -221,10 +221,7 @@ pub mod tests {
     }
 
     fn error_of<T>(result: Result<T>) -> String {
-        result
-            .err()
-            .map(|error| format!("{error:#}"))
-            .unwrap_or_default()
+        result.err().map_or_default(|error| format!("{error:#}"))
     }
 
     #[test]

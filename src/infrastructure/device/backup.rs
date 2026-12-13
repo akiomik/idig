@@ -1808,8 +1808,7 @@ mod tests {
 
         let message = ensure_snapshot_finished(temp.path())
             .err()
-            .map(|error| format!("{error:#}"))
-            .unwrap_or_default();
+            .map_or_default(|error| format!("{error:#}"));
         assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
@@ -2733,10 +2732,7 @@ mod tests {
     impl Workspace {
         /// The parent of the stand-in for Finder's backups
         fn mobile_sync(&self) -> PathBuf {
-            self.finder
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default()
+            self.finder.parent().map_or_default(Path::to_path_buf)
         }
     }
 
@@ -3211,7 +3207,7 @@ mod tests {
             ..BackupProgress::default()
         });
 
-        let updates = seen.lock().map(|u| u.clone()).unwrap_or_default();
+        let updates = seen.lock().map_or_default(|u| u.clone());
         assert_eq!(
             updates,
             vec![BackupProgressUpdate {

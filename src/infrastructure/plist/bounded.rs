@@ -72,6 +72,10 @@ const DEPTH_LIMIT: usize = 128;
 /// `plist`'s `Deserializer` passes each date on in the XML format, which
 /// holds only the years 0 to 9999, and panics on one before. Its binary
 /// reader refuses dates after 9999, but reads them back to the year -9999.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "the seconds before the Unix epoch are the figure usually given for this date"
+)]
 fn is_from_the_year_0(date: Date) -> bool {
     // 0000-01-01T00:00:00Z
     UNIX_EPOCH

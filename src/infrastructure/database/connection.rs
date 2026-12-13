@@ -497,10 +497,7 @@ mod tests {
 
         let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("Manifest.db-journal"), "{error}");
         assert!(error.contains("unfinished change"), "{error}");
         assert_eq!(snapshot(backup.path())?, before);
@@ -562,10 +559,7 @@ mod tests {
 
         let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("may hold an unfinished change"), "{error}");
         target.assert("keep me");
         Ok(())
@@ -584,10 +578,7 @@ mod tests {
 
         let result = DatabaseConnection::open(&dir.path().join("Manifest.db")).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("is empty"), "{error}");
         assert_eq!(snapshot(dir.path())?, before);
         Ok(())
@@ -608,10 +599,7 @@ mod tests {
 
         let result = DatabaseConnection::open(&backup.join("Manifest.db")).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let error = result.err().map_or_default(|error| error.to_string());
         let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
         assert!(error.contains(&journal.display().to_string()), "{error}");
         Ok(())
@@ -652,8 +640,7 @@ mod tests {
                 Ok(runtime
                     .block_on(DatabaseConnection::open(&database))
                     .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_default())
+                    .map_or_default(|error| error.to_string()))
             })??;
 
             let expected = if pipe {
@@ -685,10 +672,7 @@ mod tests {
 
         let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
 
-        let error = result
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
+        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("is a symbolic link"), "{error}");
         assert_eq!(snapshot(target.path())?, before);
         Ok(())

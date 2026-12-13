@@ -22,6 +22,10 @@ pub struct Model {
     pub file: Vec<u8>,
 }
 
+#[expect(
+    clippy::empty_enums,
+    reason = "sea-orm's entity needs a `Relation` type, and this table has no relations"
+)]
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {}
 

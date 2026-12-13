@@ -314,6 +314,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a test double answers at once, as the trait allows"
+    )]
     impl FileRepository for MockFileRepository {
         async fn search(&self, _query: FileQuery) -> Result<FileListing> {
             if self.should_fail {
@@ -373,7 +377,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         Ok(())
     }
 
@@ -1035,7 +1039,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 1);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         Ok(())
     }
 
@@ -1142,7 +1146,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 1);
         assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         // Verify the file was copied to the correct destination
         temp_output
@@ -1196,7 +1200,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 2);
         assert_eq!(result.skipped_count, 1);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         // Verify the extracted files exist
         temp_output
@@ -1243,7 +1247,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 1);
         assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         // Verify nested directory structure is created correctly
         temp_output

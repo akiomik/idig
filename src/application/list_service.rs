@@ -89,6 +89,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a test double answers at once, as the trait allows"
+    )]
     impl MetadataRepository for MockMetadataRepository {
         async fn find_by_id(&self, id: &MetadataId) -> Result<Metadata> {
             if self.should_error {
@@ -170,7 +174,7 @@ mod tests {
         let results = service.list_backups().await?;
 
         // Verify results
-        assert!(results.backups.is_empty());
+        assert!(results.backups.is_empty(), "{:?}", results.backups);
 
         Ok(())
     }

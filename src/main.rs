@@ -601,7 +601,7 @@ mod tests {
 
         assert_eq!(password.expose_secret(), " correct horse ");
         assert!(typed.wiped);
-        assert!(typed.text.is_empty());
+        assert!(typed.text.is_empty(), "{:?}", typed.text);
 
         // A password deleted with Backspace is empty, but its bytes may still
         // be in the buffer, so it is wiped too.

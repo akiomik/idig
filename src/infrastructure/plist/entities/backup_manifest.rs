@@ -151,8 +151,7 @@ mod tests {
 
         let message = BackupManifest::load(backup.path())
             .err()
-            .map(|error| format!("{error:#}"))
-            .unwrap_or_default();
+            .map_or_default(|error| format!("{error:#}"));
         assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
