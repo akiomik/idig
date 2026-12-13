@@ -1,10 +1,11 @@
+use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{Metadata, MetadataListing, MetadataLoadFailure};
 use crate::domain::repositories::MetadataRepository;
 use crate::domain::value_objects::MetadataId;
 use crate::infrastructure::plist::entities::BackupInfo;
 use anyhow::{Context as _, Result};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -158,22 +159,8 @@ impl MetadataRepositoryImpl {
         let id = MetadataId::new(folder_name)?;
 
         let info_plist_path = backup_directory.join("Info.plist");
-        // If anything else is there, such as a broken link, reading it below
-        // reports the cause.
-        if is_missing(&info_plist_path).await {
-            return Err(anyhow::anyhow!(
-                "Info.plist file not found: {}",
-                info_plist_path.display()
-            ));
-        }
-
-        // Read and parse the plist file
-        let plist_content = fs::read(&info_plist_path).await.with_context(|| {
-            format!(
-                "Failed to read Info.plist file: {}",
-                info_plist_path.display()
-            )
-        })?;
+        let plist_content = read_backup_file(&info_plist_path)?
+            .with_context(|| format!("Info.plist file not found: {}", info_plist_path.display()))?;
 
         Self::load_from_plist_content(&plist_content, id).with_context(|| {
             format!(
@@ -182,6 +169,21 @@ impl MetadataRepositoryImpl {
             )
         })
     }
+}
+
+/// Reads the backup's file at `path`, or returns `None` if nothing is there
+///
+/// # Errors
+/// Returns an error if a symbolic link or something other than a regular file
+/// is at `path`, or if it cannot be read
+fn read_backup_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_backup_file(path)? else {
+        return Ok(None);
+    };
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(Some(contents))
 }
 
 /// Returns whether nothing, not even a broken link, is at `path`
@@ -199,7 +201,9 @@ mod tests {
     use assert_fs::prelude::*;
     use pretty_assertions::assert_eq;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::fs::{Permissions, set_permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     // Helper to create a valid Info.plist content
     fn create_valid_plist_content() -> String {
@@ -534,23 +538,54 @@ mod tests {
             .child("a1b2c3d4e5f67890123456789")
             .child("Info.plist")
             .write_str(&create_valid_plist_content())?;
-        // Checking for this Info.plist fails, as it does when the folder
-        // cannot be read, for example a backup made with sudo. It may be a
-        // backup, so it must not be skipped like a folder without Info.plist.
+        // Checking for this Info.plist fails, because its folder cannot be
+        // read, as for a backup made with sudo. It may be a backup, so it
+        // must not be skipped like a folder without Info.plist.
         let unreadable = temp_dir.child("unreadable");
-        unreadable.create_dir_all()?;
-        symlink("Info.plist", unreadable.path().join("Info.plist"))?;
+        unreadable
+            .child("Info.plist")
+            .write_str(&create_valid_plist_content())?;
+        set_permissions(unreadable.path(), Permissions::from_mode(0o000))?;
 
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let listing = repo.find_all().await?;
+        let listing = repo.find_all().await;
+        set_permissions(unreadable.path(), Permissions::from_mode(0o755))?;
+        let listing = listing?;
 
         assert_eq!(listing.backups.len(), 1);
         let failed: Vec<PathBuf> = listing.failures.iter().map(|f| f.path.clone()).collect();
         assert_eq!(failed, vec![unreadable.path().to_path_buf()]);
         // The cause is shown, not a claim that Info.plist is missing.
         let error = &listing.failures[0].error;
-        assert!(error.contains("Failed to read Info.plist file"), "{error}");
+        assert!(error.contains("Permission denied"), "{error}");
 
+        Ok(())
+    }
+
+    /// A crafted backup could store a link to another of your files at
+    /// `Info.plist`. It is refused, not read (#145).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_by_id_refuses_a_linked_info_plist() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let metadata_id = "a1b2c3d4e5f67890123456789";
+        temp_dir
+            .child("elsewhere.plist")
+            .write_str(&create_valid_plist_content())?;
+        temp_dir.child(metadata_id).create_dir_all()?;
+        symlink(
+            temp_dir.path().join("elsewhere.plist"),
+            temp_dir.path().join(metadata_id).join("Info.plist"),
+        )?;
+
+        let repo = MetadataRepositoryImpl::new(temp_dir.path());
+        let result = repo.find_by_id(&MetadataId::new(metadata_id)?).await;
+
+        let message = result
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
 
@@ -588,7 +623,8 @@ mod tests {
             temp_dir.path().join("unmounted/archive"),
             temp_dir.path().join("archive"),
         )?;
-        // A backup whose Info.plist is a link that leads nowhere
+        // A backup whose Info.plist is a link that leads nowhere, which is
+        // refused like any link there (#145)
         let broken = temp_dir.child("broken");
         broken.create_dir_all()?;
         symlink(
@@ -609,9 +645,7 @@ mod tests {
             ]
         );
         assert!(
-            listing.failures[1]
-                .error
-                .contains("Failed to read Info.plist file"),
+            listing.failures[1].error.contains("is a symbolic link"),
             "{}",
             listing.failures[1].error
         );

@@ -75,6 +75,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that anyone could write, and a file with the immutable flag no longer fails.
   On APFS, extracted files no longer share their storage with the backup
   ([#155](https://github.com/akiomik/idig/pull/155)).
+- `search`, `extract` and `list` refuse a symbolic link at a backup's
+  `Manifest.db`, `Manifest.plist` or `Info.plist`, or beside `Manifest.db`,
+  and anything else there that is not a regular file, instead of reading what
+  it leads to or waiting on a pipe. A crafted backup could otherwise have
+  another backup's file list or keys read instead. `device backup` does the
+  same for the files of the previous backup that the phone asks for, which a
+  link could otherwise have sent to the phone, and for the `Status.plist` it
+  checks ([#153](https://github.com/akiomik/idig/pull/153)).
 - All commands escape control characters, line and paragraph separators, and
   the characters that change the direction of text, in names from a backup
   or a device and in error messages, instead of printing them as they are. A

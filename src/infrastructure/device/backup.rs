@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
 use super::sync_lock::SyncLock;
+use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 
 /// Minimum interval between progress callbacks
@@ -326,7 +327,9 @@ fn finalize_backup(
 /// interrupted backup leaves another state behind.
 fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
     let status_path = backup_dir.join("Status.plist");
-    let status = Value::from_file(&status_path)
+    let file = open_backup_file(&status_path)?
+        .with_context(|| format!("{} does not exist", status_path.display()))?;
+    let status = Value::from_reader(io::BufReader::new(file))
         .with_context(|| format!("Failed to read {}", status_path.display()))?;
     match status
         .as_dictionary()
@@ -464,7 +467,18 @@ where
         &'a self,
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Read + Send>, IdeviceError>> {
-        self.inner.open_file_read(path)
+        // During an incremental backup, the phone asks for files of the
+        // previous one, such as `Manifest.db`. Finder stores regular files
+        // there: a link to another of your files would send that file to the
+        // phone, and a pipe would keep the backup waiting (#145).
+        Box::pin(async move {
+            match open_backup_file(path) {
+                Ok(Some(file)) => Ok(Box::new(file) as Box<dyn Read + Send>),
+                // The phone reads a missing file as having no previous backup.
+                Ok(None) => Err(IdeviceError::NotFound),
+                Err(error) => Err(IdeviceError::InternalError(format!("{error:#}"))),
+            }
+        })
     }
 
     fn create_file_write<'a>(
@@ -738,6 +752,24 @@ mod tests {
         Ok(())
     }
 
+    /// A link at `Status.plist` is refused, not followed (#145)
+    #[test]
+    fn test_ensure_snapshot_finished_refuses_links() -> anyhow::Result<()> {
+        use std::fs::rename;
+        let temp = assert_fs::TempDir::new()?;
+        write_status(temp.path(), "finished")?;
+        let elsewhere = temp.path().join("elsewhere.plist");
+        rename(temp.path().join("Status.plist"), &elsewhere)?;
+        symlink(&elsewhere, temp.path().join("Status.plist"))?;
+
+        let message = ensure_snapshot_finished(temp.path())
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        assert!(message.contains("is a symbolic link"), "{message}");
+        Ok(())
+    }
+
     #[test]
     fn test_ensure_snapshot_finished_rejects_unfinished_backups() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -771,6 +803,57 @@ mod tests {
         assert_eq!(read_to_string(dst.join("a.txt"))?, "a");
         assert_eq!(read_to_string(dst.join("nested/deeper/b.txt"))?, "b");
         assert_eq!(read_to_string(temp.path().join("c.txt"))?, "a");
+        Ok(())
+    }
+
+    /// During an incremental backup, the phone asks for files of the
+    /// previous one, such as `Manifest.db`. A link there to another of your
+    /// files is refused rather than sent to the phone, and a pipe does not
+    /// keep the backup waiting. A missing file is still reported as missing,
+    /// which the phone reads as having no previous backup.
+    #[cfg(unix)]
+    #[test]
+    fn test_delegate_sends_the_phone_only_what_finder_stores() -> anyhow::Result<()> {
+        use crate::application::stored_files::tests::without_blocking;
+        use std::process::Command;
+        use tokio::runtime::Builder;
+        let backup = assert_fs::TempDir::new()?;
+        let elsewhere = assert_fs::TempDir::new()?;
+        let private = elsewhere.path().join("private");
+        write(&private, "private")?;
+        write(backup.path().join("Status.plist"), "status")?;
+        symlink(&private, backup.path().join("Manifest.db"))?;
+        let pipe = backup.path().join("Info.plist");
+        assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
+        let dir = backup.path().to_owned();
+
+        let (stored, linked, piped, missing) = without_blocking(move || -> anyhow::Result<_> {
+            let runtime = Builder::new_current_thread().build()?;
+            let delegate = ProgressDelegate::new(|_| {}, None);
+            let read = |name: &str| runtime.block_on(delegate.open_file_read(&dir.join(name)));
+            let mut stored = String::new();
+            read("Status.plist")?.read_to_string(&mut stored)?;
+            Ok((
+                stored,
+                read("Manifest.db").err(),
+                read("Info.plist").err(),
+                read("Manifest.plist").err(),
+            ))
+        })??;
+
+        assert_eq!(stored, "status");
+        assert!(
+            matches!(&linked, Some(IdeviceError::InternalError(message)) if message.contains("is a symbolic link")),
+            "{linked:?}"
+        );
+        assert!(
+            matches!(&piped, Some(IdeviceError::InternalError(message)) if message.contains("is not a regular file")),
+            "{piped:?}"
+        );
+        assert!(
+            matches!(missing, Some(IdeviceError::NotFound)),
+            "{missing:?}"
+        );
         Ok(())
     }
 
