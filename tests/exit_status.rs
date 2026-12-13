@@ -162,20 +162,16 @@ fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("Healthy iPhone"), "{stdout}");
     assert!(!stdout.contains("00008140-001234567890801E"), "{stdout}");
-    assert!(
-        stderr.starts_with("Warning: could not read the backup in "),
-        "{stderr}"
+    // All of stderr, with the folder of backups in place of its path, which
+    // could hold any of the words checked here. The panic's message is the
+    // message of `time`, which panics for `plist`.
+    assert_eq!(
+        stderr.replace(&root.path().display().to_string(), "<root>"),
+        "Warning: could not read the backup in <root>/00008140-001234567890801E: Failed to \
+         parse Info.plist file: <root>/00008140-001234567890801E/Info.plist: Failed to parse \
+         plist content: The property list holds something that `plist` panics on (local \
+         datetime out of valid range), as a crafted one can, to crash idig\n"
     );
-    let warnings = stderr.lines().filter(|line| line.starts_with("Warning: "));
-    assert_eq!(warnings.count(), 1, "{stderr}");
-    assert!(stderr.contains("00008140-001234567890801E"), "{stderr}");
-    assert!(!stderr.contains("00008140-00123456789A801E"), "{stderr}");
-    // The message of `time`, which panics for `plist`
-    assert!(
-        stderr.contains("panics on (local datetime out of valid range)"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "{stderr}");
     Ok(())
 }
 
