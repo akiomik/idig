@@ -2,36 +2,228 @@
 
 // BackupEntry is no longer used since ListService only returns Metadata
 use crate::{
-    BackupProgressUpdate, BackupSummary, Device, ExtractResult, File, FileLoadFailure, Metadata,
-    MetadataListing, MetadataLoadFailure, PullResult,
+    BackupDevice, BackupProgressUpdate, BackupSummary, Device, ExtractResult, File,
+    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure, PullResult,
 };
-use std::fmt::Write as _;
+use std::backtrace::BacktraceStatus;
+use std::borrow::Cow;
+use std::fmt::{self, Display, Write as _};
+use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
+
+/// Returns `text` with the characters that could control a terminal, or
+/// change how the text around them is laid out, escaped
+///
+/// Names from a backup or a device may have been crafted. Printed as they
+/// are, control characters in them could send escape sequences to the
+/// terminal, or add lines to a table to forge rows (#147). C0 and C1 controls
+/// and DEL are shown as escapes such as `\u{1b}`, or as `\n`, `\r` and `\t`.
+/// So are line and paragraph separators, and the format characters that
+/// change the direction of text, which could make a name read as another.
+/// Everything else, including a backslash, is shown as it is, so that
+/// ordinary names stay readable. Other invisible characters, such as U+200B,
+/// are left for #163.
+#[must_use]
+#[inline]
+pub fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(needs_escape) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ if needs_escape(character) => escaped.extend(character.escape_unicode()),
+            _ => escaped.push(character),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Returns whether `escape_controls` escapes `character`
+fn needs_escape(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            // Arabic letter mark, left-to-right and right-to-left marks
+            '\u{061c}' | '\u{200e}' | '\u{200f}'
+            // Line and paragraph separators, then embeddings and overrides
+            | '\u{2028}'..='\u{202e}'
+            // Isolates
+            | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Returns the path `path` as `escape_controls` shows it
+fn escape_path(path: &Path) -> String {
+    escape_controls(&path.to_string_lossy()).into_owned()
+}
+
+/// Text from a backup or a device in a table, shown with `escape_controls`
+struct Shown(String);
+
+impl Shown {
+    fn new(text: &str) -> Self {
+        Self(escape_controls(text).into_owned())
+    }
+}
+
+impl Display for Shown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Text that a function writes as it is formatted. Tables with a row per file
+/// are written this way, so that a large one is not held in memory whole.
+struct Rendered<F>(F);
+
+impl<F: Fn(&mut fmt::Formatter<'_>) -> fmt::Result> Display for Rendered<F> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (self.0)(formatter)
+    }
+}
+
+/// Returns what `write` writes as text to display
+const fn rendered<F: Fn(&mut fmt::Formatter<'_>) -> fmt::Result>(write: F) -> Rendered<F> {
+    Rendered(write)
+}
+
+/// Returns a table of the counts of files done as `done`, skipped and failed
+fn stats_table(done: &str, done_count: usize, skipped_count: usize, error_count: usize) -> Table {
+    let rows = [
+        ExtractionStatsRow {
+            status: done.to_owned(),
+            count: done_count,
+        },
+        ExtractionStatsRow {
+            status: "Skipped".to_owned(),
+            count: skipped_count,
+        },
+        ExtractionStatsRow {
+            status: "Errors".to_owned(),
+            count: error_count,
+        },
+    ];
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+    table
+}
+
+/// Returns a table of the paths in `errors` and their errors, or `None` if
+/// there are none
+fn error_table<'error>(
+    errors: impl ExactSizeIterator<Item = (&'error str, &'error str)>,
+) -> Option<Table> {
+    if errors.len() == 0 {
+        return None;
+    }
+    let rows: Vec<ExtractionErrorRow> = errors
+        .map(|(path, error)| ExtractionErrorRow {
+            path: Shown::new(path),
+            error: Shown::new(error),
+        })
+        .collect();
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+    Some(table)
+}
+
+/// Returns the search results `results` as `search` prints them
+fn search_results(results: Vec<File>) -> impl Display {
+    let found = (!results.is_empty()).then(|| {
+        let count = results.len();
+        let rows: Vec<FileTableRow> = results
+            .into_iter()
+            .map(|file| FileTableRow {
+                id: Shown::new(file.id().value()),
+                domain: Shown::new(file.domain().value()),
+                path: Shown::new(file.relative_path().value()),
+            })
+            .collect();
+        let mut table = Table::new(rows);
+        table.with(Style::rounded());
+        (count, table)
+    });
+    rendered(move |formatter| match &found {
+        None => formatter.write_str("No files found matching the search criteria."),
+        Some((count, table)) => write!(formatter, "Found {count} file(s):\n{table}"),
+    })
+}
+
+/// Returns the result `result` as `extract` prints it
+fn extract_results(result: &ExtractResult) -> impl Display {
+    let stats = stats_table(
+        "Extracted",
+        result.extracted_count,
+        result.skipped_count,
+        result.errors.len(),
+    );
+    let errors = error_table(
+        result
+            .errors
+            .iter()
+            .map(|error| (error.relative_path.as_str(), error.error.as_str())),
+    );
+    rendered(move |formatter| {
+        write!(formatter, "Extraction completed:\n{stats}")?;
+        if let Some(errors) = &errors {
+            write!(formatter, "\n\nError details:\n{errors}")?;
+        }
+        Ok(())
+    })
+}
+
+/// Returns the result `result` as `device pull` prints it
+fn pull_results(result: &PullResult) -> impl Display {
+    let stats = stats_table(
+        "Pulled",
+        result.pulled_count,
+        result.skipped_count,
+        result.errors.len(),
+    );
+    let errors = error_table(
+        result
+            .errors
+            .iter()
+            .map(|error| (error.path.as_str(), error.error.as_str())),
+    );
+    let total = format_bytes(result.total_bytes);
+    rendered(move |formatter| {
+        write!(formatter, "Pull completed ({total}):\n{stats}")?;
+        if let Some(errors) = &errors {
+            write!(formatter, "\nError details:\n{errors}")?;
+        }
+        Ok(())
+    })
+}
 
 /// Represents a device connection for table display
 #[derive(Tabled)]
 struct DeviceTableRow {
     #[tabled(rename = "UDID")]
-    udid: String,
+    udid: Shown,
     #[tabled(rename = "Connection")]
     connection: String,
     #[tabled(rename = "Name")]
-    name: String,
+    name: Shown,
     #[tabled(rename = "Model")]
-    product_type: String,
+    product_type: Shown,
     #[tabled(rename = "iOS")]
-    product_version: String,
+    product_version: Shown,
 }
 
 /// Represents a file for table display
 #[derive(Tabled)]
 struct FileTableRow {
     #[tabled(rename = "ID")]
-    id: String,
+    id: Shown,
     #[tabled(rename = "Domain")]
-    domain: String,
+    domain: Shown,
     #[tabled(rename = "Path")]
-    path: String,
+    path: Shown,
 }
 
 /// Represents extraction statistics for table display
@@ -47,11 +239,11 @@ struct ExtractionStatsRow {
 #[derive(Tabled)]
 struct MetadataTableRow {
     #[tabled(rename = "ID")]
-    id: String,
+    id: Shown,
     #[tabled(rename = "Device")]
-    device_name: String,
+    device_name: Shown,
     #[tabled(rename = "Product")]
-    product_name: String,
+    product_name: Shown,
     #[tabled(rename = "Last Backup")]
     last_backup_date: String,
 }
@@ -60,9 +252,9 @@ struct MetadataTableRow {
 #[derive(Tabled)]
 struct ExtractionErrorRow {
     #[tabled(rename = "File Path")]
-    path: String,
+    path: Shown,
     #[tabled(rename = "Error")]
-    error: String,
+    error: Shown,
 }
 
 /// Service for handling result display operations
@@ -81,7 +273,7 @@ impl DisplayService {
     ///
     /// The file ID and path are shown as stored, with quotes, and with
     /// control characters escaped, since they come from a backup that may
-    /// have been crafted.
+    /// have been crafted. The error can quote them too.
     #[must_use]
     #[inline]
     pub fn format_file_load_failures(&self, failures: &[FileLoadFailure]) -> String {
@@ -94,7 +286,7 @@ impl DisplayService {
             if let Some(id) = &failure.file_id {
                 let _ = write!(output, " with file ID {id:?}");
             }
-            let _ = writeln!(output, ": {}", failure.error);
+            let _ = writeln!(output, ": {}", escape_controls(&failure.error));
         }
         output
     }
@@ -102,66 +294,13 @@ impl DisplayService {
     /// Display search results to stdout
     #[inline]
     pub fn display_search_results(&self, results: Vec<File>) {
-        if results.is_empty() {
-            println!("No files found matching the search criteria.");
-        } else {
-            println!("Found {} file(s):", results.len());
-            let table_rows: Vec<FileTableRow> = results
-                .into_iter()
-                .map(|file| FileTableRow {
-                    id: file.id().value().to_owned(),
-                    domain: file.domain().value().to_owned(),
-                    path: file.relative_path().value().to_owned(),
-                })
-                .collect();
-
-            let mut table = Table::new(table_rows);
-            table.with(Style::rounded());
-            println!("{table}");
-        }
+        println!("{}", search_results(results));
     }
 
     /// Display extract results to stdout
     #[inline]
     pub fn display_extract_results(&self, result: &ExtractResult) {
-        println!("Extraction completed:");
-
-        // Display statistics table
-        let stats_rows = vec![
-            ExtractionStatsRow {
-                status: "Extracted".to_owned(),
-                count: result.extracted_count,
-            },
-            ExtractionStatsRow {
-                status: "Skipped".to_owned(),
-                count: result.skipped_count,
-            },
-            ExtractionStatsRow {
-                status: "Errors".to_owned(),
-                count: result.errors.len(),
-            },
-        ];
-
-        let mut stats_table = Table::new(stats_rows);
-        stats_table.with(Style::rounded());
-        println!("{stats_table}");
-
-        // Display errors table if there are any errors
-        if !result.errors.is_empty() {
-            println!("\nError details:");
-            let error_rows: Vec<ExtractionErrorRow> = result
-                .errors
-                .iter()
-                .map(|error| ExtractionErrorRow {
-                    path: error.relative_path.clone(),
-                    error: error.error.clone(),
-                })
-                .collect();
-
-            let mut error_table = Table::new(error_rows);
-            error_table.with(Style::rounded());
-            println!("{error_table}");
-        }
+        println!("{}", extract_results(result));
     }
 
     /// Display backup list in a formatted table
@@ -194,8 +333,8 @@ impl DisplayService {
             .map(|failure| {
                 format!(
                     "Warning: could not read the backup in {}: {}\n",
-                    failure.path.display(),
-                    failure.error
+                    escape_path(&failure.path),
+                    escape_controls(&failure.error)
                 )
             })
             .collect::<Vec<_>>()
@@ -205,95 +344,43 @@ impl DisplayService {
     /// Displays a list of metadata in a formatted table (without directory paths)
     #[inline]
     pub fn display_metadata_list(&self, metadata_list: &[Metadata]) {
+        println!("{}", self.format_metadata_list(metadata_list));
+    }
+
+    /// Formats a list of metadata as a table (without directory paths)
+    #[must_use]
+    #[inline]
+    pub fn format_metadata_list(&self, metadata_list: &[Metadata]) -> String {
         if metadata_list.is_empty() {
-            println!("No backups found.");
-            return;
+            return "No backups found.".to_owned();
         }
 
         let rows: Vec<MetadataTableRow> = metadata_list
             .iter()
             .map(|metadata| MetadataTableRow {
-                id: metadata.id().to_string(),
-                device_name: metadata.device_name().to_owned(),
-                product_name: metadata.product_name().to_owned(),
+                id: Shown::new(&metadata.id().to_string()),
+                device_name: Shown::new(metadata.device_name()),
+                product_name: Shown::new(metadata.product_name()),
                 last_backup_date: metadata.last_backup_date().to_string(),
             })
             .collect();
 
         let table = Table::new(rows).with(Style::rounded()).to_string();
-
-        println!("{table}");
-        println!("\nFound {} backup(s)", metadata_list.len());
+        format!("{table}\n\nFound {} backup(s)", metadata_list.len())
     }
 
     /// Format search results as a string (useful for testing)
     #[must_use]
     #[inline]
     pub fn format_search_results(&self, results: Vec<File>) -> String {
-        if results.is_empty() {
-            "No files found matching the search criteria.".to_owned()
-        } else {
-            let mut output = format!("Found {} file(s):\n", results.len());
-            let table_rows: Vec<FileTableRow> = results
-                .into_iter()
-                .map(|file| FileTableRow {
-                    id: file.id().value().to_owned(),
-                    domain: file.domain().value().to_owned(),
-                    path: file.relative_path().value().to_owned(),
-                })
-                .collect();
-
-            let mut table = Table::new(table_rows);
-            table.with(Style::rounded());
-            output.push_str(&table.to_string());
-            output
-        }
+        search_results(results).to_string()
     }
 
     /// Format extract results as a string (useful for testing)
     #[must_use]
     #[inline]
     pub fn format_extract_results(&self, result: &ExtractResult) -> String {
-        let mut output = "Extraction completed:\n".to_owned();
-
-        // Format statistics table
-        let stats_rows = vec![
-            ExtractionStatsRow {
-                status: "Extracted".to_owned(),
-                count: result.extracted_count,
-            },
-            ExtractionStatsRow {
-                status: "Skipped".to_owned(),
-                count: result.skipped_count,
-            },
-            ExtractionStatsRow {
-                status: "Errors".to_owned(),
-                count: result.errors.len(),
-            },
-        ];
-
-        let mut stats_table = Table::new(stats_rows);
-        stats_table.with(Style::rounded());
-        output.push_str(&stats_table.to_string());
-
-        // Format errors table if there are any errors
-        if !result.errors.is_empty() {
-            output.push_str("\nError details:\n");
-            let error_rows: Vec<ExtractionErrorRow> = result
-                .errors
-                .iter()
-                .map(|error| ExtractionErrorRow {
-                    path: error.relative_path.clone(),
-                    error: error.error.clone(),
-                })
-                .collect();
-
-            let mut error_table = Table::new(error_rows);
-            error_table.with(Style::rounded());
-            output.push_str(&error_table.to_string());
-        }
-
-        output
+        extract_results(result).to_string()
     }
 
     /// Display connected devices to stdout
@@ -313,11 +400,11 @@ impl DisplayService {
         let rows: Vec<DeviceTableRow> = devices
             .iter()
             .map(|device| DeviceTableRow {
-                udid: device.udid().to_owned(),
+                udid: Shown::new(device.udid()),
                 connection: device.connection_type().to_string(),
-                name: device.name().unwrap_or("-").to_owned(),
-                product_type: device.product_type().unwrap_or("-").to_owned(),
-                product_version: device.product_version().unwrap_or("-").to_owned(),
+                name: Shown::new(device.name().unwrap_or("-")),
+                product_type: Shown::new(device.product_type().unwrap_or("-")),
+                product_version: Shown::new(device.product_version().unwrap_or("-")),
             })
             .collect();
         let table = Table::new(rows).with(Style::rounded()).to_string();
@@ -327,44 +414,56 @@ impl DisplayService {
     /// Display pull results to stdout
     #[inline]
     pub fn display_pull_results(&self, result: &PullResult) {
-        println!("{}", self.format_pull_results(result));
+        println!("{}", pull_results(result));
     }
 
     /// Format pull results as a string
     #[must_use]
     #[inline]
     pub fn format_pull_results(&self, result: &PullResult) -> String {
-        let mut output = format!("Pull completed ({}):\n", format_bytes(result.total_bytes));
+        pull_results(result).to_string()
+    }
 
-        let stats_rows = vec![
-            ExtractionStatsRow {
-                status: "Pulled".to_owned(),
-                count: result.pulled_count,
-            },
-            ExtractionStatsRow {
-                status: "Skipped".to_owned(),
-                count: result.skipped_count,
-            },
-            ExtractionStatsRow {
-                status: "Errors".to_owned(),
-                count: result.errors.len(),
-            },
-        ];
-        output.push_str(&Table::new(stats_rows).with(Style::rounded()).to_string());
+    /// Formats the lines shown before a backup of `device` to `output` starts
+    #[must_use]
+    #[inline]
+    pub fn format_backup_start(&self, device: &BackupDevice, output: &Path) -> String {
+        format!(
+            "Backing up {} ({}) to {}\nKeep the device connected until the backup finishes.",
+            escape_controls(&device.name),
+            escape_controls(&device.udid),
+            escape_path(output)
+        )
+    }
 
-        if !result.errors.is_empty() {
-            output.push_str("\nError details:\n");
-            let error_rows: Vec<ExtractionErrorRow> = result
-                .errors
-                .iter()
-                .map(|error| ExtractionErrorRow {
-                    path: error.path.clone(),
-                    error: error.error.clone(),
-                })
-                .collect();
-            output.push_str(&Table::new(error_rows).with(Style::rounded()).to_string());
+    /// Formats an error that ended idig, as anyhow shows it, with each
+    /// message shown with `escape_controls`, since errors can quote names
+    /// from a backup or a device
+    #[must_use]
+    #[inline]
+    pub fn format_error(&self, error: &anyhow::Error) -> String {
+        let mut output = format!("Error: {}", escape_controls(&error.to_string()));
+        let causes: Vec<String> = error.chain().skip(1).map(ToString::to_string).collect();
+        if !causes.is_empty() {
+            output.push_str("\n\nCaused by:");
+            for (index, cause) in causes.iter().enumerate() {
+                if causes.len() == 1 {
+                    let _ = write!(output, "\n    {}", escape_controls(cause));
+                } else {
+                    let _ = write!(output, "\n{index:>5}: {}", escape_controls(cause));
+                }
+            }
         }
-
+        // As anyhow shows it, when `RUST_BACKTRACE` asks for it. It names
+        // only idig's own code.
+        let backtrace = error.backtrace();
+        if backtrace.status() == BacktraceStatus::Captured {
+            let backtrace = backtrace.to_string();
+            let frames = backtrace
+                .strip_prefix("stack backtrace:\n")
+                .unwrap_or(&backtrace);
+            let _ = write!(output, "\n\nStack backtrace:\n{}", frames.trim_end());
+        }
         output
     }
 
@@ -391,9 +490,9 @@ impl DisplayService {
     pub fn format_backup_summary(&self, summary: &BackupSummary) -> String {
         let mut output = format!(
             "Backup completed: {} ({})\n  {}",
-            summary.device.name,
-            summary.device.udid,
-            summary.backup_dir.display()
+            escape_controls(&summary.device.name),
+            escape_controls(&summary.device.udid),
+            escape_path(&summary.backup_dir)
         );
         if summary.device.will_encrypt {
             output.push_str(
@@ -548,7 +647,7 @@ mod tests {
         assert!(output.contains('3'));
         assert!(output.contains('1'));
         assert!(output.contains('2'));
-        assert!(output.contains("Error details:"));
+        assert!(output.contains("╯\n\nError details:\n╭"), "{output}");
         assert!(output.contains("Documents/test.txt"));
         assert!(output.contains("Permission denied"));
         assert!(output.contains("Photos/image.jpg"));
@@ -607,9 +706,12 @@ mod tests {
 
         let output = service.format_pull_results(&result);
 
-        assert!(output.contains("Pull completed (3.0 MiB)"));
+        assert!(
+            output.starts_with("Pull completed (3.0 MiB):\n╭"),
+            "{output}"
+        );
         assert!(output.contains("Pulled"));
-        assert!(output.contains("Error details"));
+        assert!(output.contains("╯\nError details:\n╭"), "{output}");
         assert!(output.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
         assert!(output.contains("Permission denied"));
     }
@@ -696,6 +798,276 @@ mod tests {
              \"not a file ID\": Invalid FileId\n\
              Warning: skipped a row of Manifest.db: unexpected null\n"
         );
+    }
+
+    /// Characters that would control the terminal, or break a table's lines,
+    /// in what `output` shows from a backup or a device. Only the newlines
+    /// that the output itself puts between lines are left.
+    fn unescaped_controls(output: &str) -> Vec<char> {
+        output
+            .chars()
+            .filter(|&character| {
+                character != '\n'
+                    && (character.is_control()
+                        || matches!(
+                            character,
+                            '\u{061c}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{2028}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                        ))
+            })
+            .collect()
+    }
+
+    /// A name crafted to set the terminal's title, clear the screen with a
+    /// C1 control, add a line to a table, and reverse the text after it
+    const CRAFTED: &str = "a\u{1b}]0;title\u{7}b\u{9b}2J\nc\u{202e}d";
+    /// How `CRAFTED` is shown
+    const SHOWN: &str = "a\\u{1b}]0;title\\u{7}b\\u{9b}2J\\nc\\u{202e}d";
+
+    /// Names from a backup may have been crafted, so the characters in them
+    /// that could control the terminal are escaped (#147)
+    #[test]
+    fn test_format_search_results_escapes_controls() -> Result<()> {
+        let service = DisplayService::new();
+        let file = create_test_file("123", CRAFTED, &format!("Documents/{CRAFTED}"))?;
+
+        let output = service.format_search_results(vec![file]);
+
+        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
+        assert!(output.contains(&format!("Documents/{SHOWN}")), "{output}");
+        // The heading, then the table's borders, header and one row
+        assert_eq!(output.lines().count(), 6, "{output}");
+        Ok(())
+    }
+
+    /// An error can quote the path too
+    #[test]
+    fn test_format_extract_results_escapes_controls() {
+        let service = DisplayService::new();
+        let result = ExtractResult {
+            extracted_count: 0,
+            skipped_count: 0,
+            errors: vec![ExtractError {
+                file_id: "abc123".to_owned(),
+                relative_path: CRAFTED.to_owned(),
+                error: format!("Failed to create {CRAFTED}"),
+            }],
+        };
+
+        let output = service.format_extract_results(&result);
+
+        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
+        assert!(
+            output.contains(&format!("Failed to create {SHOWN}")),
+            "{output}"
+        );
+        // The error table's borders, header and one row
+        let error_table = output.split("Error details:\n").nth(1).unwrap_or_default();
+        assert_eq!(error_table.lines().count(), 5, "{output}");
+    }
+
+    /// A device can send any name, and so can a backup's Info.plist
+    #[test]
+    fn test_format_device_list_escapes_controls() {
+        let service = DisplayService::new();
+        let devices = vec![Device::new(
+            CRAFTED.to_owned(),
+            ConnectionType::Usb,
+            Some(CRAFTED.to_owned()),
+            Some(CRAFTED.to_owned()),
+            Some(CRAFTED.to_owned()),
+        )];
+
+        let output = service.format_device_list(&devices);
+
+        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 4, "{output}");
+        // The table's borders, header and one row, then the count
+        assert_eq!(output.lines().count(), 7, "{output}");
+    }
+
+    #[test]
+    fn test_format_pull_results_escapes_controls() {
+        let service = DisplayService::new();
+        let result = PullResult {
+            pulled_count: 0,
+            skipped_count: 0,
+            total_bytes: 0,
+            errors: vec![PullError {
+                path: CRAFTED.to_owned(),
+                error: format!("Failed to read {CRAFTED}"),
+            }],
+        };
+
+        let output = service.format_pull_results(&result);
+
+        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
+        assert!(
+            output.contains(&format!("Failed to read {SHOWN}")),
+            "{output}"
+        );
+        // The error table's borders, header and one row
+        let error_table = output.split("Error details:\n").nth(1).unwrap_or_default();
+        assert_eq!(error_table.lines().count(), 5, "{output}");
+    }
+
+    #[test]
+    fn test_format_backup_summary_escapes_controls() {
+        let service = DisplayService::new();
+        let summary = BackupSummary {
+            device: BackupDevice {
+                udid: CRAFTED.to_owned(),
+                name: CRAFTED.to_owned(),
+                product_type: "iPhone17,5".to_owned(),
+                product_version: "27.2.1".to_owned(),
+                build_version: "24C101".to_owned(),
+                will_encrypt: false,
+            },
+            backup_dir: PathBuf::from("/backups").join(CRAFTED),
+        };
+
+        let output = service.format_backup_summary(&summary);
+
+        assert_eq!(
+            output,
+            format!("Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}")
+        );
+    }
+
+    #[test]
+    fn test_format_load_failures_escape_controls() {
+        let service = DisplayService::new();
+        let files = vec![FileLoadFailure::new(
+            None,
+            None,
+            format!("Invalid FileId: {CRAFTED}"),
+        )];
+        let backups = vec![MetadataLoadFailure::new(
+            PathBuf::from("/backups").join(CRAFTED),
+            format!("Failed to parse {CRAFTED}"),
+        )];
+
+        let file_output = service.format_file_load_failures(&files);
+        let backup_output = service.format_metadata_load_failures(&backups);
+
+        assert_eq!(
+            file_output,
+            format!("Warning: skipped a row of Manifest.db: Invalid FileId: {SHOWN}\n")
+        );
+        assert_eq!(
+            backup_output,
+            format!(
+                "Warning: could not read the backup in /backups/{SHOWN}: Failed to parse {SHOWN}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_escape_controls() {
+        let ordinary = "Library/日本語 🍎 a\\b\u{200d}.txt";
+        let c0_and_c1 = "a\u{0}b\u{7}\t\r\n\u{1b}[2J\u{7f}\u{85}\u{9b}";
+        let layout = "\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}";
+
+        assert!(matches!(escape_controls(ordinary), Cow::Borrowed(text) if text == ordinary));
+        assert_eq!(
+            escape_controls(c0_and_c1),
+            "a\\u{0}b\\u{7}\\t\\r\\n\\u{1b}[2J\\u{7f}\\u{85}\\u{9b}"
+        );
+        assert_eq!(
+            escape_controls(layout),
+            "\\u{61c}\\u{200e}\\u{200f}\\u{2028}\\u{2029}\\u{202a}\\u{202e}\\u{2066}\\u{2069}"
+        );
+        assert_eq!(escape_controls(CRAFTED), SHOWN);
+    }
+
+    /// An error that ends idig is shown as Rust shows an error returned from
+    /// `main`, with its messages escaped
+    #[test]
+    fn test_format_error() {
+        let service = DisplayService::new();
+        let single = anyhow::anyhow!("Failed to open {CRAFTED}");
+        let one_cause = anyhow::anyhow!("Failed to read {CRAFTED}").context("Failed to search");
+        let causes = anyhow::anyhow!("root")
+            .context("middle")
+            .context(format!("top {CRAFTED}"));
+        let plain = anyhow::anyhow!("root").context("middle").context("top");
+        // A backtrace follows when `RUST_BACKTRACE` asks for one.
+        let without_backtrace = |output: String| {
+            output
+                .split("\n\nStack backtrace:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        assert_eq!(
+            without_backtrace(service.format_error(&single)),
+            format!("Error: Failed to open {SHOWN}")
+        );
+        assert_eq!(
+            without_backtrace(service.format_error(&one_cause)),
+            format!("Error: Failed to search\n\nCaused by:\n    Failed to read {SHOWN}")
+        );
+        assert_eq!(
+            without_backtrace(service.format_error(&causes)),
+            format!("Error: top {SHOWN}\n\nCaused by:\n    0: middle\n    1: root")
+        );
+        assert_eq!(service.format_error(&plain), format!("Error: {plain:?}"));
+    }
+
+    #[test]
+    fn test_format_backup_start_escapes_controls() {
+        let service = DisplayService::new();
+        let device = BackupDevice {
+            udid: CRAFTED.to_owned(),
+            name: CRAFTED.to_owned(),
+            product_type: "iPhone17,5".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            build_version: "24C101".to_owned(),
+            will_encrypt: false,
+        };
+
+        let output = service.format_backup_start(&device, &PathBuf::from("/backups"));
+
+        assert_eq!(
+            output,
+            format!(
+                "Backing up {SHOWN} ({SHOWN}) to /backups\n\
+                 Keep the device connected until the backup finishes."
+            )
+        );
+    }
+
+    #[test]
+    fn test_format_metadata_list() -> Result<()> {
+        use crate::domain::value_objects::MetadataId;
+        use chrono::{DateTime, Utc};
+        let service = DisplayService::new();
+        let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
+        let metadata = vec![Metadata::new(
+            MetadataId::new(CRAFTED)?,
+            "00008140-001234567890801E".to_owned(),
+            CRAFTED.to_owned(),
+            CRAFTED.to_owned(),
+            date,
+        )];
+
+        let output = service.format_metadata_list(&metadata);
+
+        assert_eq!(service.format_metadata_list(&[]), "No backups found.");
+        assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
+        assert_eq!(output.matches(SHOWN).count(), 3, "{output}");
+        assert!(output.contains("2026-12-13 01:02:03 UTC"), "{output}");
+        // The table's borders, header and one row, then the count
+        assert_eq!(output.lines().count(), 7, "{output}");
+        assert!(output.ends_with("\n\nFound 1 backup(s)"), "{output}");
+        Ok(())
     }
 
     #[test]
