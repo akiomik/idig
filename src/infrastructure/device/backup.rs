@@ -528,6 +528,10 @@ async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) ->
         );
     }
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. The area check above has just checked where it leads. Mode 0700 clears the mode bits of group and others, though an access control list may still grant them access, and may add access for the owner"
+    )]
     fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
         .await
         .with_context(|| format!("Failed to restrict access to {}", backup_dir.display()))?;
@@ -583,7 +587,10 @@ fn finalize_backup(
     BackupArea::new(backup_dir, protected_root)
         .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?
         .ensure_changeable(&info_path)?;
-    // Written in place, so through a hard link (#134).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Only partly guarded. The area check above refuses a link at the path, but the file is then written by its path, so a process racing the backup could swap a link in between. The file is truncated in place, so written through a hard link (#134). Writing a new file and renaming it into place is #180"
+    )]
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }
