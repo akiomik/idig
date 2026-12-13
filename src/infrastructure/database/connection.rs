@@ -1,10 +1,12 @@
 use crate::application::stored_files::open_backup_file;
+use rustix::time::{ClockId, clock_gettime};
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sea_orm::sqlx::{Error, query};
 use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{self, Path, PathBuf};
+use std::time::Duration;
 
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -16,6 +18,58 @@ const FILES_BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
 /// `SQLite`'s extended result code `SQLITE_READONLY_ROLLBACK`, as sqlx reports it
 const SQLITE_READONLY_ROLLBACK: &str = "776";
 
+/// `SQLite`'s result code `SQLITE_INTERRUPT`, as sqlx reports it
+const SQLITE_INTERRUPT: &str = "9";
+
+/// How much processor time `SQLite` may spend reading a backup's Manifest.db
+///
+/// A crafted Manifest.db can make a query run until it is stopped (#157).
+/// `Files` can be a view over a recursive query that never ends, or a
+/// virtual table whose module runs queries of its own. It can have columns
+/// computed each time they are read, each taking long. Checking the schema
+/// for all of these is fragile, as `SQLite` prepares and connects other
+/// objects while it answers. So `SQLite` interrupts any query on the backup
+/// once it has spent this much processor time on the connection. Listing
+/// every file in a Manifest.db of a million files takes about three seconds
+/// of it on a recent Mac, so the limit leaves about a hundred times as much
+/// room. A real backup that is far larger, or a slow computer, should not
+/// reach it.
+///
+/// Time spent waiting for the disk does not count, so a large backup on a
+/// slow disk or a network share is read as before.
+const READ_TIME_LIMIT: Duration = Duration::from_secs(300);
+
+/// How many `SQLite` instructions run between checks of the time limit
+const INSTRUCTIONS_PER_CHECK: i32 = 1000;
+
+/// The processor time that `SQLite` may spend on one connection
+struct ProcessorTime {
+    limit: Duration,
+    /// The thread's processor time when it was first checked
+    start: Option<Duration>,
+}
+
+impl ProcessorTime {
+    /// Whether the time spent since the first check is within the limit
+    ///
+    /// sqlx runs each connection on a thread of its own, which also calls
+    /// this, so the thread's processor time is the connection's.
+    fn remains(&mut self) -> bool {
+        let now = thread_processor_time();
+        let start = *self.start.get_or_insert(now);
+        now.saturating_sub(start) < self.limit
+    }
+}
+
+/// The processor time that the calling thread has used
+fn thread_processor_time() -> Duration {
+    let time = clock_gettime(ClockId::ThreadCPUTime);
+    // Neither is negative: the clock counts up from when the thread started.
+    Duration::from_secs(u64::try_from(time.tv_sec).unwrap_or_default()).saturating_add(
+        Duration::from_nanos(u64::try_from(time.tv_nsec).unwrap_or_default()),
+    )
+}
+
 pub struct DatabaseConnection {
     connection: SeaOrmConnection,
 }
@@ -26,12 +80,21 @@ impl DatabaseConnection {
     /// The path is passed as a file name rather than in a `sqlite://` URL, so
     /// characters such as `?`, `#` and `%` in folder names need no escaping.
     ///
+    /// Queries on it are interrupted once `SQLite` has spent `READ_TIME_LIMIT`
+    /// of processor time on them.
+    ///
     /// # Errors
     ///
     /// Returns an error if the path cannot be made absolute or the database
     /// cannot be opened
     #[inline]
     pub async fn open(path: &Path) -> Result<Self, DbErr> {
+        Self::open_within(path, READ_TIME_LIMIT).await
+    }
+
+    /// Opens the `SQLite` database at `path`, and interrupts queries on it
+    /// once `SQLite` has spent `limit` of processor time on them
+    pub(crate) async fn open_within(path: &Path, limit: Duration) -> Result<Self, DbErr> {
         let file_name = plain_file_name(path).map_err(|error| {
             DbErr::Conn(RuntimeErr::Internal(format!(
                 "Failed to resolve {}: {error}",
@@ -78,6 +141,16 @@ impl DatabaseConnection {
             .read_only(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .after_connect(move |connection, _| {
+                Box::pin(async move {
+                    let mut time = ProcessorTime { limit, start: None };
+                    connection
+                        .lock_handle()
+                        .await?
+                        .set_progress_handler(INSTRUCTIONS_PER_CHECK, move || time.remains());
+                    Ok(())
+                })
+            })
             .connect_with(options)
             .await
             .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error)))?;
@@ -158,6 +231,23 @@ fn read_error(file_name: &Path, error: Error) -> DbErr {
         )));
     }
     DbErr::Conn(RuntimeErr::SqlxError(error))
+}
+
+/// Explains `error`, from reading a row, if the time limit interrupted the
+/// query, or returns it
+#[must_use]
+#[inline]
+pub fn explain_read_error(error: DbErr) -> anyhow::Error {
+    let DbErr::Query(RuntimeErr::SqlxError(Error::Database(database_error))) = &error else {
+        return error.into();
+    };
+    if database_error.code().as_deref() == Some(SQLITE_INTERRUPT) {
+        return anyhow::anyhow!(
+            "Reading Manifest.db was stopped, as it took far more processor time than a \
+             backup needs. A crafted backup can make it run until it is stopped."
+        );
+    }
+    error.into()
 }
 
 #[cfg(test)]
