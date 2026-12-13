@@ -65,11 +65,11 @@ pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
         clippy::disallowed_methods,
         reason = "`OPEN_FLAGS` include `O_NOFOLLOW`"
     )]
-    let file = match OpenOptions::new()
+    let opened = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_FLAGS)
-        .open(path)
-    {
+        .open(path);
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         // `O_NOFOLLOW` refuses a link with `ELOOP`, which a loop in the

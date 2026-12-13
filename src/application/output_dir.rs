@@ -456,25 +456,27 @@ impl FileIdentity {
     /// Returns the error from reading the attributes if something is at
     /// `path` but can be neither checked nor opened
     fn of(path: &Path) -> io::Result<Option<Self>> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
-        )]
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => match OpenOptions::new()
-                .read(true)
-                .custom_flags(IDENTITY_OPEN_FLAGS)
-                .open(path)
-            {
-                Ok(file) => file.metadata()?,
-                // `O_NOFOLLOW` refuses a link with `ELOOP`.
-                Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
-                    return Ok(None);
+            Err(error) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
+                )]
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(IDENTITY_OPEN_FLAGS)
+                    .open(path);
+                match opened {
+                    Ok(file) => file.metadata()?,
+                    // `O_NOFOLLOW` refuses a link with `ELOOP`.
+                    Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
+                        return Ok(None);
+                    }
+                    Err(_) => return Err(error),
                 }
-                Err(_) => return Err(error),
-            },
+            }
         };
         Ok(Some(Self::from_metadata(&metadata)))
     }
