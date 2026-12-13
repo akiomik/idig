@@ -134,7 +134,8 @@ impl DeviceFileSystem for AfcFileSystem {
 
         // Close the handle even if the copy failed, so the device does not
         // keep it open for the rest of the session. If the close fails,
-        // idevice prints `path` itself, unescaped (#162).
+        // idevice prints `path` itself, as it is, which is why `device pull`
+        // refuses names with control characters (#162).
         let closed = file.close().await;
         let total = copied?;
         closed.with_context(|| format!("Failed to close {path}"))?;

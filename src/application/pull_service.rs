@@ -156,6 +156,13 @@ impl PullService {
                 });
                 continue;
             }
+            if has_control_character(&name) {
+                errors.push(PullError {
+                    path: child,
+                    error: "Device returned a name with control characters".to_owned(),
+                });
+                continue;
+            }
             match file_system.entry_kind(&child).await {
                 Ok(kind) => children.push((child, kind)),
                 Err(e) => errors.push(PullError {
@@ -239,6 +246,17 @@ fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
+/// Returns whether `name` has a C0 or C1 control character or DEL
+///
+/// Such a name is not pulled. idevice prints the path of a file it fails to
+/// close as it is, so the name could send escape sequences to the terminal
+/// (#162). Other characters that `escape_controls` escapes, such as a
+/// right-to-left mark, cannot control a terminal and can be part of an
+/// ordinary name, so they are pulled.
+fn has_control_character(name: &str) -> bool {
+    name.chars().any(char::is_control)
+}
+
 /// Maps a normalized device path to its location under `output_dir`
 fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
     remote_path
@@ -276,6 +294,8 @@ mod tests {
         interrupted_reads: HashSet<String>,
         failing_lists: HashSet<String>,
         extra_names: BTreeMap<String, Vec<String>>,
+        /// Every path passed to `entry_kind`, `list_dir` or `copy_file`
+        used: Vec<String>,
     }
 
     impl MockFileSystem {
@@ -288,6 +308,7 @@ mod tests {
                 interrupted_reads: HashSet::new(),
                 failing_lists: HashSet::new(),
                 extra_names: BTreeMap::new(),
+                used: Vec::new(),
             }
         }
 
@@ -337,6 +358,7 @@ mod tests {
 
     impl DeviceFileSystem for MockFileSystem {
         async fn entry_kind(&mut self, path: &str) -> Result<DeviceEntryKind> {
+            self.used.push(path.to_owned());
             match self.entries.get(path) {
                 Some(MockEntry::File(_)) => Ok(DeviceEntryKind::File),
                 Some(MockEntry::Directory) => Ok(DeviceEntryKind::Directory),
@@ -346,6 +368,7 @@ mod tests {
         }
 
         async fn list_dir(&mut self, path: &str) -> Result<Vec<String>> {
+            self.used.push(path.to_owned());
             if self.failing_lists.contains(path) {
                 return Err(anyhow::anyhow!("Permission denied"));
             }
@@ -368,6 +391,7 @@ mod tests {
         }
 
         async fn copy_file(&mut self, path: &str, destination: &Path) -> Result<u64> {
+            self.used.push(path.to_owned());
             if self.failing_reads.contains(path) {
                 return Err(anyhow::anyhow!("Permission denied"));
             }
@@ -734,6 +758,75 @@ mod tests {
             result.errors.first().map(|e| e.path.as_str()),
             Some("/Media/..")
         );
+        Ok(())
+    }
+
+    /// Names of every file and folder under `dir`, at any depth
+    fn names_below(dir: &Path) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(current)? {
+                let entry = entry?;
+                names.push(entry.file_name().to_string_lossy().into_owned());
+                if entry.file_type()?.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// A name with a control character never reaches the device's file
+    /// functions, because idevice prints the path of a file it fails to close
+    /// as it is (#162). A right-to-left mark cannot control a terminal, and
+    /// can be part of an ordinary name, so it is pulled.
+    #[tokio::test]
+    async fn test_pull_refuses_names_with_control_characters() -> Result<()> {
+        let title = "/Media/\u{1b}]0;title\u{7}.txt";
+        let line = "/Media/a\nb.txt";
+        let erase = "/Media/\u{9b}2J";
+        let deleted = "/Media/x\u{7f}.txt";
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/ok.txt", "ok")
+            .file("/Media/\u{200f}name.txt", "right to left")
+            .file(title, "x")
+            .file(line, "x")
+            .file(deleted, "x")
+            .dir(erase)
+            .file(&format!("{erase}/inner.txt"), "x");
+        let output = TempDir::new()?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 2);
+        let mut refused: Vec<(&str, &str)> = result
+            .errors
+            .iter()
+            .map(|error| (error.path.as_str(), error.error.as_str()))
+            .collect();
+        refused.sort_unstable();
+        let message = "Device returned a name with control characters";
+        let mut expected = vec![
+            (title, message),
+            (line, message),
+            (deleted, message),
+            (erase, message),
+        ];
+        expected.sort_unstable();
+        assert_eq!(refused, expected);
+        let reached: Vec<&String> = file_system
+            .used
+            .iter()
+            .filter(|path| path.chars().any(char::is_control))
+            .collect();
+        assert_eq!(reached, Vec::<&String>::new());
+        let mut written = names_below(output.path())?;
+        written.sort_unstable();
+        assert_eq!(written, ["Media", "ok.txt", "\u{200f}name.txt"]);
         Ok(())
     }
 
