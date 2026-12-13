@@ -161,15 +161,13 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// `rename` replaces a symbolic link or hard link at `destination` instead of
 /// following it. If `destination` is a regular file, the new file gets at
 /// most its permissions: an earlier copy that its owner made private stays
-/// private, as it did when files were written in place.
-///
-/// This is best effort, like the collision checks of `device pull`: if the
-/// attributes of either file cannot be read, for example because an access
-/// control list denies it, the new file keeps its own permissions.
+/// private, as it did when files were written in place. If the attributes of
+/// `destination` cannot be read, for example because an access control list
+/// denies it, the new file keeps its own permissions.
 ///
 /// # Errors
-/// Returns an error if `partial` is no longer a regular file, or if its
-/// permissions cannot be set or it cannot be moved
+/// Returns an error if the permissions of `partial` cannot be narrowed (see
+/// [`narrow_permissions`]), or if it cannot be moved
 pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
     if let Ok(earlier) = fs::symlink_metadata(destination)
         && earlier.is_file()
@@ -185,24 +183,20 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
 /// The mode is read and set through one descriptor, opened without following
 /// a link. Where another account can write to the output directory, it may
 /// swap `partial` between the steps, but whatever is there then only loses
-/// bits, and a link is refused (#183). If `partial` cannot be opened because
-/// access is denied, its permissions are left as they are.
+/// bits, and a link is refused (#183).
+///
+/// # Errors
+/// Returns an error if `partial` is a link or not a regular file, or if it
+/// can be opened neither for reading nor for writing. Moving it into place
+/// regardless could leave a file with wider permissions than the one it
+/// replaces.
 fn narrow_permissions(partial: &Path, allowed: u32) -> Result<()> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
-    )]
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(IDENTITY_OPEN_FLAGS)
-        .open(partial);
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to open {}", partial.display()));
-        }
-    };
+    let file = open_without_following(partial).with_context(|| {
+        format!(
+            "Failed to open {} to set its permissions",
+            partial.display()
+        )
+    })?;
     let metadata = file
         .metadata()
         .with_context(|| format!("Failed to read the attributes of {}", partial.display()))?;
@@ -218,6 +212,29 @@ fn narrow_permissions(partial: &Path, allowed: u32) -> Result<()> {
             .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
     }
     Ok(())
+}
+
+/// Opens the file at `path` without following a link, for reading, or for
+/// writing if reading is denied
+///
+/// Through either, its owner can read and set its permissions, whatever its
+/// mode allows. Neither truncates it.
+fn open_without_following(path: &Path) -> io::Result<File> {
+    let open = |options: &mut OpenOptions| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
+        )]
+        let opened = options.custom_flags(IDENTITY_OPEN_FLAGS).open(path);
+        opened
+    };
+    open(OpenOptions::new().read(true)).or_else(|error| {
+        if error.kind() == ErrorKind::PermissionDenied {
+            open(OpenOptions::new().write(true))
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Removes the temporary file `partial` after writing it failed with `error`
@@ -941,11 +958,18 @@ mod tests {
         assert_eq!(mode(&link)?, 0o666);
         assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
 
-        // A new file that cannot be opened keeps its own permissions, but is
-        // still moved: narrowing them is best effort.
-        let earlier = new_file("earlier", 0o600)?;
-        move_into_place(&new_file("partial-5", 0o200)?, &earlier)?;
-        assert_eq!(mode(&earlier)?, 0o200);
+        // A new file that its owner cannot read is still narrowed, through
+        // a descriptor opened for writing.
+        let readable = new_file("readable", 0o600)?;
+        move_into_place(&new_file("partial-5", 0o244)?, &readable)?;
+        assert_eq!(mode(&readable)?, 0o200);
+
+        // One that can be opened neither way is not moved, rather than
+        // replacing a private file with one that others can read.
+        let private_again = new_file("private-again", 0o600)?;
+        let unopenable = new_file("partial-6", 0o044)?;
+        assert!(move_into_place(&unopenable, &private_again).is_err());
+        assert_eq!(fs::read_to_string(&private_again)?, "private-again");
         Ok(())
     }
 
