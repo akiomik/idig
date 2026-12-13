@@ -52,8 +52,8 @@ const SEARCH_DIR_FLAGS: OFlags =
 #[cfg(not(target_os = "macos"))]
 const SEARCH_DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
-/// How `FileIdentity::of` opens a file: without following a link, and
-/// without waiting for a writer to open a pipe
+/// How `FileIdentity::of` and `narrow_permissions` open a file: without
+/// following a link, and without waiting for a writer to open a pipe
 const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Creates `dir` and its missing parents below `output_dir`, one at a time
@@ -166,17 +166,58 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// This is best effort, like the collision checks of `device pull`: if the
 /// attributes of either file cannot be read, for example because an access
 /// control list denies it, the new file keeps its own permissions.
+///
+/// # Errors
+/// Returns an error if `partial` is no longer a regular file, or if its
+/// permissions cannot be set or it cannot be moved
 pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
-    if let (Ok(earlier), Ok(new)) = (fs::symlink_metadata(destination), fs::metadata(partial)) {
-        let mode = new.permissions().mode() & 0o7777;
-        let narrowed = mode & earlier.permissions().mode();
-        if earlier.is_file() && narrowed != mode {
-            fs::set_permissions(partial, fs::Permissions::from_mode(narrowed))
-                .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
-        }
+    if let Ok(earlier) = fs::symlink_metadata(destination)
+        && earlier.is_file()
+    {
+        narrow_permissions(partial, earlier.permissions().mode())?;
     }
     fs::rename(partial, destination)
         .with_context(|| format!("Failed to move {} into place", destination.display()))
+}
+
+/// Removes the permission bits of `partial` that `allowed` does not have
+///
+/// The mode is read and set through one descriptor, opened without following
+/// a link. Where another account can write to the output directory, it may
+/// swap `partial` between the steps, but whatever is there then only loses
+/// bits, and a link is refused (#183). If `partial` cannot be opened because
+/// access is denied, its permissions are left as they are.
+fn narrow_permissions(partial: &Path, allowed: u32) -> Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
+    )]
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(IDENTITY_OPEN_FLAGS)
+        .open(partial);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to open {}", partial.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to read the attributes of {}", partial.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{} is no longer a regular file",
+        partial.display()
+    );
+    let mode = metadata.permissions().mode() & 0o7777;
+    let narrowed = mode & allowed;
+    if narrowed != mode {
+        file.set_permissions(fs::Permissions::from_mode(narrowed))
+            .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
+    }
+    Ok(())
 }
 
 /// Removes the temporary file `partial` after writing it failed with `error`
@@ -899,6 +940,39 @@ mod tests {
         move_into_place(&new_file("partial-4", 0o666)?, &link)?;
         assert_eq!(mode(&link)?, 0o666);
         assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
+
+        // A new file that cannot be opened keeps its own permissions, but is
+        // still moved: narrowing them is best effort.
+        let earlier = new_file("earlier", 0o600)?;
+        move_into_place(&new_file("partial-5", 0o200)?, &earlier)?;
+        assert_eq!(mode(&earlier)?, 0o200);
+        Ok(())
+    }
+
+    /// Where another account can write to the output directory, it may swap
+    /// the temporary file for a link to one of your files. Its permissions are
+    /// read and set through one descriptor that does not follow the link, so
+    /// the file it leads to keeps its own (#183).
+    #[cfg(unix)]
+    #[test]
+    fn test_move_into_place_does_not_change_permissions_through_a_link() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let yours = output.path().join("yours");
+        fs::write(&yours, "yours")?;
+        fs::set_permissions(&yours, fs::Permissions::from_mode(0o644))?;
+        let destination = output.path().join("destination");
+        fs::write(&destination, "earlier")?;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+        let partial = output.path().join("partial");
+        symlink(&yours, &partial)?;
+
+        let result = move_into_place(&partial, &destination);
+
+        assert!(result.is_err());
+        assert_eq!(fs::metadata(&yours)?.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&destination)?, "earlier");
         Ok(())
     }
 
