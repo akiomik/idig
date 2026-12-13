@@ -41,7 +41,9 @@ jobs:
           TZ: 'Asia/Tokyo'
 
   # Mutates the code a pull request changes and fails if the tests still
-  # pass, which shows the change is not really tested. Settings are in
+  # pass, which shows the change is not really tested. cargo-mutants also
+  # counts the lines next to deleted ones as changed, so a deletion can
+  # report untested code just above or below it. Settings are in
   # .cargo/mutants.toml.
   mutants:
     name: Mutation Testing
@@ -64,11 +66,12 @@ jobs:
       # HEAD is the pull request merged into the base, and HEAD^1 is that
       # base. Unlike the base branch, both stay the same when the job is
       # rerun. Git quotes non-ASCII file names unless quotePath is off, and
-      # cargo-mutants cannot read quoted names.
+      # cargo-mutants cannot read quoted names. The diff goes outside the
+      # checkout, where no file of the pull request can be in its way.
       - name: Mutate the changed code
         run: |
-          git -c core.quotePath=false diff HEAD^1 HEAD -- > pr.diff
-          cargo mutants --in-place --in-diff pr.diff
+          git -c core.quotePath=false diff HEAD^1 HEAD -- > "${RUNNER_TEMP}/pr.diff"
+          cargo mutants --in-place --in-diff "${RUNNER_TEMP}/pr.diff"
         env:
           TZ: 'Asia/Tokyo'
       - name: Keep the results
