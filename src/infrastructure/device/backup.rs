@@ -579,8 +579,8 @@ fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Resul
 /// earlier one. Renaming replaces the entry, so nothing is written through a
 /// link put at Info.plist after the area check, or into a file that a hard
 /// link shares with a snapshot of the backup (#134, #180). As when the
-/// earlier file was written into, the new one keeps its permissions, and is
-/// synced before it is reported written.
+/// earlier file was written into, the new one keeps its nine permission
+/// bits, and is synced before it is reported written.
 fn finalize_backup(
     backup_dir: &Path,
     device: &BackupDevice,
@@ -627,6 +627,8 @@ fn finalize_backup(
             file.set_permissions(Permissions::from_mode(mode))
         })
         .and_then(|()| file.write_all(&info))
+        // As `plist::to_file_xml` did. Only a crash would show the
+        // difference, so no test catches its removal.
         .and_then(|()| file.sync_all())
         .with_context(|| format!("Failed to write {}", partial.display()));
     drop(file);
