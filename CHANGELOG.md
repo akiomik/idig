@@ -87,10 +87,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the characters that change the direction of text, in names from a backup
   or a device and in error messages, instead of printing them as they are. A
   crafted backup could otherwise send escape sequences to the terminal, or
-  add lines to a table to forge its rows. A message that idevice prints
-  itself when a file on a device fails to close is not escaped yet
-  ([#162](https://github.com/akiomik/idig/issues/162))
+  add lines to a table to forge its rows
   ([#160](https://github.com/akiomik/idig/pull/160)).
+- `device pull` refuses files and folders whose names, as the phone lists
+  them, hold control characters, and reports each as an error. When a file on
+  the phone fails to close, idevice prints its path as it is, so a crafted
+  phone could otherwise send escape sequences to the terminal
+  ([#162](https://github.com/akiomik/idig/issues/162)).
 
 ## [0.3.0] - 2026-12-13
 
