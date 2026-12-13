@@ -12,12 +12,13 @@
 //!   destination is replaced, not written through, and a failed write keeps
 //!   an earlier copy.
 //! - A file that would replace one written earlier in the same run, under a
-//!   name the volume does not tell apart, is refused.
+//!   name the volume does not tell apart, is refused, and so is one whose
+//!   destination holds something that cannot be identified.
 
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -158,9 +159,11 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// file. The second one must not silently replace the first, so a run checks
 /// each destination against the files it already wrote.
 ///
-/// The checks are best effort. A file that can be neither checked by its path
-/// nor opened is not recorded or checked, so it is written as it was before
-/// these checks existed.
+/// A file is identified by its path or, when reading its attributes is
+/// denied, through a descriptor. Something at a destination that can be
+/// identified neither way may be a file from this run, so the file meant for
+/// that destination is refused. A file left there by an earlier run is then
+/// refused too, which only happens where you cannot read your own files.
 ///
 /// Known gap, deliberately left for now: on SMB shares without file IDs, the
 /// inode is made up from the names along the path, so two different files can
@@ -176,18 +179,29 @@ impl WrittenFiles {
     /// Records that `local` now holds the file from `source`
     ///
     /// Call this once the file is at its final name: some file systems, such
-    /// as SMB shares without file IDs, derive the inode from the name.
+    /// as SMB shares without file IDs, derive the inode from the name. A file
+    /// that cannot be identified is not recorded, and `written_to` then
+    /// refuses its path.
     pub fn record(&mut self, local: &Path, source: &str) {
-        if let Some(identity) = FileIdentity::of(local) {
+        if let Ok(Some(identity)) = FileIdentity::of(local) {
             self.sources.insert(identity, source.to_owned());
         }
     }
 
     /// Returns where the file this run already wrote to `local` came from,
     /// if it wrote one
-    pub fn written_to(&self, local: &Path) -> Option<&str> {
-        let identity = FileIdentity::of(local)?;
-        self.sources.get(&identity).map(String::as_str)
+    ///
+    /// # Errors
+    /// Returns an error if something at `local` cannot be identified, so that
+    /// it may be a file this run wrote
+    pub fn written_to(&self, local: &Path) -> Result<Option<&str>> {
+        let identity = FileIdentity::of(local).with_context(|| {
+            format!(
+                "Failed to check whether {} holds a file written earlier in this run",
+                local.display()
+            )
+        })?;
+        Ok(identity.and_then(|identity| self.sources.get(&identity).map(String::as_str)))
     }
 }
 
@@ -199,27 +213,38 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    /// The identity of the file at `path`, or `None` if it does not exist or
-    /// its attributes cannot be read
+    /// The identity of the file at `path`, or `None` if nothing that this run
+    /// could have written is there
     ///
     /// An access control list can deny reading a file's attributes by its
     /// path, but not through a descriptor for it, so the file is opened then.
     /// A link is not followed: this run never writes one. Nor does a pipe
     /// block the open.
-    fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path)
-            .or_else(|_| {
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(IDENTITY_OPEN_FLAGS)
-                    .open(path)
-                    .and_then(|file| file.metadata())
-            })
-            .ok()?;
-        Some(Self {
+    ///
+    /// # Errors
+    /// Returns the error from reading the attributes if something is at
+    /// `path` but can be neither checked nor opened
+    fn of(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => match OpenOptions::new()
+                .read(true)
+                .custom_flags(IDENTITY_OPEN_FLAGS)
+                .open(path)
+            {
+                Ok(file) => file.metadata()?,
+                // `O_NOFOLLOW` refuses a link with `ELOOP`.
+                Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(error),
+            },
+        };
+        Ok(Some(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
-        })
+        }))
     }
 }
 
@@ -239,16 +264,16 @@ mod tests {
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
 
-    /// Denies reading the attributes of the file or link at `path` itself,
-    /// even to its owner
+    /// Denies `rights`, which include reading attributes, on the file or link
+    /// at `path` itself, even to its owner
     ///
     /// `chmod` opens a pipe, which blocks, so a pipe is given the denial
     /// through its directory instead.
     #[cfg(target_os = "macos")]
-    fn deny_attributes(path: &Path) -> Result<()> {
+    fn deny(path: &Path, rights: &str) -> Result<()> {
         use std::process::Command;
         let status = Command::new("chmod")
-            .args(["-h", "+a", "everyone deny readattr"])
+            .args(["-h", "+a", &format!("everyone deny {rights}")])
             .arg(path)
             .status()?;
         anyhow::ensure!(status.success(), "chmod failed");
@@ -267,7 +292,9 @@ mod tests {
 
     /// A file whose attributes cannot be read is identified through a
     /// descriptor, and a link whose attributes cannot be read is not
-    /// followed: it is not the file it leads to
+    /// followed: it is not the file it leads to, and this run never writes a
+    /// link. A file that can be neither checked nor opened may be one from
+    /// this run, so it is an error, while nothing at all is not.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_identity_of_files_whose_attributes_are_denied() -> Result<()> {
@@ -275,19 +302,29 @@ mod tests {
         let dir = TempDir::new()?;
         let file = dir.path().join("file.txt");
         fs::write(&file, "data")?;
-        let expected = FileIdentity::of(&file);
+        let expected = FileIdentity::of(&file)?;
+        let unreadable = dir.path().join("unreadable.txt");
+        fs::write(&unreadable, "data")?;
         let link = dir.path().join("link.txt");
         symlink(&file, &link)?;
-        deny_attributes(&file)?;
-        deny_attributes(&link)?;
+        deny(&file, "readattr")?;
+        deny(&unreadable, "read,readattr")?;
+        deny(&link, "readattr")?;
 
         let of_file = FileIdentity::of(&file);
+        let of_unreadable = FileIdentity::of(&unreadable);
         let of_link = FileIdentity::of(&link);
+        let of_missing = FileIdentity::of(&dir.path().join("missing.txt"));
         allow_attributes(dir.path())?;
 
         assert!(expected.is_some());
-        assert_eq!(of_file, expected);
-        assert_eq!(of_link, None);
+        assert_eq!(of_file?, expected);
+        assert_eq!(
+            of_unreadable.map_err(|error| error.kind()),
+            Err(ErrorKind::PermissionDenied)
+        );
+        assert_eq!(of_link?, None);
+        assert_eq!(of_missing?, None);
         Ok(())
     }
 
@@ -315,7 +352,7 @@ mod tests {
         let identity = receiver.recv_timeout(Duration::from_secs(10));
         allow_attributes(dir.path())?;
 
-        assert!(identity.is_ok_and(|identity| identity.is_some()));
+        assert!(matches!(identity, Ok(Ok(Some(_)))), "{identity:?}");
         Ok(())
     }
 

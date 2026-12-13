@@ -110,7 +110,7 @@ impl PullService {
         if let Some(parent) = destination.parent() {
             create_dirs_below(output_dir, parent)?;
         }
-        if let Some(earlier) = written.written_to(&destination) {
+        if let Some(earlier) = written.written_to(&destination)? {
             anyhow::bail!(
                 "{} already holds {earlier} from this pull; the names differ only in case \
                  or in Unicode form, which this volume does not distinguish",

@@ -33,7 +33,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `extract` reports a file that would land on one it extracted earlier in the
   same run, instead of silently replacing it and counting both as extracted.
   This happens to paths that differ only in case or in Unicode form on a
-  volume that does not tell them apart, and to the same path in two domains
+  volume that does not tell them apart, and to the same path in two domains.
+  `extract` and `device pull` also check files whose attributes an access
+  control list hides, and refuse to replace something they cannot identify
   ([#150](https://github.com/akiomik/idig/pull/150)).
 
 ### Security

@@ -151,7 +151,7 @@ impl ExtractService {
         if let Some(parent) = dest_path.parent() {
             create_dirs_below(output_dir, parent)?;
         }
-        if let Some(earlier) = written.written_to(&dest_path) {
+        if let Some(earlier) = written.written_to(&dest_path)? {
             anyhow::bail!(
                 "{} already holds {earlier} from this extraction; the paths are the same, \
                  or differ only in case or in Unicode form, which this volume does not \
@@ -1201,6 +1201,77 @@ mod tests {
                 .collect();
             assert_eq!(failed, vec![SECOND_ID]);
         }
+        documents.child("notes.txt").assert("first");
+        Ok(())
+    }
+
+    /// Something at a destination that can be identified neither by its path
+    /// nor through a descriptor may be a file from this run, so it is not
+    /// replaced: the file meant for it is reported instead
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_refuses_destinations_it_cannot_identify() -> Result<()> {
+        use std::process::Command;
+        let output = TempDir::new()?;
+        let documents = output.child("Documents");
+        documents.create_dir_all()?;
+        // Files created in Documents deny reading them and their attributes,
+        // even to their owner, who can still write them.
+        let denied = Command::new("chmod")
+            .args([
+                "+a",
+                "everyone deny read,readattr,file_inherit,only_inherit",
+            ])
+            .arg(documents.path())
+            .status()?;
+        assert!(denied.success());
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(
+                extract_pair(
+                    ("AppDomain-com.example.one", "Documents/notes.txt"),
+                    ("AppDomain-com.example.two", "Documents/notes.txt"),
+                    output.path(),
+                )
+                .await,
+            );
+        }
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(output.path())
+            .status()?;
+        assert!(allowed.success());
+
+        // The first run writes the first file and reports the second. The
+        // second run cannot tell the first run's file from one of its own, so
+        // it reports both.
+        let outcomes = results
+            .into_iter()
+            .map(|result| {
+                result.map(|result| {
+                    let failed: Vec<(String, bool)> = result
+                        .errors
+                        .iter()
+                        .map(|error| {
+                            let unchecked = error.error.contains("Failed to check whether");
+                            (error.file_id.clone(), unchecked)
+                        })
+                        .collect();
+                    (result.extracted_count, failed)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            outcomes,
+            vec![
+                (1, vec![(SECOND_ID.to_owned(), true)]),
+                (
+                    0,
+                    vec![(FIRST_ID.to_owned(), true), (SECOND_ID.to_owned(), true)]
+                ),
+            ]
+        );
         documents.child("notes.txt").assert("first");
         Ok(())
     }
