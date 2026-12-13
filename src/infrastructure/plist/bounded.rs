@@ -9,17 +9,20 @@
 //! dropped, which aborts idig. These functions read the list as `plist` does,
 //! but give up once it expands far beyond what its size can hold, or nests
 //! deeper than a backup's lists do. They also refuse a date that `plist`
-//! panics on.
+//! panics on, and turn any other panic in `plist` into an error (#174).
 //!
-//! Two problems remain. A date after 9999 in an XML list still panics inside
-//! `plist`'s reader, before any event reaches these limits (#174). And the
-//! limits grow with the size of the list, which nothing bounds yet (#175).
+//! One problem remains: the limits grow with the size of the list, which
+//! nothing bounds yet (#175).
 
 use anyhow::{Result, bail, ensure};
 use plist::stream::{Event, OwnedEvent, Reader};
 use plist::{Date, Deserializer};
 use serde::de::DeserializeOwned;
+use std::cell::Cell;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Once;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many values a property list of `size` bytes may hold: strings,
@@ -146,17 +149,85 @@ impl<I: Iterator<Item = Result<OwnedEvent, plist::Error>>> Iterator for Limited<
     }
 }
 
+// `without_panics` turns panics into errors by unwinding, which
+// `panic = "abort"` turns off, and #174 would come back.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "`bounded` catches the panics of `plist` by unwinding, so it needs panic = \"unwind\" (#174)"
+);
+
+thread_local! {
+    /// Whether this thread is in `without_panics`, whose panics are errors
+    /// rather than messages on stderr
+    static CATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `read`, and turns a panic in it into an error (#174)
+///
+/// `plist` panics on some lists while it parses them, before any event
+/// reaches the limits: its XML reader on a date that is after 9999 in UTC,
+/// such as `9999-12-31T23:59:59-01:00`. While `read` runs, the panic hook
+/// leaves this thread's panics out of stderr, since the error says what the
+/// panic did.
+///
+/// That leaves out every panic on this thread while `read` runs, also one in
+/// the reader or in `T`'s `Deserialize`, which a caller might catch itself.
+/// idig's readers are files and byte slices, and its types derive
+/// `Deserialize`, so all such panics come from `plist`.
+fn without_panics<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    static QUIET_HOOK: Once = Once::new();
+    // A thread that is panicking, as in a `Drop` while unwinding, cannot set
+    // the hook: trying would poison `QUIET_HOOK` for every later read. Its
+    // panics are still caught, and left out of stderr only if an earlier
+    // read has set the hook.
+    if !thread::panicking() {
+        QUIET_HOOK.call_once(|| {
+            let earlier = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                if !CATCHING.with(Cell::get) {
+                    earlier(info);
+                }
+            }));
+        });
+    }
+    let catching = CATCHING.with(|catching| catching.replace(true));
+    let result = panic::catch_unwind(AssertUnwindSafe(read));
+    CATCHING.with(|now| now.set(catching));
+    result.unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("with no message");
+        bail!(
+            "The property list holds something that `plist` panics on ({message}), as a \
+             crafted one can, to crash idig"
+        )
+    })
+}
+
 /// Reads a property list as `T`, as `plist::from_reader` does, from the start
 /// of `reader` to its end
 ///
 /// `T` can be `plist::Value`, to read any list.
 ///
+/// While it reads, the panic hook leaves out every panic on this thread, also
+/// one in `reader` or in `T`'s `Deserialize` that they catch themselves. Use
+/// them only with readers and types that do not panic, such as files, byte
+/// slices and types that derive `Deserialize`.
+///
 /// # Errors
 ///
-/// Returns an error if the list cannot be read as `T`, or if it holds far
-/// more than its size allows
+/// Returns an error if the list cannot be read as `T`, if it holds far more
+/// than its size allows, or if `plist` panics on it
 #[inline]
-pub fn from_reader<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<T> {
+pub fn from_reader<T: DeserializeOwned>(reader: impl Read + Seek) -> Result<T> {
+    without_panics(move || read_limited(reader))
+}
+
+/// Reads a property list as `from_reader` does, but lets a panic in `plist`
+/// through
+fn read_limited<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<T> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
     #[expect(
@@ -199,10 +270,15 @@ pub fn from_reader<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<
 
 /// Reads a property list as `T` from `bytes`, as `plist::from_bytes` does
 ///
+/// While it reads, the panic hook leaves out every panic on this thread, also
+/// one in `reader` or in `T`'s `Deserialize` that they catch themselves. Use
+/// them only with readers and types that do not panic, such as files, byte
+/// slices and types that derive `Deserialize`.
+///
 /// # Errors
 ///
-/// Returns an error if the list cannot be read as `T`, or if it holds far
-/// more than its size allows
+/// Returns an error if the list cannot be read as `T`, if it holds far more
+/// than its size allows, or if `plist` panics on it
 #[inline]
 pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     from_reader(Cursor::new(bytes))
@@ -538,6 +614,25 @@ pub(crate) mod tests {
                 )
             );
         }
+    }
+
+    /// A date after 9999 in UTC, which `plist`'s XML reader panics on, is
+    /// refused as an error (#174)
+    #[test]
+    fn test_refuses_a_date_that_plist_panics_on() {
+        let list = b"<plist><array><date>9999-12-31T23:59:59-01:00</date></array></plist>";
+
+        let error = from_bytes::<Value>(list)
+            .err()
+            .map(|error| error.to_string());
+
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "The property list holds something that `plist` panics on (local datetime out \
+                 of valid range), as a crafted one can, to crash idig"
+            )
+        );
     }
 
     /// More than one value is refused, as `plist` does (#170)
