@@ -178,7 +178,8 @@ fn without_panics<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
     static QUIET_HOOK: Once = Once::new();
     // A thread that is panicking, as in a `Drop` while unwinding, cannot set
     // the hook: trying would poison `QUIET_HOOK` for every later read. Its
-    // panics are still caught, only not left out of stderr.
+    // panics are still caught, and left out of stderr only if an earlier
+    // read has set the hook.
     if !thread::panicking() {
         QUIET_HOOK.call_once(|| {
             let earlier = panic::take_hook();
@@ -209,6 +210,11 @@ fn without_panics<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
 /// of `reader` to its end
 ///
 /// `T` can be `plist::Value`, to read any list.
+///
+/// While it reads, the panic hook leaves out every panic on this thread, also
+/// one in `reader` or in `T`'s `Deserialize` that they catch themselves. Use
+/// them only with readers and types that do not panic, such as files, byte
+/// slices and types that derive `Deserialize`.
 ///
 /// # Errors
 ///
@@ -263,6 +269,11 @@ fn read_limited<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<T> 
 }
 
 /// Reads a property list as `T` from `bytes`, as `plist::from_bytes` does
+///
+/// While it reads, the panic hook leaves out every panic on this thread, also
+/// one in `reader` or in `T`'s `Deserialize` that they catch themselves. Use
+/// them only with readers and types that do not panic, such as files, byte
+/// slices and types that derive `Deserialize`.
 ///
 /// # Errors
 ///
