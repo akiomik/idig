@@ -476,13 +476,14 @@ mod tests {
         Ok(())
     }
 
-    /// A damaged file is refused before its output is created (#119)
+    /// A damaged file leaves no output behind (#119)
     ///
     /// The output is created with `create_new`, so an earlier file is never
     /// emptied. Without the check of the lengths, a damaged file would leave
     /// an empty or partial output behind. 32 bytes are whole AES blocks, so a
     /// check for whole blocks alone would let them through, though they are
-    /// too long for the 15 bytes the backup lists.
+    /// too long for the 15 bytes the backup lists. The intact file is written
+    /// first, so that the errors cannot come from a broken fixture.
     #[test]
     fn test_damaged_file_creates_no_output() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -491,6 +492,7 @@ mod tests {
         let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, metadata)?;
         let stored = temp.path().join(&id[..2]).join(id);
+        backup.write_file(&file, &temp.path().join("intact.txt"))?;
 
         for len in [0, 15, 32] {
             fs::OpenOptions::new()
@@ -501,7 +503,10 @@ mod tests {
 
             let result = backup.write_file(&file, &destination);
 
-            assert!(result.is_err(), "{len}");
+            assert!(
+                result.is_err_and(|error| format!("{error:#}").contains("The encrypted data")),
+                "{len}"
+            );
             assert!(!destination.try_exists()?, "{len}");
         }
         Ok(())
