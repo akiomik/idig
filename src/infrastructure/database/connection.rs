@@ -41,10 +41,13 @@ impl DatabaseConnection {
         // Finder stores a regular file here, and only regular files beside
         // it. SQLite would follow a link here, and read the journal beside
         // its target (#145). It would wait for a writer to open a pipe here
-        // or at the journal, and it reports a link beside the database only
-        // as a file it cannot open. An empty file holds no backup's file
-        // list, and SQLite would delete a write-ahead log beside it on the
-        // first read, even read-only. If nothing is here, SQLite reports it.
+        // or at the journal. It does not open a link beside the database,
+        // but depending on the file and what the link leads to, it takes the
+        // link for a journal that holds a change, ignores it, or fails with
+        // "unable to open database file". An empty file holds no backup's
+        // file list, and SQLite would delete a write-ahead log beside it on
+        // the first read, even read-only. If nothing is here, SQLite reports
+        // it.
         let check = |candidate: &Path| {
             open_backup_file(candidate)
                 .map_err(|error| DbErr::Conn(RuntimeErr::Internal(format!("{error:#}"))))

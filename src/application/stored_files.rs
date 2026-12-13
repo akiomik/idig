@@ -42,6 +42,10 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
 
 /// How `open_backup_file` opens a file: without following a link at it, and
 /// without waiting for a writer to open a pipe
+///
+/// `O_NONBLOCK` stays set on the file that is returned. Reads of a regular
+/// file ignore it on the file systems that macOS comes with, and clearing it
+/// would need `fcntl`, which is unsafe to call.
 const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Opens the backup's file at `path` for reading, such as its `Manifest.db`,
@@ -434,7 +438,7 @@ pub mod tests {
         Ok(())
     }
 
-    /// Whether the file at `path` has the extended attribute `name`
+    /// The permission bits of the file at `path`
     fn mode_of(path: &Path) -> Result<u32> {
         use std::os::unix::fs::PermissionsExt as _;
         Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
@@ -529,6 +533,35 @@ pub mod tests {
 
         assert!(message.contains("is not a regular file"), "{message}");
         assert!(fs::symlink_metadata(&copy).is_err());
+        Ok(())
+    }
+
+    /// A link swapped in since `stored_file` checked is refused too, and a
+    /// file that is gone is reported, rather than copied as empty
+    #[test]
+    fn test_copies_only_what_is_still_there() -> Result<()> {
+        let temp = TempDir::new()?;
+        let elsewhere = temp.child("elsewhere");
+        elsewhere.write_str("private")?;
+        let linked = temp.path().join("linked");
+        symlink(elsewhere.path(), &linked)?;
+
+        let link_message = error_of(copy_stored_file(&linked, &temp.path().join("copy")));
+        let gone_message = error_of(copy_stored_file(
+            &temp.path().join("gone"),
+            &temp.path().join("other"),
+        ));
+
+        assert!(
+            link_message.contains("is a symbolic link"),
+            "{link_message}"
+        );
+        assert!(
+            gone_message.contains("is no longer there"),
+            "{gone_message}"
+        );
+        assert!(fs::symlink_metadata(temp.path().join("copy")).is_err());
+        assert!(fs::symlink_metadata(temp.path().join("other")).is_err());
         Ok(())
     }
 
