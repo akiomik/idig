@@ -35,9 +35,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// the reference to it, and for the end of an array or a dictionary, the
 /// marker at its start; in an XML list, a tag. Each child declared takes the
 /// byte of its reference. So a list holds at most about two a byte, unless
-/// it refers to an array or a dictionary more than once. Apple's writer does
-/// not: it writes one again for each place it occurs, even where that is the
-/// same object. This allows four a byte.
+/// it refers to an array or a dictionary more than once without holding it
+/// again. Apple's writer writes an array or a dictionary out again for each
+/// place it occurs, even where that is the same object, so each time it is
+/// read is paid for in bytes. This allows four a byte.
 const fn value_limit(size: u64) -> u64 {
     size.saturating_mul(4).saturating_add(64)
 }
@@ -45,9 +46,9 @@ const fn value_limit(size: u64) -> u64 {
 /// How many bytes of strings and data a property list of `size` bytes may
 /// hold
 ///
-/// Apple's writer stores a string or data that occurs more than once only
-/// once, and refers to it each time, so a list can hold more of them than its
-/// size. A crafted one can hold about a quarter of the square of its size.
+/// Apple's writer can store a string or data once and refer to it from each
+/// place it occurs, so a list can hold more of them than its size. A crafted
+/// one can hold about a quarter of the square of its size.
 /// This allows sixteen times its size, and at least 64 MiB.
 fn content_limit(size: u64) -> u64 {
     size.saturating_mul(16).max(64 << 20)
@@ -380,8 +381,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A short string referred to many times, as Apple's writer does for a
-    /// key or a value that repeats, is read (#170)
+    /// A short string referred to many times, as Apple's writer can do for
+    /// a key or a value that repeats, is read (#170)
     #[test]
     fn test_reads_short_content_referred_to_many_times() -> Result<()> {
         let mut key = long_object(0x50, 18);

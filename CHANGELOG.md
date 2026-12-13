@@ -120,8 +120,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   more than its size can, as a crafted binary list that refers to an array
   more than once can. Such a list could make `list`, `search`, `extract` and
   `device backup` use up memory. They also refuse one that nests arrays and
-  dictionaries more than 128 deep, or that holds a date before the year 0,
-  instead of crashing ([#173](https://github.com/akiomik/idig/pull/173)).
+  dictionaries more than 128 deep, instead of crashing, and one that holds a
+  date before the year 0, which made `list`, `search` and `extract` crash in
+  an `Info.plist` or `Manifest.plist`
+  ([#173](https://github.com/akiomik/idig/pull/173)).
 
 ## [0.3.0] - 2026-12-13
 
