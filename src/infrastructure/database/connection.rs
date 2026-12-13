@@ -37,8 +37,9 @@ impl DatabaseConnection {
         // otherwise roll back a journal beside the database, or apply a
         // write-ahead log to it (#132). For a database in write-ahead log
         // mode, SQLite still adds a `-shm` file and an empty log if they are
-        // missing. Neither holds anything from the backup, and SQLite expects
-        // them there.
+        // missing, rebuilds a stale `-shm` file, and gives an empty log the
+        // database's permissions. None of these hold anything from the
+        // backup, and SQLite expects them there.
         let options = SqliteConnectOptions::new()
             .filename(&file_name)
             .read_only(true);
@@ -104,16 +105,19 @@ fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
 /// Explains `error` from the first read of the database at `file_name`
 ///
 /// A read-only connection fails with `SQLITE_READONLY_ROLLBACK` when a
-/// journal beside the database holds a change that was never finished, which
-/// a read-write connection would roll back.
+/// journal beside the database may hold a change that was never finished.
+/// A read-write connection would roll it back, or delete the journal if it
+/// turned out to hold none, but `SQLite` cannot tell which without writing,
+/// nor when it cannot read the journal.
 fn read_error(file_name: &Path, error: Error) -> DbErr {
     if let Error::Database(database_error) = &error
         && database_error.code().as_deref() == Some(SQLITE_READONLY_ROLLBACK)
     {
         return DbErr::Conn(RuntimeErr::Internal(format!(
-            "{name}-journal holds an unfinished change to {name}, for example from an \
-             interrupted backup. idig reads backups without changing them, so it does \
-             not roll the change back; opening a copy of the backup with sqlite3 would.",
+            "{name}-journal may hold an unfinished change to {name}, for example from \
+             an interrupted backup, which SQLite would roll back before reading. idig \
+             reads backups without changing them. To read this one, copy the backup \
+             folder and open the copy's Manifest.db once with sqlite3.",
             name = file_name.display()
         )));
     }
