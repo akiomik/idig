@@ -10,6 +10,10 @@
 //! but give up once it expands far beyond what its size can hold, or nests
 //! deeper than a backup's lists do. They also refuse a date that `plist`
 //! panics on.
+//!
+//! Two problems remain. A date after 9999 in an XML list still panics inside
+//! `plist`'s reader, before any event reaches these limits (#174). And the
+//! limits grow with the size of the list, which nothing bounds yet (#175).
 
 use anyhow::{Result, bail, ensure};
 use plist::stream::{Event, OwnedEvent, Reader};
@@ -31,8 +35,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// the reference to it, and for the end of an array or a dictionary, the
 /// marker at its start; in an XML list, a tag. Each child declared takes the
 /// byte of its reference. So a list holds at most about two a byte, unless
-/// it refers to an array or a dictionary more than once, which Apple's
-/// writer does not do. This allows four a byte.
+/// it refers to an array or a dictionary more than once. Apple's writer does
+/// not: it writes one again for each place it occurs, even where that is the
+/// same object. This allows four a byte.
 const fn value_limit(size: u64) -> u64 {
     size.saturating_mul(4).saturating_add(64)
 }
@@ -467,10 +472,14 @@ pub(crate) mod tests {
         let first = dated(-63_145_526_400.0)?;
         let before = dated(-63_145_526_401.0)?;
 
+        // The year -1 in UTC
+        let xml = b"<plist><array><date>0000-01-01T00:00:00+01:00</date></array></plist>";
+
         let value: Value = from_bytes(&first)?;
         let errors = [
             from_bytes::<Value>(&before).err(),
             from_bytes::<Vec<String>>(&before).err(),
+            from_bytes::<Value>(xml).err(),
         ];
 
         let date = Date::from_xml_format("0000-01-01T00:00:00Z")?;
