@@ -115,7 +115,8 @@ idig device backup --output ~/idig-backups
      (`~/Library/Application Support/MobileSync/Backup`), so that Finder's
      backups stay untouched, also when it is linked into the output
      directory. It also refuses any change the device asks for outside
-     `<OUTPUT>/<UDID>`, or through a symbolic link inside it.
+     `<OUTPUT>/<UDID>`, or through a symbolic link inside it, and the backup
+     then fails.
    - Only one backup of a device can run at a time. If Finder or another tool
      is backing up or syncing the device, idig stops with an error.
    - idig reports success only after the device confirms that the backup

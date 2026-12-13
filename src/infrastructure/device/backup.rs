@@ -21,7 +21,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf, absolute};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
@@ -63,7 +63,7 @@ fn finder_backup_root() -> Option<PathBuf> {
 fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
     let resolved = resolve_path(path);
     let protected = resolve_path(protected_root);
-    if resolved.starts_with(&protected) {
+    if starts_with_ignoring_case(&resolved, &protected) {
         return Err(anyhow::anyhow!(
             "Refusing to write into Finder's backup directory ({}). \
              Choose another output directory so Finder's backups stay untouched.",
@@ -73,39 +73,84 @@ fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Makes `path` absolute and resolves symbolic links in the part of it that
-/// exists, so that different spellings of the same directory compare equal
+/// Whether `path` is `prefix` or lies inside it, ignoring case
+///
+/// The names in a resolved path that do not exist yet keep the case they were
+/// given. A case-insensitive volume, as macOS's usually is, creates a name
+/// in another case as the same directory, so case is ignored. On a
+/// case-sensitive volume, this also matches names that differ from `prefix`
+/// only in case, which is safe for a refusal.
+fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
+    let folded = |component: Component<'_>| component.as_os_str().to_string_lossy().to_lowercase();
+    let mut components = path.components();
+    prefix.components().all(|expected| {
+        components
+            .next()
+            .is_some_and(|component| folded(component) == folded(expected))
+    })
+}
+
+/// Makes `path` absolute and resolves it as macOS will once the directories
+/// that do not exist yet are created, so that different spellings of the
+/// same directory compare equal
+///
+/// macOS resolves the part that exists, through links. A name that does not
+/// exist yet will be created as a directory, so `..` after it leads back to
+/// the directory before it. From there, the rest is resolved again, since it
+/// may lead through links again.
 fn resolve_path(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
+    let mut unresolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
+    loop {
+        let Some((resolved, missing)) = resolve_existing(&unresolved) else {
+            return unresolved;
+        };
+        // `missing` starts with a name that does not exist, so the first `..`
+        // after a name cancels that name, unless the existing part is no
+        // directory. Only the first: after it, the rest may exist.
+        let mut rest = Vec::with_capacity(missing.len());
+        let mut leading_back = false;
+        for component in missing {
+            if !leading_back
+                && component == Component::ParentDir
+                && matches!(rest.last(), Some(Component::Normal(_)))
+            {
+                rest.pop();
+                leading_back = true;
+            } else {
+                rest.push(component);
+            }
+        }
+        let joined = rest
+            .iter()
+            .fold(resolved, |resolved, component| resolved.join(component));
+        if leading_back {
+            unresolved = joined;
+        } else {
+            return joined;
+        }
+    }
+}
 
-    let mut existing = absolute.as_path();
+/// Splits `path` into its longest leading part that exists, resolved, and
+/// the components after it
+fn resolve_existing(path: &Path) -> Option<(PathBuf, Vec<Component<'_>>)> {
+    let mut existing = path;
     let mut missing = Vec::new();
     loop {
         if let Ok(resolved) = existing.canonicalize() {
-            // Nothing after `existing` exists yet, so none of it is a link,
-            // and `..` there leads back to the directory before it.
-            return missing
-                .iter()
-                .rev()
-                .fold(resolved, |mut resolved, component| {
-                    if *component == Component::ParentDir {
-                        resolved.pop();
-                    } else {
-                        resolved.push(component);
-                    }
-                    resolved
-                });
+            missing.reverse();
+            return Some((resolved, missing));
         }
         match (existing.parent(), existing.components().next_back()) {
             (Some(parent), Some(last)) => {
                 missing.push(last);
                 existing = parent;
             }
-            _ => return absolute,
+            _ => return None,
         }
     }
 }
@@ -278,7 +323,7 @@ impl DeviceBackup {
         // Best effort: the backup is complete even if the goodbye is lost.
         drop(client.disconnect().await);
 
-        check_response(response.as_ref())
+        check_response(response.as_ref(), delegate.refusal())
     }
 }
 
@@ -317,10 +362,19 @@ async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fails unless the device's final response reports success
+/// Fails if idig refused a change that the device asked for, or unless the
+/// device's final response reports success
 ///
-/// No response means the device disconnected before reporting the result.
-fn check_response(response: Option<&Dictionary>) -> Result<()> {
+/// idevice reports a refused change to the device as a failed operation and
+/// goes on, and the device may still report success. No response means the
+/// device disconnected before reporting the result.
+fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Result<()> {
+    if let Some(refusal) = refusal {
+        anyhow::bail!(
+            "The backup is incomplete, because idig refused a change that the device asked \
+             for: {refusal}"
+        );
+    }
     let response =
         response.context("The device disconnected before reporting the result of the backup")?;
     let description = response
@@ -626,6 +680,8 @@ struct BackupArea {
     entry: (u64, u64),
     /// Where the device's directory leads
     target: (u64, u64),
+    /// The first change refused, which fails the backup
+    refusal: OnceLock<String>,
 }
 
 impl BackupArea {
@@ -688,19 +744,34 @@ impl BackupArea {
             dir: device_dir.to_path_buf(),
             entry: identity(&std_fs::symlink_metadata(device_dir)?),
             target: device_target,
+            refusal: OnceLock::new(),
         })
     }
 
     /// Fails unless the device may change `path`, which must lie strictly
     /// inside its directory
     fn ensure_changeable(&self, path: &Path) -> io::Result<()> {
-        self.check(path, false)
+        self.record(self.check(path, false))
     }
 
     /// Like [`Self::ensure_changeable`], but also allows the device's
     /// directory itself, which creating changes nothing in
     fn ensure_creatable_dir(&self, path: &Path) -> io::Result<()> {
-        self.check(path, true)
+        self.record(self.check(path, true))
+    }
+
+    /// Keeps the first refusal in `checked`, so that it fails the backup
+    /// even if the device goes on and reports success
+    fn record(&self, checked: io::Result<()>) -> io::Result<()> {
+        if let Err(error) = &checked {
+            self.refusal.get_or_init(|| error.to_string());
+        }
+        checked
+    }
+
+    /// The first change refused, if any
+    fn refusal(&self) -> Option<&str> {
+        self.refusal.get().map(String::as_str)
     }
 
     /// Walks up from `path` to the device's directory
@@ -777,6 +848,11 @@ struct ProgressDelegate<F> {
 }
 
 impl<F> ProgressDelegate<F> {
+    /// The first change refused, if any, which fails the backup
+    fn refusal(&self) -> Option<&str> {
+        self.area.refusal()
+    }
+
     /// # Errors
     /// Returns an error if the device's directory cannot be read
     fn new(on_progress: F, device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
@@ -1057,6 +1133,41 @@ mod tests {
         Ok(())
     }
 
+    /// Once `..` leads back to a directory that exists, the rest of the path
+    /// is resolved as macOS resolves it, through links
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_path_follows_links_after_leading_back() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let root = temp.path().canonicalize()?;
+        create_dir_all(temp.path().join("storage/current"))?;
+        symlink("storage/current", temp.path().join("current"))?;
+
+        let path = temp.path().join("missing/../current/../backups");
+        let deeper = temp.path().join("a/b/../../current/../backups");
+
+        assert_eq!(resolve_path(&path), root.join("storage/backups"));
+        assert_eq!(resolve_path(&deeper), root.join("storage/backups"));
+        Ok(())
+    }
+
+    /// Where Finder's directory does not exist yet, a name that differs from
+    /// it only in case is refused, since a case-insensitive volume would
+    /// create it as Finder's directory
+    #[test]
+    fn test_ensure_outside_refuses_finder_directory_in_another_case() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        create_dir_all(temp.path().join("MobileSync"))?;
+        let protected = temp.path().join("MobileSync/Backup");
+
+        assert!(ensure_outside(&temp.path().join("MobileSync/backup"), &protected).is_err());
+        assert!(ensure_outside(&temp.path().join("MobileSync/BACKUP/x"), &protected).is_err());
+        assert!(ensure_outside(&temp.path().join("mobilesync/backup"), &protected).is_err());
+        assert!(ensure_outside(&temp.path().join("MobileSync/Backups"), &protected).is_ok());
+        assert!(ensure_outside(&temp.path().join("MobileSync"), &protected).is_ok());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_ensure_outside_sees_through_symlinks() -> anyhow::Result<()> {
@@ -1075,13 +1186,13 @@ mod tests {
         let mut response = Dictionary::new();
         response.insert("ErrorCode".to_owned(), 0.into());
 
-        assert!(check_response(Some(&response)).is_ok());
+        assert!(check_response(Some(&response), None).is_ok());
     }
 
     #[test]
     fn test_check_response_requires_a_result() {
-        assert!(check_response(None).is_err());
-        assert!(check_response(Some(&Dictionary::new())).is_err());
+        assert!(check_response(None, None).is_err());
+        assert!(check_response(Some(&Dictionary::new()), None).is_err());
     }
 
     #[test]
@@ -1093,7 +1204,7 @@ mod tests {
             "Insufficient free disk space".into(),
         );
 
-        let result = check_response(Some(&response));
+        let result = check_response(Some(&response), None);
 
         assert!(result.is_err());
         if let Err(error) = result {
@@ -1905,6 +2016,52 @@ mod tests {
             device_dir,
             finder,
         })
+    }
+
+    /// idevice tells the device that a refused change failed and goes on, so a
+    /// refusal fails the backup even if the device then reports success
+    #[tokio::test]
+    async fn test_a_refused_change_fails_the_backup() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        write(ws.device_dir.join("file"), "data")?;
+        let mut success = Dictionary::new();
+        success.insert("ErrorCode".to_owned(), 0.into());
+        let delegate = ProgressDelegate::new(|_| {}, &ws.device_dir, None)?;
+        let copying = ProgressDelegate::new(|_| {}, &ws.device_dir, None)?;
+
+        delegate
+            .create_dir_all(&ws.device_dir.join("Snapshot"))
+            .await?;
+        let before = check_response(Some(&success), delegate.refusal());
+        let refused = delegate.create_dir_all(&ws.output.join("elsewhere")).await;
+        let copied = copying
+            .copy(&ws.device_dir.join("file"), &ws.output.join("copy"))
+            .await;
+        delegate
+            .create_dir_all(&ws.device_dir.join("Later"))
+            .await?;
+
+        assert!(before.is_ok());
+        assert!(refused.is_err());
+        assert!(copied.is_err());
+        for refusal in [delegate.refusal(), copying.refusal()] {
+            let result = check_response(Some(&success), refusal);
+            assert!(
+                result.is_err_and(|error| error.to_string().contains("refused a change")),
+                "{refusal:?}"
+            );
+        }
+        assert!(
+            delegate
+                .refusal()
+                .is_some_and(|refusal| refusal.contains("elsewhere"))
+        );
+        assert!(
+            copying
+                .refusal()
+                .is_some_and(|refusal| refusal.contains("copy"))
+        );
+        Ok(())
     }
 
     #[tokio::test]
