@@ -907,12 +907,17 @@ impl BackupArea {
             };
             // Without Full Disk Access, macOS denies access to Finder's
             // backups. Where they lead is then unknown, so the backup stops.
+            // So does a link loop, which access would not resolve.
             let unchecked = |error: io::Error| {
+                let advice = if error.kind() == io::ErrorKind::PermissionDenied {
+                    " Grant Full Disk Access to your terminal application."
+                } else {
+                    ""
+                };
                 io::Error::new(
                     error.kind(),
                     format!(
-                        "Failed to check Finder's backup directory ({}): {error}. Grant Full \
-                         Disk Access to your terminal application.",
+                        "Failed to check Finder's backup directory ({}): {error}.{advice}",
                         root.display()
                     ),
                 )
@@ -2440,10 +2445,16 @@ mod tests {
         let ws = workspace()?;
         let finder = ws.mobile_sync().join("Loop");
         symlink(&finder, &finder)?;
+        symlink(ws.finder.join("b"), ws.finder.join("a"))?;
+        symlink(ws.finder.join("a"), ws.finder.join("b"))?;
 
-        let area = BackupArea::new(&ws.device_dir, Some(&finder));
+        let itself = BackupArea::new(&ws.device_dir, Some(&finder));
+        let backups = BackupArea::new(&ws.device_dir, Some(&ws.finder));
 
-        assert!(area.is_err());
+        // Full Disk Access would not resolve a loop, so it is not suggested.
+        for area in [itself, backups] {
+            assert!(area.is_err_and(|error| !error.to_string().contains("Full Disk Access")));
+        }
         Ok(())
     }
 
