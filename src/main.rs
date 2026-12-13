@@ -26,7 +26,7 @@ use libc::c_int;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize as _;
 use std::env;
-use std::io;
+use std::io::{self, Write as _};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -44,8 +44,10 @@ async fn main() -> process::ExitCode {
     match run(&display_service).await {
         Ok(()) => process::ExitCode::SUCCESS,
         Err(error) => {
-            // An error can quote names from a backup or a device (#147).
-            eprintln!("{}", display_service.format_error(&error));
+            // An error can quote names from a backup or a device (#147). As
+            // when Rust prints an error returned from `main`, a failure to
+            // write it is ignored, so that the exit code stays 1.
+            let _ = writeln!(io::stderr(), "{}", display_service.format_error(&error));
             process::ExitCode::FAILURE
         }
     }
