@@ -22,8 +22,4 @@ exclude_re = [
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.
     '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
-    # Copying the data where a file cannot be cloned. Only another volume, or
-    # a file system without clones such as exFAT, gets there, which tests do
-    # not have. Checked by hand on an exFAT disk image (#146).
-    '^src/application/stored_files\.rs:\d+:\d+: replace match guard copies_instead_of_cloning\(error\) with false in copy_stored_file$',
 ]

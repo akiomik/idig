@@ -965,7 +965,6 @@ dependencies = [
  "pretty_assertions",
  "ring",
  "rpassword",
- "rustix",
  "sea-orm",
  "secrecy",
  "serde",

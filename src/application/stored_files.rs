@@ -9,8 +9,6 @@
 //! backup's own files, such as `Manifest.db`, are not checked here (#145).
 
 use anyhow::{Context as _, Result, bail};
-use rustix::fs::{AtFlags, CWD, CloneFlags, Mode, chmodat, fclonefileat};
-use rustix::io::Errno;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -43,56 +41,42 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
 
 /// The permission bits of a copy of a backup's file: readable and writable
 /// only by you, as for a file decrypted from an encrypted backup
-const COPY_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+const COPY_MODE: u32 = 0o600;
 
-/// Copies the backup's file at `path`, which `stored_file` returned, to a new
-/// file at `destination` that only you can read and write
+/// Copies the data of the backup's file at `path`, which `stored_file`
+/// returned, to a new file at `destination` that only you can read and write
 ///
-/// A crafted backup could store a file that anyone may write, and
-/// `fs::copy` would keep its permission bits, access control list, extended
-/// attributes and flags (#146). On the same APFS volume, the file is cloned,
-/// which shares its data with the backup's until either changes, and its
-/// permission bits are then set. A clone keeps the extended attributes and
-/// the flags (#139), but no access control list. Elsewhere, such as on
-/// another volume or on exFAT, only the data is copied.
+/// Only the data is copied, as for an encrypted backup's files. A crafted
+/// backup could store a file that anyone may write, and `fs::copy` would
+/// keep its permission bits, access control list, extended attributes and
+/// flags (#146). On APFS, `fs::copy` clones the file, which shares its data
+/// with the backup's. A clone would also start with the backup file's
+/// permission bits, which another user could open it with before they were
+/// changed, and keep its flags, which can keep it from being changed or
+/// removed (#139). Cloning safely is
+/// <https://github.com/akiomik/idig/issues/158>.
+///
+/// The new file is created with mode 0600, less any bits that the umask
+/// removes.
 ///
 /// # Errors
-/// Returns an error if something is at `destination`, or copying fails
+/// Returns an error if `path` is not a regular file, something is at
+/// `destination`, or copying fails
 pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
-    let source = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    // Without `NOOWNERCOPY`, a clone made with sudo would keep the owner of
-    // the backup's file, who could then write it.
-    match fclonefileat(&source, CWD, destination, CloneFlags::NOOWNERCOPY) {
-        // Set by path: an access control list that the clone inherits may
-        // deny opening it.
-        Ok(()) => chmodat(CWD, destination, COPY_MODE, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)
-            .with_context(|| format!("Failed to set the permissions of {}", destination.display())),
-        Err(error) if copies_instead_of_cloning(error) => copy_data(source, destination),
-        Err(error) => Err(io::Error::from(error)).with_context(|| {
-            format!(
-                "Failed to copy {} to {}",
-                path.display(),
-                destination.display()
-            )
-        }),
+    let mut source =
+        File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    // `stored_file` checked what is at `path`, but it may have been replaced
+    // since, and `fs::copy` checked too.
+    let source_metadata = source
+        .metadata()
+        .with_context(|| format!("Failed to check {}", path.display()))?;
+    if !source_metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
-}
-
-/// Returns whether `fclonefileat` failed with `error` only because it cannot
-/// clone there, such as on another volume or a file system other than APFS,
-/// so that the data is to be copied instead
-fn copies_instead_of_cloning(error: Errno) -> bool {
-    error == Errno::NOTSUP || error == Errno::XDEV
-}
-
-/// Copies the data of `source`, and nothing else, to a new file at
-/// `destination` that only you can read and write
-fn copy_data(mut source: File, destination: &Path) -> Result<()> {
     let mut copy = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(COPY_MODE.bits().into())
+        .mode(COPY_MODE)
         .open(destination)
         .with_context(|| format!("Failed to create {}", destination.display()))?;
     io::copy(&mut source, &mut copy)
@@ -300,10 +284,11 @@ mod tests {
         Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
     }
 
-    /// A copy is readable and writable only by you, whatever the backup's
-    /// file allowed (#146). On APFS, these test files are cloned.
+    /// Only the data is copied, into a file that only you can read and
+    /// write, whatever the backup's file allowed (#146): not its permission
+    /// bits, nor its extended attributes
     #[test]
-    fn test_copies_a_stored_file_privately() -> Result<()> {
+    fn test_copies_only_the_data_privately() -> Result<()> {
         let temp = TempDir::new()?;
         let stored = temp.child("stored");
         stored.write_str("data")?;
@@ -314,43 +299,58 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&copy)?, "data");
         assert_eq!(mode_of(&copy)?, 0o600);
-        Ok(())
-    }
-
-    /// Where the file cannot be cloned, as on another volume or on exFAT,
-    /// only its data is copied: not its permission bits, nor its extended
-    /// attributes
-    #[test]
-    fn test_copies_only_the_data_where_it_cannot_clone() -> Result<()> {
-        let temp = TempDir::new()?;
-        let stored = temp.child("stored");
-        stored.write_str("data")?;
-        make_writable_by_anyone(stored.path())?;
-        let copy = temp.path().join("copy");
-
-        copy_data(File::open(stored.path())?, &copy)?;
-
-        assert_eq!(fs::read_to_string(&copy)?, "data");
-        assert_eq!(mode_of(&copy)?, 0o600);
         assert!(has_attribute(stored.path(), "com.example.crafted")?);
         assert!(!has_attribute(&copy, "com.example.crafted")?);
         Ok(())
     }
 
-    /// Cloning that is not possible here falls back to copying the data, and
-    /// any other failure is reported
+    /// Nor are its flags, such as append-only, which would keep the copy
+    /// from being changed or removed (#139)
+    #[cfg(target_os = "macos")]
     #[test]
-    fn test_copies_instead_of_cloning_only_where_it_cannot_clone() {
-        use rustix::io::Errno;
-        assert!(copies_instead_of_cloning(Errno::NOTSUP));
-        assert!(copies_instead_of_cloning(Errno::XDEV));
-        assert!(!copies_instead_of_cloning(Errno::EXIST));
-        assert!(!copies_instead_of_cloning(Errno::ACCESS));
+    fn test_copies_no_flags() -> Result<()> {
+        use std::os::macos::fs::MetadataExt as _;
+        use std::process::Command;
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        let copy = temp.path().join("copy");
+        let flagged = Command::new("chflags")
+            .arg("uappnd")
+            .arg(stored.path())
+            .status()?;
+        assert!(flagged.success());
+
+        let result = copy_stored_file(stored.path(), &copy);
+        let flags = fs::symlink_metadata(&copy).map(|metadata| metadata.st_flags());
+        let cleared = Command::new("chflags")
+            .args(["-R", "0"])
+            .arg(temp.path())
+            .status()?;
+
+        assert!(cleared.success());
+        result?;
+        assert_eq!(flags?, 0);
+        Ok(())
     }
 
-    /// Nothing at the destination is replaced, whichever way the file is
-    /// copied. A clone that fails for such a reason is reported as it is,
-    /// rather than tried again as a copy of the data.
+    /// `stored_file` checked what is at `path`, but what is opened is
+    /// checked again, as `fs::copy` did, in case it was replaced since
+    #[test]
+    fn test_copies_only_regular_files() -> Result<()> {
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.child("inside").write_str("data")?;
+        let copy = temp.path().join("copy");
+
+        let message = error_of(copy_stored_file(stored.path(), &copy));
+
+        assert!(message.contains("is not a regular file"), "{message}");
+        assert!(fs::symlink_metadata(&copy).is_err());
+        Ok(())
+    }
+
+    /// Nothing at the destination is replaced
     #[test]
     fn test_copies_never_replace_anything() -> Result<()> {
         let temp = TempDir::new()?;
@@ -359,11 +359,9 @@ mod tests {
         let earlier = temp.child("earlier");
         earlier.write_str("earlier")?;
 
-        let cloned = error_of(copy_stored_file(stored.path(), earlier.path()));
-        let copied = error_of(copy_data(File::open(stored.path())?, earlier.path()));
+        let message = error_of(copy_stored_file(stored.path(), earlier.path()));
 
-        assert!(cloned.starts_with("Failed to copy"), "{cloned}");
-        assert!(copied.starts_with("Failed to create"), "{copied}");
+        assert!(message.starts_with("Failed to create"), "{message}");
         earlier.assert("earlier");
         Ok(())
     }
