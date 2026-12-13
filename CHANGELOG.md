@@ -88,6 +88,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   permissions than that copy had, and a temporary file that a failure leaves
   behind is reported. Files extracted from an encrypted backup are readable
   only by you ([#137](https://github.com/akiomik/idig/pull/137)).
+- `device backup` replaces `Info.plist` with a new file instead of writing
+  into the earlier one, so a hard link to it, for example in a snapshot of the
+  backup made with `cp -al`, keeps what it held. A link put at `Info.plist`
+  during the backup is replaced instead of written through
+  ([#189](https://github.com/akiomik/idig/pull/189)).
 - `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
   backup no longer changes it. Before, SQLite rolled back a journal beside
   `Manifest.db`, which in a crafted backup could delete any file you can
