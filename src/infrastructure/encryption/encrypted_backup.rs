@@ -147,7 +147,7 @@ impl BackupFileSource for EncryptedBackup {
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
         #[expect(
             clippy::disallowed_methods,
-            reason = "the lengths are checked above, so a damaged file cannot truncate an earlier extraction"
+            reason = "a file of the wrong length is refused above, before this truncates an earlier extraction; a damaged file of the right length still truncates it (#133)"
         )]
         let output = File::create(destination)
             .with_context(|| format!("Failed to create {}", destination.display()))?;

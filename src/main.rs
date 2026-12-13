@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
             let listing = backup_list_service
                 .list_backups()
                 .await
-                .map_err(|e| anyhow::anyhow!("Error listing backups: {e}"))?;
+                .context("Error listing backups")?;
 
             display_service.display_metadata_listing(&listing);
         }
