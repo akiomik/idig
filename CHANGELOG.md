@@ -63,10 +63,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   such as `/System/Volumes/Data/private/..`, is refused, because `..` there
   does not lead to the directory before it.
   Before, it only refused changes inside Finder's backup directory. Instead, it
-  now does not start if Finder's backup directory or `<OUTPUT>/<UDID>` leads
-  through a link inside `<OUTPUT>/<UDID>`, because the backup could then
-  change where they lead, or if `<OUTPUT>/<UDID>` leads into Finder's backup
-  directory ([#124](https://github.com/akiomik/idig/pull/124)).
+  now does not start if Finder's backup directory, a backup in it, or
+  `<OUTPUT>/<UDID>` leads through a link inside `<OUTPUT>/<UDID>`, because the
+  backup could then change where they lead, or if `<OUTPUT>/<UDID>` leads into
+  Finder's backup directory or one of its backups. A backup that was moved to
+  another volume and linked back, for example, can no longer be changed by
+  backing up into the directory it was moved to
+  ([#124](https://github.com/akiomik/idig/pull/124)).
 - `device backup` replaces a directory when the device moves an item onto it,
   as libimobiledevice does, instead of failing the backup when the directory
   is not empty ([#124](https://github.com/akiomik/idig/pull/124)).

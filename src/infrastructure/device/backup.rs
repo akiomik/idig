@@ -814,6 +814,18 @@ fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+/// The paths of the entries directly inside the directory that `dir` leads
+/// to, or none if it does not exist
+fn entries_of(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match std_fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect(),
+        Err(error) if is_absent(&error) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether resolving `path` passes through the directory with the identity
 /// `dir`, or ends there if `including_itself`
 ///
@@ -849,12 +861,15 @@ fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Resu
 /// leading where it did when the area was created.
 ///
 /// When the area is created, it also checks that nothing the device may
-/// change affects where the device's directory or Finder's backup directory
-/// leads. Neither may lead through an entry inside the device's directory,
-/// and the device's directory may be neither Finder's directory nor lie
-/// inside it. Every change lies inside the device's directory, so no change
-/// can then reach Finder's backups or make the device's directory lead
-/// elsewhere.
+/// change affects where the device's directory, Finder's backup directory or
+/// a backup in it leads. Finder keeps each device's backup in an entry of its
+/// directory, which may be a link, for example after the backup was moved to
+/// another volume. None may lead through an entry inside the device's
+/// directory, and the device's directory may not lie inside where Finder's
+/// directory or one of its backups leads, nor be it. Every change lies inside
+/// the device's directory, so no change can then reach Finder's backups or
+/// make the device's directory lead elsewhere. Links deeper inside Finder's
+/// backups are not followed: Finder does not create them.
 struct BackupArea {
     /// The device's directory, as idevice spells it
     dir: PathBuf,
@@ -869,8 +884,8 @@ struct BackupArea {
 impl BackupArea {
     /// # Errors
     /// Returns an error if the device's directory or Finder's backup
-    /// directory, `protected_root`, cannot be read, or if the device could
-    /// change where either leads
+    /// directory, `protected_root`, cannot be read or listed, or if the device
+    /// could change where either or one of Finder's backups leads
     fn new(device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
         let device_target = identity(&std_fs::metadata(device_dir)?);
         for entry in visited_entries(device_dir)? {
@@ -902,24 +917,36 @@ impl BackupArea {
                     ),
                 )
             };
-            for entry in visited_entries(root).map_err(unchecked)? {
-                if lies_inside(&entry, device_target, false).map_err(unchecked)? {
-                    return Err(finder_error(format!(
-                        "Finder's backup directory leads through {}, which lies inside it",
-                        entry.display()
-                    )));
-                }
-            }
-            match std_fs::metadata(root).map_err(unchecked) {
-                Ok(finder) => {
-                    if lies_inside(&std_fs::canonicalize(device_dir)?, identity(&finder), true)? {
-                        return Err(finder_error(
-                            "it lies inside Finder's backup directory".to_owned(),
-                        ));
+            let device_path = std_fs::canonicalize(device_dir)?;
+            // Neither `protected` nor where it leads may lie inside the
+            // device's directory, and the device's directory may not lie
+            // inside where it leads.
+            let ensure_apart = |protected: &Path, name: &str| -> io::Result<()> {
+                for entry in visited_entries(protected).map_err(unchecked)? {
+                    if lies_inside(&entry, device_target, false).map_err(unchecked)? {
+                        return Err(finder_error(format!(
+                            "{name} leads through {}, which lies inside it",
+                            entry.display()
+                        )));
                     }
                 }
-                Err(error) if is_absent(&error) => {}
-                Err(error) => return Err(error),
+                match std_fs::metadata(protected).map_err(unchecked) {
+                    Ok(target) => {
+                        if lies_inside(&device_path, identity(&target), true)? {
+                            return Err(finder_error(format!("it lies inside {name}")));
+                        }
+                    }
+                    Err(error) if is_absent(&error) => {}
+                    Err(error) => return Err(error),
+                }
+                Ok(())
+            };
+            ensure_apart(root, "Finder's backup directory")?;
+            // Finder keeps each device's backup in an entry of its directory,
+            // which may be a link, for example after the backup was moved to
+            // another volume.
+            for entry in entries_of(root).map_err(unchecked)? {
+                ensure_apart(&entry, &format!("Finder's backup {}", entry.display()))?;
             }
         }
         Ok(Self {
@@ -1607,6 +1634,32 @@ mod tests {
         Ok(())
     }
 
+    /// Finder's backup of the device may have been moved to the output
+    /// directory and linked back. It is refused before its permissions are
+    /// changed, and what was created for it is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_backup_dir_refuses_a_finder_backup_moved_there() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let finder = temp.path().join("MobileSync/Backup");
+        create_dir_all(&finder)?;
+        let moved = temp.path().join("External/00008140-001234567890801E");
+        create_dir_all(&moved)?;
+        set_permissions(&moved, Permissions::from_mode(0o755))?;
+        symlink(&moved, finder.join("00008140-001234567890801E"))?;
+        let not_yet = temp.path().join("Unmounted/00008140-00ABCDEF01234567");
+        symlink(&not_yet, finder.join("00008140-00ABCDEF01234567"))?;
+
+        let existing = prepare_backup_dir(&moved, Some(&finder)).await;
+        let created = prepare_backup_dir(&not_yet, Some(&finder)).await;
+
+        assert!(existing.is_err());
+        assert_eq!(metadata(&moved)?.permissions().mode() & 0o777, 0o755);
+        assert!(created.is_err());
+        assert!(!temp.path().join("Unmounted").try_exists()?);
+        Ok(())
+    }
+
     /// APFS treats names in another Unicode normalization form as equal,
     /// which the check before anything is created does not
     #[cfg(target_os = "macos")]
@@ -2197,6 +2250,73 @@ mod tests {
 
             assert!(area.is_err(), "{case}");
         }
+        Ok(())
+    }
+
+    /// Finder keeps each device's backup in an entry of its directory, which
+    /// may be a link, for example after the backup was moved to another
+    /// volume. One that leads to the device's directory, into it, or to a
+    /// directory that holds it is refused, whatever its name.
+    #[cfg(unix)]
+    #[test]
+    fn test_area_refuses_a_finder_backup_that_leads_into_device_directory() -> anyhow::Result<()> {
+        type Setup = fn(&Workspace) -> io::Result<()>;
+        let cases: [(&str, Setup); 4] = [
+            ("a link to it", |ws| {
+                symlink(&ws.device_dir, ws.finder.join("00008140-001234567890801E"))
+            }),
+            ("a link to a directory in it", |ws| {
+                create_dir_all(ws.device_dir.join("archive"))?;
+                symlink(ws.device_dir.join("archive"), ws.finder.join("other"))
+            }),
+            ("a link into it that leads nowhere yet", |ws| {
+                symlink(ws.device_dir.join("archive"), ws.finder.join("other"))
+            }),
+            ("a link to the directory that holds it", |ws| {
+                symlink(&ws.output, ws.finder.join("other"))
+            }),
+        ];
+        for (case, setup) in cases {
+            let ws = workspace()?;
+            setup(&ws)?;
+
+            let area = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+
+            assert!(area.is_err(), "{case}");
+        }
+        Ok(())
+    }
+
+    /// Finder's backups may lead elsewhere, even next to the device's
+    /// directory, or nowhere
+    #[cfg(unix)]
+    #[test]
+    fn test_area_allows_finder_backups_elsewhere() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        create_dir_all(ws.finder.join("00008140-001234567890801E"))?;
+        create_dir_all(ws.output.join("00008140-00ABCDEF01234567"))?;
+        symlink(
+            ws.output.join("00008140-00ABCDEF01234567"),
+            ws.finder.join("00008140-00ABCDEF01234567"),
+        )?;
+        symlink(ws.output.join("unmounted"), ws.finder.join("unmounted"))?;
+
+        BackupArea::new(&ws.device_dir, Some(&ws.finder))?;
+        Ok(())
+    }
+
+    /// Where Finder's backups lead is unknown if its directory cannot be
+    /// listed, so the backup does not start
+    #[cfg(unix)]
+    #[test]
+    fn test_area_refuses_finder_directory_it_cannot_list() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        set_permissions(&ws.finder, Permissions::from_mode(0o100))?;
+
+        let area = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+        set_permissions(&ws.finder, Permissions::from_mode(0o700))?;
+
+        assert!(area.is_err_and(|error| error.to_string().contains("Full Disk Access")));
         Ok(())
     }
 
