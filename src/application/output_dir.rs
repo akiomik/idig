@@ -265,11 +265,12 @@ impl WrittenFiles {
 /// that leads to it is recognized, whatever the case or Unicode form of its
 /// names, or the links on the way.
 ///
-/// Known gap: a firmlink, such as `/Users`, leads from the system volume into
-/// the data volume without passing through the data volume's root. A backup
-/// that is that root itself, `/System/Volumes/Data`, is not seen above an
-/// output directory under `/Users`. Only an administrator can make that
-/// folder a backup.
+/// Known gap: a firmlink, such as `/Users` or `/usr/local`, leads from the
+/// system volume into the middle of the data volume, and `..` leads back to
+/// the system volume. The data volume's directories that it skips, such as
+/// `/System/Volumes/Data` or `/System/Volumes/Data/usr`, are not seen above
+/// an output directory below it. Only an administrator can make one of them
+/// a backup.
 #[derive(Debug)]
 pub struct SourceDir {
     path: PathBuf,
