@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
 use super::sync_lock::SyncLock;
+use crate::application::output_dir::{discard_partial, unused_partial_path};
 use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 use crate::infrastructure::plist::bounded;
@@ -572,8 +573,14 @@ fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Resul
 /// finished it
 ///
 /// `list` shows a backup only if it has Info.plist, so an unfinished backup
-/// must not get one. An existing Info.plist may be a link, so it is not
-/// written through a link into `protected_root`.
+/// must not get one.
+///
+/// Info.plist is written to a new file, which is then renamed over the
+/// earlier one. Renaming replaces the entry, so nothing is written through a
+/// link put at Info.plist after the area check, or into a file that a hard
+/// link shares with a snapshot of the backup (#134, #180). As when the
+/// earlier file was written into, the new one keeps its nine permission
+/// bits, and is synced before it is reported written.
 fn finalize_backup(
     backup_dir: &Path,
     device: &BackupDevice,
@@ -582,17 +589,60 @@ fn finalize_backup(
 ) -> Result<()> {
     ensure_snapshot_finished(backup_dir)?;
 
-    let info = build_info_plist(device, date);
+    let mut info = Vec::new();
+    plist::to_writer_xml(&mut info, &build_info_plist(device, date))
+        .context("Failed to serialize Info.plist")?;
     let info_path = backup_dir.join("Info.plist");
+    // The temporary file is created next to Info.plist, so this checks the
+    // way to it too.
     BackupArea::new(backup_dir, protected_root)
         .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?
         .ensure_changeable(&info_path)?;
+    let earlier_mode = match std_fs::symlink_metadata(&info_path) {
+        // A directory there makes the rename fail below.
+        Ok(earlier) => Some(earlier.permissions().mode() & 0o777),
+        Err(error) if is_absent(&error) => None,
+        // The area check has just read these attributes, so this fails only
+        // if Info.plist changed since. That cannot be tested; it fails rather
+        // than give the new file wider permissions.
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to check {}", info_path.display()));
+        }
+    };
+    let partial = unused_partial_path(&info_path)?;
+
     #[expect(
         clippy::disallowed_methods,
-        reason = "Only partly guarded. The area check above refuses a link at the path, but the file is then written by its path, so a process racing the backup could swap a link in between. The file is truncated in place, so written through a hard link (#134). Writing a new file and renaming it into place is #180"
+        reason = "`create_new` refuses whatever is at the path, a link included"
     )]
-    plist::to_file_xml(&info_path, &info)
-        .with_context(|| format!("Failed to write {}", info_path.display()))
+    let mut file = std_fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .with_context(|| format!("Failed to create {}", partial.display()))?;
+    // The file is this run's from here on, so it is removed if anything
+    // fails. A file already at its name was someone else's, and is kept.
+    let written = earlier_mode
+        .map_or(Ok(()), |mode| {
+            file.set_permissions(Permissions::from_mode(mode))
+        })
+        .and_then(|()| file.write_all(&info))
+        // As `plist::to_file_xml` did. Only a crash would show the
+        // difference, so no test catches its removal.
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("Failed to write {}", partial.display()));
+    drop(file);
+    written
+        .and_then(|()| {
+            std_fs::rename(&partial, &info_path).with_context(|| {
+                format!(
+                    "Failed to move {} to {}",
+                    partial.display(),
+                    info_path.display()
+                )
+            })
+        })
+        .map_err(|error| discard_partial(&partial, error))
 }
 
 /// Fails unless the device marked the backup in `backup_dir` as finished
@@ -1206,16 +1256,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::output_dir::partial_path;
     use crate::domain::value_objects::MetadataId;
     use crate::infrastructure::plist::entities::BackupInfo;
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
     use std::fs::{
-        create_dir_all, metadata, read_dir, read_to_string, remove_file, set_permissions,
-        symlink_metadata, write,
+        create_dir_all, hard_link, metadata, read_dir, read_to_string, remove_file,
+        set_permissions, symlink_metadata, write,
     };
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::process;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2771,6 +2823,122 @@ mod tests {
 
         let info: BackupInfo = plist::from_file(device_dir.join("Info.plist"))?;
         assert_eq!(info.device_name, "My iPhone");
+        Ok(())
+    }
+
+    /// An earlier Info.plist is replaced, not written into, so a hard link
+    /// to it keeps what it held (#134)
+    #[test]
+    fn test_finalize_replaces_a_hard_linked_info_plist() -> anyhow::Result<()> {
+        let (temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let info_path = device_dir.join("Info.plist");
+        write(&info_path, "earlier")?;
+        // As in a snapshot of the backup made with `cp -al`
+        let snapshot = temp.path().join("snapshot-Info.plist");
+        hard_link(&info_path, &snapshot)?;
+
+        finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        )?;
+
+        assert_eq!(read_to_string(&snapshot)?, "earlier");
+        let info: BackupInfo = plist::from_file(&info_path)?;
+        assert_eq!(info.device_name, "My iPhone");
+        Ok(())
+    }
+
+    /// The new Info.plist keeps the permissions of the earlier one, as
+    /// writing into it did, whether they are narrower or wider than a new
+    /// file's
+    #[test]
+    fn test_finalize_keeps_the_permissions_of_an_earlier_info_plist() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let info_path = device_dir.join("Info.plist");
+
+        for mode in [0o640, 0o666] {
+            write(&info_path, "earlier")?;
+            set_permissions(&info_path, Permissions::from_mode(mode))?;
+
+            finalize_backup(
+                &device_dir,
+                &test_device(),
+                SystemTime::UNIX_EPOCH,
+                Some(&finder),
+            )?;
+
+            assert_eq!(metadata(&info_path)?.permissions().mode() & 0o777, mode);
+            let info: BackupInfo = plist::from_file(&info_path)?;
+            assert_eq!(info.device_name, "My iPhone");
+        }
+        Ok(())
+    }
+
+    /// Info.plist is written to a temporary file first, which is gone
+    /// afterwards, also when moving it into place fails. A name already in
+    /// use is left alone.
+    #[test]
+    fn test_finalize_leaves_no_temporary_file() -> anyhow::Result<()> {
+        let names = |dir: &Path| -> anyhow::Result<Vec<String>> {
+            let mut names = read_dir(dir)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        write_status(&device_dir, "finished")?;
+        let info_path = device_dir.join("Info.plist");
+        let taken = partial_path(&info_path, process::id(), 0);
+        write(&taken, "someone else's")?;
+        let taken_name = taken
+            .file_name()
+            .context("no name")?
+            .to_string_lossy()
+            .into_owned();
+
+        finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        )?;
+
+        assert_eq!(
+            names(&device_dir)?,
+            [
+                taken_name.clone(),
+                "Info.plist".to_owned(),
+                "Status.plist".to_owned()
+            ]
+        );
+        assert_eq!(read_to_string(&taken)?, "someone else's");
+
+        // A directory cannot be replaced by a file, so the move fails.
+        remove_file(&info_path)?;
+        create_dir_all(info_path.join("inside"))?;
+
+        let result = finalize_backup(
+            &device_dir,
+            &test_device(),
+            SystemTime::UNIX_EPOCH,
+            Some(&finder),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            names(&device_dir)?,
+            [
+                taken_name,
+                "Info.plist".to_owned(),
+                "Status.plist".to_owned()
+            ]
+        );
+        assert_eq!(names(&info_path)?, ["inside"]);
         Ok(())
     }
 
