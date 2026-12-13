@@ -581,7 +581,10 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> io::Result<()> 
                 pending.push((entry.path(), to.join(entry.file_name())));
             }
         } else if file_type.is_file() {
-            // Writes into an existing file, so through a hard link (#134).
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Only partly guarded. `from` is checked to be a regular file above, but opened again by its path, and reads are not confined yet (#126). `to` is checked against the area above, but written by its path, so a process racing the backup could swap a link in between. The copy writes into an existing file, so through a hard link (#134)"
+            )]
             fs::copy(&from, &to).await?;
         }
     }

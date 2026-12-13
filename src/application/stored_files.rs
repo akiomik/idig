@@ -61,11 +61,15 @@ const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// Returns an error if a symbolic link or something other than a regular
 /// file is at `path`, or if it cannot be opened
 pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
-    let file = match OpenOptions::new()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`OPEN_FLAGS` include `O_NOFOLLOW`"
+    )]
+    let opened = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_FLAGS)
-        .open(path)
-    {
+        .open(path);
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         // `O_NOFOLLOW` refuses a link with `ELOOP`, which a loop in the
@@ -121,6 +125,10 @@ pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
     let Some(mut source) = open_backup_file(path)? else {
         bail!("{} is no longer there", path.display());
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`create_new` refuses whatever is at the path, a link included"
+    )]
     let mut copy = OpenOptions::new()
         .write(true)
         .create_new(true)

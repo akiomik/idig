@@ -140,6 +140,10 @@ impl BackupFileSource for EncryptedBackup {
         let source = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
         // Without following a link that replaced the file after the check
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`O_NOFOLLOW` refuses a link that replaced the file after the check"
+        )]
         let input = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -150,6 +154,10 @@ impl BackupFileSource for EncryptedBackup {
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
         // Only the current user can read decrypted data, as with the
         // decrypted Manifest.db, also while it is being written.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`create_new` refuses whatever is at the path, a link included"
+        )]
         let output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -255,6 +263,10 @@ impl Registry {
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`create_new` refuses whatever is at the path, a link included"
+        )]
         let file = options.open(path)?;
         state.paths.push(path.to_path_buf());
         drop(state);
@@ -464,27 +476,39 @@ mod tests {
         Ok(())
     }
 
-    // Damages the file into a partial block only; a check for whole blocks
-    // alone would also pass (#119).
+    /// A damaged file leaves no output behind (#119)
+    ///
+    /// The output is created with `create_new`, so an earlier file is never
+    /// emptied. Without the check of the lengths, a damaged file would leave
+    /// an empty or partial output behind. 32 bytes are whole AES blocks, so a
+    /// check for whole blocks alone would let them through, though they are
+    /// too long for the 15 bytes the backup lists. The intact file is written
+    /// first, so that the errors cannot come from a broken fixture.
     #[test]
-    fn test_damaged_file_keeps_the_existing_output() -> Result<()> {
+    fn test_damaged_file_creates_no_output() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
         let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, metadata)?;
-        let destination = temp.path().join("out.txt");
-        backup.write_file(&file, &destination)?;
         let stored = temp.path().join(&id[..2]).join(id);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&stored)?
-            .set_len(15)?;
+        backup.write_file(&file, &temp.path().join("intact.txt"))?;
 
-        let result = backup.write_file(&file, &destination);
+        for len in [0, 15, 32] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&stored)?
+                .set_len(len)?;
+            let destination = temp.path().join(format!("out-{len}.txt"));
 
-        assert!(result.is_err());
-        assert_eq!(read_to_string(&destination)?, "secret contents");
+            let result = backup.write_file(&file, &destination);
+
+            assert!(
+                result.is_err_and(|error| format!("{error:#}").contains("The encrypted data")),
+                "{len}"
+            );
+            assert!(!destination.try_exists()?, "{len}");
+        }
         Ok(())
     }
 
