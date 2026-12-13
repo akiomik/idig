@@ -171,12 +171,12 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// names as well would miss real collisions on APFS. See
 /// <https://github.com/akiomik/idig/issues/127>.
 ///
-/// Another known gap, left for #146: on a volume that cannot store extended
-/// attributes, such as exFAT, macOS keeps a file's extended attributes in a
-/// `._name` file beside it, and a rename moves that file too. A copy that
-/// keeps the extended attributes of a backup's file can therefore replace an
-/// extracted file named `._name`, which no check here sees. Copying only the
-/// data would avoid it. See <https://github.com/akiomik/idig/issues/146>.
+/// Another known gap: on a volume that cannot store extended attributes, such
+/// as exFAT, macOS keeps a file's extended attributes in a `._name` file
+/// beside it, and a rename moves that file too. macOS attaches attributes
+/// such as `com.apple.provenance` to files that idig writes, so writing
+/// `name` can replace an extracted file named `._name`, which no check here
+/// sees. See <https://github.com/akiomik/idig/issues/154>.
 #[derive(Default)]
 pub struct WrittenFiles {
     sources: HashMap<FileIdentity, String>,
