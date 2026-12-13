@@ -16,7 +16,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - Building idig needs Rust 1.94 or later, which sea-orm 2 and sqlx 0.9
-  require ([#PRNUM](https://github.com/akiomik/idig/pull/PRNUM)).
+  require ([#194](https://github.com/akiomik/idig/pull/194)).
 
 ### Fixed
 
@@ -176,7 +176,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   backup with a `Manifest.db-wal` whose page size differs from
   `Manifest.db`'s could make SQLite return stale memory from idig's process
   as part of the file list (CVE-2026-119375)
-  ([#PRNUM](https://github.com/akiomik/idig/pull/PRNUM)).
+  ([#194](https://github.com/akiomik/idig/pull/194)).
 
 ## [0.3.0] - 2026-12-13
 
