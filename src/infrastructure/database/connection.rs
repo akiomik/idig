@@ -1,4 +1,5 @@
 use crate::application::stored_files::open_backup_file;
+use futures_util::future::{Either, select};
 use rustix::time::{ClockId, clock_gettime};
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sea_orm::sqlx::{Error, query};
@@ -6,7 +7,9 @@ use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSql
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{self, Path, PathBuf};
+use std::pin::pin;
 use std::time::Duration;
+use tokio::time::interval;
 
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -21,50 +24,44 @@ const SQLITE_READONLY_ROLLBACK: &str = "776";
 /// `SQLite`'s result code `SQLITE_INTERRUPT`, as sqlx reports it
 const SQLITE_INTERRUPT: &str = "9";
 
-/// How much processor time `SQLite` may spend reading a backup's Manifest.db
+/// How much processor time idig may spend reading a backup's Manifest.db,
+/// from when it is opened
 ///
 /// A crafted Manifest.db can make a query run until it is stopped (#157).
 /// `Files` can be a view over a recursive query that never ends, or a
 /// virtual table whose module runs queries of its own. It can have columns
-/// computed each time they are read, each taking long. Checking the schema
-/// for all of these is fragile, as `SQLite` prepares and connects other
-/// objects while it answers. So `SQLite` interrupts any query on the backup
-/// once it has spent this much processor time on the connection. Listing
-/// every file in a Manifest.db of a million files takes about three seconds
-/// of it on a recent Mac, so the limit leaves about a hundred times as much
-/// room. A real backup that is far larger, or a slow computer, should not
-/// reach it.
+/// computed each time they are read, and a single call of `instr`, `replace`
+/// or `trim` on long values can take days. Checking the schema for all of
+/// these is fragile, as `SQLite` prepares and connects other objects while it
+/// answers. So reading gives up once idig has spent this much processor time
+/// since it opened the database. Opening a Manifest.db of a million files
+/// and listing every file in it takes about five seconds of it on a recent
+/// Mac, so the limit leaves about sixty times as much room. A real backup
+/// that is far larger, or a slow computer, should not reach it.
 ///
 /// Time spent waiting for the disk does not count, so a large backup on a
 /// slow disk or a network share is read as before.
+///
+/// The limit bounds time, not memory: a search collects every row it reads,
+/// and a query that never ends can return many cheap rows before the limit
+/// is reached (#169).
 const READ_TIME_LIMIT: Duration = Duration::from_secs(300);
 
-/// How many `SQLite` instructions run between checks of the time limit
+/// How many `SQLite` instructions run between its checks of the time limit
 const INSTRUCTIONS_PER_CHECK: i32 = 1000;
 
-/// The processor time that `SQLite` may spend on one connection
-struct ProcessorTime {
-    limit: Duration,
-    /// The thread's processor time when it was first checked
-    start: Option<Duration>,
-}
+/// How often a read checks the time limit while it waits for `SQLite`
+const WAIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-impl ProcessorTime {
-    /// Whether the time spent since the first check is within the limit
-    ///
-    /// sqlx runs each connection on a thread of its own, which also calls
-    /// this, so the thread's processor time is the connection's.
-    fn remains(&mut self) -> bool {
-        let now = thread_processor_time();
-        let start = *self.start.get_or_insert(now);
-        now.saturating_sub(start) < self.limit
-    }
-}
+/// Why reading Manifest.db was stopped
+const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor time \
+                        than a backup needs. A crafted backup can make it run until it is \
+                        stopped.";
 
-/// The processor time that the calling thread has used
-fn thread_processor_time() -> Duration {
-    let time = clock_gettime(ClockId::ThreadCPUTime);
-    // Neither is negative: the clock counts up from when the thread started.
+/// The processor time that idig has used, on all its threads
+fn processor_time() -> Duration {
+    let time = clock_gettime(ClockId::ProcessCPUTime);
+    // Neither is negative: the clock counts up from when idig started.
     Duration::from_secs(u64::try_from(time.tv_sec).unwrap_or_default()).saturating_add(
         Duration::from_nanos(u64::try_from(time.tv_nsec).unwrap_or_default()),
     )
@@ -72,6 +69,8 @@ fn thread_processor_time() -> Duration {
 
 pub struct DatabaseConnection {
     connection: SeaOrmConnection,
+    /// The processor time of idig after which reading gives up, if any
+    deadline: Option<Duration>,
 }
 
 impl DatabaseConnection {
@@ -80,8 +79,8 @@ impl DatabaseConnection {
     /// The path is passed as a file name rather than in a `sqlite://` URL, so
     /// characters such as `?`, `#` and `%` in folder names need no escaping.
     ///
-    /// Queries on it are interrupted once `SQLite` has spent `READ_TIME_LIMIT`
-    /// of processor time on them.
+    /// Reading it gives up once idig has spent `READ_TIME_LIMIT` of processor
+    /// time since it was opened.
     ///
     /// # Errors
     ///
@@ -92,9 +91,10 @@ impl DatabaseConnection {
         Self::open_within(path, READ_TIME_LIMIT).await
     }
 
-    /// Opens the `SQLite` database at `path`, and interrupts queries on it
-    /// once `SQLite` has spent `limit` of processor time on them
+    /// Opens the `SQLite` database at `path`, which reading gives up on once
+    /// idig has spent `limit` of processor time since it was opened
     pub(crate) async fn open_within(path: &Path, limit: Duration) -> Result<Self, DbErr> {
+        let deadline = processor_time().saturating_add(limit);
         let file_name = plain_file_name(path).map_err(|error| {
             DbErr::Conn(RuntimeErr::Internal(format!(
                 "Failed to resolve {}: {error}",
@@ -141,13 +141,16 @@ impl DatabaseConnection {
             .read_only(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            // SQLite interrupts a query once this returns false. It checks
+            // only between its instructions, which `within_limit` makes up for.
             .after_connect(move |connection, _| {
                 Box::pin(async move {
-                    let mut time = ProcessorTime { limit, start: None };
                     connection
                         .lock_handle()
                         .await?
-                        .set_progress_handler(INSTRUCTIONS_PER_CHECK, move || time.remains());
+                        .set_progress_handler(INSTRUCTIONS_PER_CHECK, move || {
+                            processor_time() < deadline
+                        });
                     Ok(())
                 })
             })
@@ -162,6 +165,7 @@ impl DatabaseConnection {
             .map_err(|error| read_error(&file_name, error))?;
         Ok(Self {
             connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+            deadline: Some(deadline),
         })
     }
 
@@ -187,7 +191,48 @@ impl DatabaseConnection {
     #[must_use]
     #[inline]
     pub const fn new_from_connection(connection: SeaOrmConnection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            deadline: None,
+        }
+    }
+
+    /// Runs `read`, which reads the database, and gives up on it once idig's
+    /// processor time has passed the deadline
+    ///
+    /// `SQLite` checks the deadline itself, but only between its
+    /// instructions, and a single instruction can take days (#157): a call of
+    /// `instr`, `replace` or `trim` on long values. So this also checks the
+    /// deadline while `read` waits for `SQLite`, and then gives up without
+    /// waiting for the instruction to end. `SQLite` goes on until it does, and
+    /// stops at its next check. idig exits on the error, which ends it.
+    ///
+    /// While rows keep coming, `read` may not wait, so that this check does
+    /// not run. `SQLite` is then going through its instructions, and checks
+    /// the deadline itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from `read`, or one that the deadline has passed
+    #[inline]
+    pub async fn within_limit<T>(
+        &self,
+        read: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let Some(deadline) = self.deadline else {
+            return read.await;
+        };
+        let passed = async {
+            let mut checks = interval(WAIT_CHECK_INTERVAL);
+            while processor_time() < deadline {
+                checks.tick().await;
+            }
+        };
+        // `read` comes first, so that it wins if both are ready.
+        match select(pin!(read), pin!(passed)).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(anyhow::anyhow!(TOO_LONG)),
+        }
     }
 
     #[must_use]
@@ -230,6 +275,11 @@ fn read_error(file_name: &Path, error: Error) -> DbErr {
             name = database.display()
         )));
     }
+    if let Error::Database(database_error) = &error
+        && database_error.code().as_deref() == Some(SQLITE_INTERRUPT)
+    {
+        return DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned()));
+    }
     DbErr::Conn(RuntimeErr::SqlxError(error))
 }
 
@@ -242,10 +292,7 @@ pub fn explain_read_error(error: DbErr) -> anyhow::Error {
         return error.into();
     };
     if database_error.code().as_deref() == Some(SQLITE_INTERRUPT) {
-        return anyhow::anyhow!(
-            "Reading Manifest.db was stopped, as it took far more processor time than a \
-             backup needs. A crafted backup can make it run until it is stopped."
-        );
+        return anyhow::anyhow!(TOO_LONG);
     }
     error.into()
 }
@@ -783,6 +830,73 @@ mod tests {
         assert!(!without_blocking(move || {
             DatabaseConnection::has_non_sqlite_header(&pipe)
         })?);
+        Ok(())
+    }
+
+    /// `SQLite` interrupts a query once idig's processor time has passed the
+    /// deadline, which the search reports as such (#157)
+    ///
+    /// The query reads `Files` without `within_limit`, so only `SQLite`'s own
+    /// check can stop it.
+    #[tokio::test]
+    async fn test_open_interrupts_a_query_that_runs_too_long() -> anyhow::Result<()> {
+        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        use tokio::time::timeout;
+        let dir = TempDir::new()?;
+        let path = dir.child("Manifest.db");
+        let mut writer = connect_writer(path.path()).await?;
+        raw_sql(
+            "CREATE VIEW Files AS \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n",
+        )
+        .execute(&mut writer)
+        .await?;
+        writer.close().await?;
+
+        let connection =
+            DatabaseConnection::open_within(path.path(), Duration::from_secs(1)).await?;
+        // Only a safety net, so that a failing test ends before cargo-mutants
+        // gives up on it.
+        let count = timeout(
+            Duration::from_secs(10),
+            connection
+                .get_connection()
+                .query_one(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT count(*) FROM Files",
+                )),
+        )
+        .await?;
+
+        let error = count
+            .err()
+            .map(|error| explain_read_error(error).to_string());
+        assert_eq!(error.as_deref(), Some(TOO_LONG));
+        Ok(())
+    }
+
+    /// An interrupt while the database is opened is reported as such (#157)
+    ///
+    /// Opening reads the schema, which is long enough for `SQLite` to check
+    /// the deadline, which has passed at once.
+    #[tokio::test]
+    async fn test_open_explains_an_interrupt() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.child("Manifest.db");
+        let mut writer = connect_writer(path.path()).await?;
+        let tables = (0..1000)
+            .map(|number| format!("CREATE TABLE t{number} (x);"))
+            .collect::<Vec<_>>()
+            .concat();
+        raw_sql(&tables).execute(&mut writer).await?;
+        writer.close().await?;
+
+        let result = DatabaseConnection::open_within(path.path(), Duration::ZERO).await;
+
+        assert_eq!(
+            result.err().map(|error| error.to_string()),
+            Some(format!("Connection Error: {TOO_LONG}"))
+        );
         Ok(())
     }
 }

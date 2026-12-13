@@ -102,8 +102,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `Manifest.db` or a stored file, replaced
   ([#166](https://github.com/akiomik/idig/pull/166)).
 - A crafted backup can no longer make `search` and `extract` run until they
-  are stopped. Reading Manifest.db is stopped once SQLite has spent five
-  minutes of processor time on it, about a hundred times what listing a
+  are stopped. Reading Manifest.db gives up once idig has spent five minutes
+  of processor time since opening it, about sixty times what listing a
   million files takes. Time spent waiting for the disk does not count. An
   encrypted backup's keybag that asks for far more key derivation
   iterations than iOS writes is refused: more than 100,000,000 for `DPIC`,

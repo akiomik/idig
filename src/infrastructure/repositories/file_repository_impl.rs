@@ -96,6 +96,15 @@ impl FileRepositoryImpl {
 impl FileRepository for FileRepositoryImpl {
     #[inline]
     async fn search(&self, query: FileQuery) -> Result<FileListing> {
+        // A crafted backup can make the query run until it is stopped (#157).
+        self.db.within_limit(self.read_files(query)).await
+    }
+}
+
+impl FileRepositoryImpl {
+    /// Reads the files that `query` matches, in the order of their domains
+    /// and paths
+    async fn read_files(&self, query: FileQuery) -> Result<FileListing> {
         let mut db_query = Entity::find();
 
         // Apply query conditions
@@ -120,8 +129,7 @@ impl FileRepository for FileRepositoryImpl {
         let mut rows = pin!(connection.stream(statement).await?);
         let mut listing = FileListing::default();
         while let Some(row) = rows.next().await {
-            // A query that a crafted backup makes run very long is
-            // interrupted (#157).
+            // SQLite interrupts a query that runs too long (#157).
             let row = row.map_err(explain_read_error)?;
             match Model::from_query_result(&row, "") {
                 Ok(model) => {
@@ -161,6 +169,7 @@ mod tests {
     use crate::infrastructure::database::entities::files::ActiveModel;
     use anyhow::Context as _;
     use sea_orm::{ActiveModelTrait as _, Database, Set};
+    use std::time::Duration;
 
     async fn setup_test_db() -> Result<DatabaseConnection> {
         // Use in-memory SQLite database for testing
@@ -586,12 +595,14 @@ mod tests {
     }
 
     /// Searches the database file that `sql` sets up, opened as a backup's
-    /// Manifest.db is, with queries interrupted after a second of processor
-    /// time
-    async fn search_file(sql: &str) -> Result<Result<FileListing, String>> {
+    /// Manifest.db is, with reading given up after `limit` of processor time
+    ///
+    /// Other tests run at the same time and count towards idig's processor
+    /// time, so a search that is to succeed needs a limit far above what it
+    /// takes.
+    async fn search_file(sql: &str, limit: Duration) -> Result<Result<FileListing, String>> {
         use sea_orm::sqlx::sqlite::SqliteConnectOptions;
         use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
-        use std::time::Duration;
         use tokio::time::timeout;
         let dir = assert_fs::TempDir::new()?;
         let path = dir.path().join("Manifest.db");
@@ -603,11 +614,10 @@ mod tests {
         .await?;
         writer.execute(raw_sql(sql)).await?;
         writer.close().await?;
-        let db = DatabaseConnection::open_within(&path, Duration::from_secs(1)).await?;
+        let db = DatabaseConnection::open_within(&path, limit).await?;
         let repo = FileRepositoryImpl::new(db);
         // Only a safety net, so that a failing test ends before cargo-mutants
-        // gives up on it: SQLite itself stops the query after a second of
-        // processor time.
+        // gives up on it: the search itself gives up after `limit`.
         let search = timeout(
             Duration::from_secs(10),
             repo.search(FileQuery::domain_contains("Home")),
@@ -615,15 +625,23 @@ mod tests {
         Ok(search.await?.map_err(|error| format!("{error:#}")))
     }
 
-    /// A query that a crafted backup makes run until it is stopped is
-    /// interrupted, whether it never ends or each row takes long (#157)
+    /// What the search reports when it gives up
+    const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor \
+                            time than a backup needs. A crafted backup can make it run until \
+                            it is stopped.";
+
+    /// A search that a crafted backup makes run until it is stopped gives up,
+    /// whether the query never ends, each row takes long, or `SQLite` spends
+    /// long in a single call (#157)
     #[tokio::test]
-    async fn test_search_interrupts_a_query_that_runs_too_long() -> Result<()> {
+    async fn test_search_gives_up_on_a_query_that_runs_too_long() -> Result<()> {
+        let second = Duration::from_secs(1);
         let endless = search_file(
             "CREATE VIEW Files AS \
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
              SELECT printf('%040d', i) AS fileID, 'HomeDomain' AS domain, \
              'notes.txt' AS relativePath, 1 AS flags, x'' AS file FROM n",
+            second,
         )
         .await?;
         // Each row computes a 10 MB path, which together takes far longer
@@ -635,17 +653,25 @@ mod tests {
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
              INSERT INTO Files (fileID, domain, flags, file)
              SELECT printf('%040d', i), 'HomeDomain', 1, x'' FROM n;",
+            second,
+        )
+        .await?;
+        // A single row, so that SQLite never checks the limit itself. Its
+        // path is a single call of `instr` that compares about 10^11 bytes,
+        // which takes seconds; with longer values, it could take days.
+        let single = search_file(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
+             relativePath TEXT GENERATED ALWAYS AS \
+             (instr(printf('%.*c', 600000, 'a'), printf('%.*c', 300000, 'a') || 'b')) VIRTUAL, \
+             flags INTEGER, file BLOB);
+             INSERT INTO Files (fileID, domain, flags, file)
+             VALUES ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 1, x'');",
+            second,
         )
         .await?;
 
-        for result in [endless, slow] {
-            assert_eq!(
-                result.err().as_deref(),
-                Some(
-                    "Reading Manifest.db was stopped, as it took far more processor time \
-                     than a backup needs. A crafted backup can make it run until it is stopped."
-                )
-            );
+        for result in [endless, slow, single] {
+            assert_eq!(result.err().as_deref(), Some(TOO_LONG));
         }
         Ok(())
     }
@@ -657,13 +683,15 @@ mod tests {
     /// backup has enough files for it to be checked.
     #[tokio::test]
     async fn test_search_reports_other_errors_and_reads_within_the_limit() -> Result<()> {
-        let missing = search_file("CREATE TABLE Other (id INTEGER)").await?;
+        let minute = Duration::from_secs(60);
+        let missing = search_file("CREATE TABLE Other (id INTEGER)", minute).await?;
         let ordinary = search_file(
             "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
              flags INTEGER, file BLOB);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
              INSERT INTO Files SELECT printf('%040x', i), 'HomeDomain', 'notes' || i, 1, x''
              FROM n;",
+            minute,
         )
         .await?;
 

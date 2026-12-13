@@ -25,9 +25,9 @@ exclude_re = [
     # otherwise only on an I/O error, which tests cannot cause. That error is
     # reported rather than passed over like a denial (#159).
     '^src/application/output_dir\.rs:\d+:\d+: replace match guard error\.kind\(\) == ErrorKind::PermissionDenied with true in identity_through$',
-    # Equivalent mutant: the processor time spent would have to equal the
-    # limit to the nanosecond for `<=` to differ from `<` (#157).
-    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace < with <= in ProcessorTime::remains$',
+    # Equivalent mutants: idig's processor time would have to equal the
+    # deadline to the nanosecond for `<=` to differ from `<` (#157).
+    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace < with <= in DatabaseConnection::(open_within|within_limit)$',
     # Equivalent mutants: `|` and `^` give the same value for flags whose bits
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.
