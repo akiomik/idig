@@ -77,8 +77,12 @@ async fn main() -> Result<()> {
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
 
-            let results = search_service.search(&file_repo, params).await?;
-            display_service.display_search_results(results);
+            let listing = search_service.search(&file_repo, params).await?;
+            // Rows of the file list that hold no valid file are warned about
+            // on stderr, after the files found (#122).
+            let warnings = display_service.format_file_load_failures(&listing.failures);
+            display_service.display_search_results(listing.files);
+            eprint!("{warnings}");
         }
         Commands::Extract {
             backup_dir,
