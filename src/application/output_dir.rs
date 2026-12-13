@@ -17,9 +17,12 @@
 //!   destination holds something that cannot be identified.
 
 use anyhow::{Context as _, Result};
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::io::Errno;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -27,13 +30,27 @@ use std::process;
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
-/// How many directories `SourceDir::ensure_outside_through_parents` looks at,
-/// at most
+/// How many directories `SourceDir::ensure_outside` walks up, at most
 ///
-/// A path on macOS has at most 1024 bytes, so no directory is more than 512
-/// levels deep. The limit only ends the walk if every directory above some
-/// point denies reading its attributes, and the path never gets too long.
-const MAX_LEVELS: usize = 1024;
+/// No directory is nearly this deep. The limit only ends a walk that a file
+/// system's `..` sends round in a circle.
+const MAX_LEVELS: usize = 1 << 16;
+
+/// How `open_dir` opens a directory: for reading, so that its attributes can
+/// be read through the descriptor even if an access control list denies
+/// reading them by its path
+const READ_DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+/// How `open_dir` opens a directory that cannot be read, only searched
+#[cfg(target_os = "macos")]
+const SEARCH_DIR_FLAGS: OFlags =
+    OFlags::from_bits_retain((libc::O_SEARCH | libc::O_CLOEXEC).cast_unsigned());
+
+/// How `open_dir` opens a directory that cannot be read, only searched
+#[cfg(not(target_os = "macos"))]
+const SEARCH_DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
 /// How `FileIdentity::of` opens a file: without following a link, and
 /// without waiting for a writer to open a pipe
@@ -265,8 +282,9 @@ impl SourceDir {
     /// # Errors
     /// Returns an error if the attributes of `dir` cannot be read
     pub fn new(dir: &Path) -> Result<Self> {
-        let metadata =
-            fs::metadata(dir).with_context(|| format!("Failed to check {}", dir.display()))?;
+        let metadata = open_dir(CWD, dir)
+            .and_then(|opened| opened.metadata())
+            .with_context(|| format!("Failed to check {}", dir.display()))?;
         Ok(Self {
             path: dir.to_path_buf(),
             identity: FileIdentity::from_metadata(&metadata),
@@ -331,75 +349,37 @@ impl SourceDir {
 
     /// Fails if `dir`, or a directory above it, is this directory
     ///
-    /// The directories above are those of the path that `dir` resolves to,
-    /// without links, `.` or `..`. Resolving it needs the attributes of each,
-    /// which an access control list can deny. The directories above are then
-    /// reached through `..` instead.
+    /// The directories above are opened one at a time through `..`, which the
+    /// system resolves from where each really is, after any links. No path is
+    /// built, so none becomes too long, and the current directory's own path
+    /// is never needed.
+    ///
+    /// A directory opened only to search it, as it cannot be read, may also
+    /// deny reading its attributes. It is passed over: it is not this one,
+    /// whose attributes were read in the same way. Nothing above a directory
+    /// that cannot be searched can be reached, so whether `dir` is inside this
+    /// directory is then not known, and it is refused.
     fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
-        let dir = or_current(dir);
-        match fs::canonicalize(dir) {
-            Ok(resolved) => self.ensure_outside_resolved(dir, &resolved, output_dir),
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                self.ensure_outside_through_parents(dir, output_dir)
-            }
-            Err(error) => Err(error).with_context(|| format!("Failed to check {}", dir.display())),
-        }
-    }
-
-    /// Fails if `resolved`, which `dir` resolves to, or a directory above it,
-    /// is this directory
-    ///
-    /// A relative `dir` is resolved from the current directory's path,
-    /// without reading the attributes of the directories above it. If one of
-    /// them cannot be read, the directories above `dir` are reached through
-    /// `..` instead.
-    fn ensure_outside_resolved(
-        &self,
-        dir: &Path,
-        resolved: &Path,
-        output_dir: &Path,
-    ) -> Result<()> {
-        for ancestor in resolved.ancestors() {
-            match fs::metadata(ancestor) {
-                Ok(metadata) => self.ensure_not(&metadata, output_dir)?,
-                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                    return self.ensure_outside_through_parents(dir, output_dir);
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("Failed to check {}", ancestor.display()));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fails if `dir`, or a directory above it, is this directory, reaching
-    /// the directories above through `..`
-    ///
-    /// The system resolves `..` from where a directory really is, after any
-    /// links. A directory whose attributes cannot be read is passed over: it
-    /// is not this one, whose attributes were read.
-    ///
-    /// Nothing above a directory that cannot be searched can be reached
-    /// this way, and the path grows by three bytes a level, so it can become
-    /// too long. Whether `dir` is inside this directory is then not known,
-    /// and it is refused.
-    fn ensure_outside_through_parents(&self, dir: &Path, output_dir: &Path) -> Result<()> {
         let unknown = || {
             format!(
-                "Failed to check whether {} is inside the backup being read, as a directory \
-                 above it cannot be read",
+                "Failed to check whether {} is inside the backup being read",
                 output_dir.display()
             )
         };
-        let mut current = dir.to_path_buf();
+        let mut current = open_dir(CWD, or_current(dir))
+            .with_context(|| format!("Failed to check {}", dir.display()))?;
         let mut below = None;
         for _ in 0..MAX_LEVELS {
-            match fs::metadata(&current) {
+            match current.metadata() {
                 Ok(metadata) => {
-                    self.ensure_not(&metadata, output_dir)?;
                     let identity = FileIdentity::from_metadata(&metadata);
+                    if identity == self.identity {
+                        anyhow::bail!(
+                            "Refusing to extract into the backup being read: {} is {} or inside it",
+                            output_dir.display(),
+                            self.path.display()
+                        );
+                    }
                     // The root is its own parent.
                     if below == Some(identity) {
                         return Ok(());
@@ -409,22 +389,22 @@ impl SourceDir {
                 Err(error) if error.kind() == ErrorKind::PermissionDenied => below = None,
                 Err(error) => return Err(error).with_context(unknown),
             }
-            current.push("..");
+            current = open_dir(&current, Path::new("..")).with_context(unknown)?;
         }
         Err(anyhow::anyhow!(unknown()))
     }
+}
 
-    /// Fails if `metadata` is this directory's
-    fn ensure_not(&self, metadata: &fs::Metadata, output_dir: &Path) -> Result<()> {
-        if FileIdentity::from_metadata(metadata) == self.identity {
-            anyhow::bail!(
-                "Refusing to extract into the backup being read: {} is {} or inside it",
-                output_dir.display(),
-                self.path.display()
-            );
-        }
-        Ok(())
-    }
+/// Opens the directory at `path`, relative to the directory `at`, following
+/// links
+///
+/// It is opened for reading, or, if that is denied, only to search it.
+fn open_dir(at: impl AsFd, path: &Path) -> io::Result<File> {
+    let opened = match openat(&at, path, READ_DIR_FLAGS, Mode::empty()) {
+        Err(Errno::ACCESS) => openat(&at, path, SEARCH_DIR_FLAGS, Mode::empty()),
+        result => result,
+    }?;
+    Ok(File::from(opened))
 }
 
 /// Returns `path`, or `.` if it is empty, as the parent of a relative name is
@@ -501,8 +481,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     /// An output directory that cannot be created is reported as such, and
-    /// one that cannot be checked, such as a broken link or one that is gone,
-    /// is not taken for a directory outside the backup (#159)
+    /// one that cannot be checked, such as a broken link, is not taken for
+    /// a directory outside the backup (#159)
     #[cfg(unix)]
     #[test]
     fn test_create_output_dir_reports_what_fails() -> Result<()> {
@@ -522,9 +502,6 @@ mod tests {
         let unwritable = source.create_output_dir(&read_only.join("new"));
         let unresolved = source.create_output_dir(&broken);
         let not_a_dir = source.create_output_dir(&file);
-        // As if it were removed after it was resolved
-        let missing = temp.path().join("missing");
-        let removed = source.ensure_outside_resolved(&missing, &missing, &missing);
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700))?;
 
         let unwritable = unwritable.err().map(|error| format!("{error:#}"));
@@ -550,13 +527,6 @@ mod tests {
                 file.display()
             ))
         );
-        assert_eq!(
-            removed.err().map(|error| format!("{error:#}")),
-            Some(format!(
-                "Failed to check {}: No such file or directory (os error 2)",
-                missing.display()
-            ))
-        );
         Ok(())
     }
 
@@ -571,7 +541,7 @@ mod tests {
         // macOS allows 1023 bytes. Each level adds 26 bytes, and the new
         // directory 4 more.
         let mut long = fs::canonicalize(temp.path())?;
-        while long.as_os_str().len() < 990 {
+        while long.as_os_str().len() <= 1000 - 26 {
             long.push("abcdefghijklmnopqrstuvwxy");
         }
         fs::create_dir_all(&long)?;
@@ -647,86 +617,97 @@ mod tests {
         Ok(())
     }
 
-    /// An output directory below one whose attributes are denied is still
-    /// checked: it is refused inside the backup, and also when the path
-    /// becomes too long to check it (#159)
+    /// An output directory below one that denies reading its attributes, or
+    /// listing it as well, is refused inside the backup and allowed outside
+    /// it, however long its path (#159)
     #[cfg(target_os = "macos")]
     #[test]
     fn test_create_output_dir_below_a_directory_whose_attributes_are_denied() -> Result<()> {
         let temp = TempDir::new()?;
-        let backup = temp.path().join("backup");
-        let inside = backup.join("denied");
-        fs::create_dir_all(inside.join("existing"))?;
+        let root = fs::canonicalize(temp.path())?;
+        let backup = root.join("backup");
+        fs::create_dir_all(backup.join("denied").join("existing"))?;
+        fs::create_dir_all(backup.join("hidden").join("existing"))?;
         let source = SourceDir::new(&backup)?;
-        let mut long = fs::canonicalize(temp.path())?.join("denied");
-        let outside = long.clone();
-        while long.as_os_str().len() < 1000 {
+        // Each level adds 26 bytes, and the new directory 4 more.
+        let mut long = root.join("denied");
+        while long.as_os_str().len() <= 1000 - 26 {
             long.push("abcdefghijklmnopqrstuvwxy");
         }
         fs::create_dir_all(&long)?;
-        deny(&inside, "readattr")?;
-        deny(&outside, "readattr")?;
+        fs::create_dir_all(root.join("hidden").join("existing"))?;
+        for dir in [&backup, &root] {
+            deny(&dir.join("denied"), "readattr")?;
+            deny(&dir.join("hidden"), "list,readattr")?;
+        }
 
-        let existing = source.create_output_dir(&inside.join("existing"));
-        let new = source.create_output_dir(&inside.join("new"));
-        let too_long = source.create_output_dir(&long);
+        let inside = [
+            backup.join("denied").join("existing"),
+            backup.join("denied").join("new"),
+            backup.join("hidden").join("existing"),
+            backup.join("hidden").join("new"),
+        ];
+        let refused = inside.map(|output| (source.create_output_dir(&output), output));
+        let outside = [
+            long.clone(),
+            long.join("new"),
+            root.join("hidden").join("existing"),
+            root.join("hidden").join("new"),
+        ];
+        let allowed = outside.map(|output| (source.create_output_dir(&output), output));
         allow_attributes(temp.path())?;
 
-        for (result, output) in [(existing, "existing"), (new, "new")] {
+        for (result, output) in refused {
             assert_eq!(
                 result.err().map(|error| format!("{error:#}")),
                 Some(format!(
                     "Refusing to extract into the backup being read: {} is {} or inside it",
-                    inside.join(output).display(),
+                    output.display(),
                     backup.display()
                 ))
             );
         }
-        assert!(!inside.join("new").exists());
-        assert_eq!(
-            too_long.err().map(|error| format!("{error:#}")),
-            Some(format!(
-                "Failed to check whether {} is inside the backup being read, as a directory \
-                 above it cannot be read: File name too long (os error 63)",
-                long.display()
-            ))
-        );
+        assert!(!backup.join("denied").join("new").exists());
+        assert!(!backup.join("hidden").join("new").exists());
+        for (result, output) in allowed {
+            assert!(result.is_ok(), "{}: {result:?}", output.display());
+            assert!(output.is_dir(), "{}", output.display());
+        }
         Ok(())
     }
 
-    /// A relative output directory is resolved without reading the
-    /// attributes of the directories above the current directory. One of
-    /// them that denies it does not stop the check, inside the backup or
-    /// outside it (#159)
-    ///
-    /// Tests cannot change the current directory, which all of them share,
-    /// so the path is resolved here as `canonicalize` resolves `.` there.
+    /// A backup that denies reading its attributes by its path is still
+    /// identified, through a descriptor, and an output directory inside it
+    /// is refused (#159)
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_ensure_outside_resolved_below_a_directory_whose_attributes_are_denied() -> Result<()> {
+    fn test_source_dir_whose_attributes_are_denied() -> Result<()> {
         let temp = TempDir::new()?;
-        let root = fs::canonicalize(temp.path())?;
-        let backup = root.join("backup");
-        let inside = backup.join("denied").join("cwd");
-        let outside = root.join("denied").join("cwd");
-        fs::create_dir_all(&inside)?;
-        fs::create_dir_all(&outside)?;
-        let source = SourceDir::new(&backup)?;
-        deny(&backup.join("denied"), "readattr")?;
-        deny(&root.join("denied"), "readattr")?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        deny(&backup, "readattr")?;
 
-        let refused = source.ensure_outside_resolved(&inside, &inside, Path::new("."));
-        let allowed = source.ensure_outside_resolved(&outside, &outside, Path::new("."));
+        let source = SourceDir::new(&backup);
+        let inside = source
+            .as_ref()
+            .map(|source| source.create_output_dir(&backup.join("new")));
+        let outside = source
+            .as_ref()
+            .map(|source| source.create_output_dir(&temp.path().join("out")));
         allow_attributes(temp.path())?;
 
         assert_eq!(
-            refused.err().map(|error| format!("{error:#}")),
-            Some(format!(
-                "Refusing to extract into the backup being read: . is {} or inside it",
+            inside
+                .map_err(|error| format!("{error:#}"))
+                .map(|result| result.err().map(|error| format!("{error:#}"))),
+            Ok(Some(format!(
+                "Refusing to extract into the backup being read: {} is {} or inside it",
+                backup.join("new").display(),
                 backup.display()
-            ))
+            )))
         );
-        assert!(allowed.is_ok(), "{allowed:?}");
+        assert!(!backup.join("new").exists());
+        assert!(matches!(outside, Ok(Ok(()))), "{outside:?}");
         Ok(())
     }
 
