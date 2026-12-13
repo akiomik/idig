@@ -38,20 +38,24 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-/// Returns whether a directory that is not a symbolic link is at `path`
+/// Returns whether something that is not a symbolic link is at `path`, to
+/// look up files in
 ///
 /// Reading a directory's attributes can be denied, for example by an
 /// inherited access control list, while its files can still be read. Such a
 /// directory is still read: `readlink` tells that it is not a link, which
-/// macOS answers even when reading the attributes is denied. A link whose
-/// attributes are denied is still refused, with the error that reading them
-/// gave. Some file systems, such as SMB, also answer `EINVAL` for a link they
-/// cannot read, which a lookup through it then fails on too; a check that
-/// does not rely on `EINVAL` is #149.
+/// macOS answers even when reading the attributes is denied. Its type is
+/// then unknown, so `true` is returned for anything that is not a link; a
+/// file or pipe fails the lookup of a file in it with "Not a directory",
+/// before anything is opened. A link whose attributes are denied is still
+/// refused, with the error that reading them gave. Some file systems, such
+/// as SMB, also answer `EINVAL` for a link they cannot read, which a lookup
+/// through it then fails on too; a check that does not rely on `EINVAL` is
+/// #149.
 ///
 /// # Errors
-/// Returns an error if `path` is a symbolic link or not a directory, or
-/// cannot be checked
+/// Returns an error if `path` is a symbolic link, or is known not to be a
+/// directory, or cannot be checked
 fn is_real_dir(path: &Path) -> Result<bool> {
     match metadata(path) {
         Ok(Some(metadata)) if metadata.is_dir() => Ok(true),
