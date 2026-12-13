@@ -45,7 +45,9 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
 /// directory is still read: `readlink` tells that it is not a link, which
 /// macOS answers even when reading the attributes is denied. A link whose
 /// attributes are denied is still refused, with the error that reading them
-/// gave.
+/// gave. Some file systems, such as SMB, also answer `EINVAL` for a link they
+/// cannot read, which a lookup through it then fails on too; a check that
+/// does not rely on `EINVAL` is #149.
 ///
 /// # Errors
 /// Returns an error if `path` is a symbolic link or not a directory, or
