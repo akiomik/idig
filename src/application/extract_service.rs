@@ -161,7 +161,7 @@ impl ExtractService {
     /// The path comes from the backup's Manifest.db, which a crafted backup
     /// controls, so it may only contain names and `.`, not `..`. A root is
     /// rejected here too, although `RelativePath` already rejects a leading
-    /// `/`, which currently fails the whole search (#122).
+    /// `/`, so that the search reports such a row (#122).
     ///
     /// It must also end in a name. With a trailing `.` or separator, macOS
     /// would look up the last name as a directory, through a link if it is

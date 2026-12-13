@@ -1,6 +1,9 @@
 use anyhow::Result;
 use futures_util::StreamExt as _;
-use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder as _};
+use sea_orm::{
+    ColumnTrait as _, ConnectionTrait as _, EntityTrait as _, FromQueryResult as _,
+    QueryFilter as _, QueryOrder as _, QueryResult, QueryTrait as _, StreamTrait as _,
+};
 use std::pin::pin;
 
 use crate::domain::entities::{FileListing, FileLoadFailure};
@@ -8,7 +11,7 @@ use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
 use crate::infrastructure::database::{
     DatabaseConnection,
-    entities::files::{Column, Entity},
+    entities::files::{Column, Entity, Model},
 };
 
 /// Implementation of `FileRepository` using `SeaORM`
@@ -107,12 +110,17 @@ impl FileRepository for FileRepositoryImpl {
             .order_by_asc(Column::Domain)
             .order_by_asc(Column::RelativePath);
 
-        // Each row is read and converted on its own, so that one a damaged or
-        // crafted backup holds does not hide the others (#122).
-        let mut rows = pin!(db_query.stream(self.db.get_connection()).await?);
+        // Each row is decoded and converted on its own, so that one that a
+        // damaged or crafted backup holds does not hide the others (#122). An
+        // error from the query itself, such as a missing table or a damaged
+        // page, still fails the search: the rows after it would be missing.
+        let connection = self.db.get_connection();
+        let statement = db_query.build(connection.get_database_backend());
+        let mut rows = pin!(connection.stream(statement).await?);
         let mut listing = FileListing::default();
         while let Some(row) = rows.next().await {
-            match row {
+            let row = row?;
+            match Model::from_query_result(&row, "") {
                 Ok(model) => {
                     let (file_id, relative_path) =
                         (model.file_id.clone(), model.relative_path.clone());
@@ -126,16 +134,21 @@ impl FileRepository for FileRepositoryImpl {
                     }
                 }
                 // For example a NULL or a number where text should be
-                Err(error) => {
-                    listing
-                        .failures
-                        .push(FileLoadFailure::new(None, None, error.to_string()));
-                }
+                Err(error) => listing.failures.push(FileLoadFailure::new(
+                    text(&row, "fileID"),
+                    text(&row, "relativePath"),
+                    error.to_string(),
+                )),
             }
         }
 
         Ok(listing)
     }
+}
+
+/// Returns the text in `column` of `row`, if it holds text
+fn text(row: &QueryResult, column: &str) -> Option<String> {
+    row.try_get::<Option<String>>("", column).ok().flatten()
 }
 
 #[cfg(test)]
@@ -144,7 +157,7 @@ mod tests {
     use crate::domain::queries::BasicQuery;
     use crate::infrastructure::database::entities::files::ActiveModel;
     use anyhow::Context as _;
-    use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
+    use sea_orm::{ActiveModelTrait as _, Database, Set};
 
     async fn setup_test_db() -> Result<DatabaseConnection> {
         // Use in-memory SQLite database for testing
@@ -228,7 +241,7 @@ mod tests {
         assert_eq!(
             failures,
             [
-                (None, None),
+                (Some("77de68daecd823babbb58edb1c8e14d7106e83bb"), None),
                 (
                     Some("da4b9237bacccdf19c0760cab7aec4a8359010b0"),
                     Some("/notes.txt")
@@ -244,6 +257,36 @@ mod tests {
         assert!(errors[0].contains("relativePath"), "{errors:?}");
         assert!(errors[1].contains("Invalid RelativePath"), "{errors:?}");
         assert!(errors[2].contains("Invalid FileId"), "{errors:?}");
+        Ok(())
+    }
+
+    /// An error about the whole file list, rather than one row, fails the
+    /// search, so that a partial result is never taken for a complete one
+    #[tokio::test]
+    async fn test_search_fails_when_the_file_list_cannot_be_read() -> Result<()> {
+        // No `Files` table at all
+        let without_table = Database::connect("sqlite::memory:").await?;
+        // A `Files` view that fails partway through, as a damaged page would
+        let failing = Database::connect("sqlite::memory:").await?;
+        failing
+            .execute_unprepared(
+                "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
+                 flags INTEGER, file BLOB);
+                 INSERT INTO stored VALUES
+                 ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'a.txt', 1, x''),
+                 ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'b.txt', 1, NULL),
+                 ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', 'c.txt', 1, x'');
+                 CREATE VIEW Files AS SELECT fileID, domain, relativePath, flags,
+                 CASE WHEN file IS NULL THEN abs(-9223372036854775808) ELSE file END AS file
+                 FROM stored;",
+            )
+            .await?;
+
+        for db in [without_table, failing] {
+            let repo = FileRepositoryImpl::new(DatabaseConnection::new_from_connection(db));
+            let result = repo.search(FileQuery::domain_exact("HomeDomain")).await;
+            assert!(result.is_err(), "{result:?}");
+        }
         Ok(())
     }
 
