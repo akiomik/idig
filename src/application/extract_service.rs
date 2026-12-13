@@ -1,5 +1,6 @@
 //! Extract service for copying files from iPhone backups
 
+use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
 use crate::SearchParams;
 use crate::domain::entities::File;
 use crate::domain::repositories::{BackupFileSource, FileRepository};
@@ -124,25 +125,26 @@ impl ExtractService {
         source: &S,
         output_dir: &Path,
     ) -> Result<bool> {
-        let dest_path = Self::destination(output_dir, file.relative_path().value())?;
-
         // Skip files the backup holds no data for. A directory or symbolic
         // link never has any (a link's target is in Manifest.db), so its data
-        // is not looked for, which could fail.
+        // is not looked for, which could fail. A domain's root is such a
+        // directory, with an empty path that `destination` would refuse.
         let flags = file.flags();
         if flags.is_directory() || flags.is_symbolic_link() || !source.has_data(file)? {
             return Ok(false);
         }
+        let dest_path = Self::destination(output_dir, file.relative_path().value())?;
 
-        // Create parent directories if they don't exist. This and the write
-        // follow symbolic links in the output directory (#133).
+        // The output directory may hold links that someone else placed, for
+        // example when it overlaps the backup, so none are followed (#133).
         if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory: {}", parent.display())
-            })?;
+            create_dirs_below(output_dir, parent)?;
         }
-
-        source.write_file(file, &dest_path)?;
+        let partial = unused_partial_path(&dest_path)?;
+        source
+            .write_file(file, &partial)
+            .and_then(|()| move_into_place(&partial, &dest_path))
+            .map_err(|error| discard_partial(&partial, error))?;
         Ok(true)
     }
 }
@@ -154,7 +156,21 @@ impl ExtractService {
     /// controls, so it may only contain names and `.`, not `..`. A root is
     /// rejected here too, although `RelativePath` already rejects a leading
     /// `/`, which currently fails the whole search (#122).
+    ///
+    /// It must also end in a name. With a trailing `.` or separator, macOS
+    /// would look up the last name as a directory, through a link if it is
+    /// one, while the checks for links see it as the file. The result is
+    /// built from the names alone, without `.` or repeated separators.
     fn destination(output_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+        if relative_path
+            .rsplit('/')
+            .next()
+            .is_none_or(|last| last.is_empty() || last == ".")
+        {
+            anyhow::bail!(
+                "Refusing to extract a path that does not end in a name: {relative_path}"
+            );
+        }
         let relative_path = Path::new(relative_path);
         if !relative_path
             .components()
@@ -165,7 +181,10 @@ impl ExtractService {
                 relative_path.display()
             );
         }
-        Ok(output_dir.join(relative_path))
+        Ok(relative_path
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .fold(output_dir.to_path_buf(), |path, name| path.join(name)))
     }
 }
 
@@ -192,6 +211,9 @@ impl BackupFileSource for UnencryptedBackupFiles {
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
         let source_path = self.stored_path(file);
+        // Nothing is at `destination` yet, so on APFS this clones the file
+        // instead of copying its data. Either way, it copies an immutable
+        // flag too, which keeps the file from being moved into place (#139).
         fs::copy(&source_path, destination).with_context(|| {
             format!(
                 "Failed to copy file from {} to {}",
@@ -243,9 +265,13 @@ mod tests {
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
     use anyhow::Result;
     use assert_fs::TempDir;
+    use assert_fs::fixture::ChildPath;
     use assert_fs::prelude::*;
     use predicates::path;
     use pretty_assertions::assert_eq;
+    use std::cell::RefCell;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     // Mock repository for testing
     struct MockFileRepository {
@@ -385,6 +411,308 @@ mod tests {
         Ok(())
     }
 
+    /// A path must end in a name. With a trailing `.` or separator, macOS
+    /// would look up the last name as a directory, through a link if it is
+    /// one. Names and `.` along the way are fine.
+    #[test]
+    fn test_destination_requires_a_final_name() -> Result<()> {
+        let output = Path::new("/out");
+        for relative_path in ["Library/.", "Library/", "Library//", "a/./.", ".", "./", ""] {
+            assert!(
+                ExtractService::destination(output, relative_path).is_err(),
+                "{relative_path:?}"
+            );
+        }
+        assert_eq!(
+            ExtractService::destination(output, "./Library//Preferences/./x.plist")?,
+            PathBuf::from("/out/Library/Preferences/x.plist")
+        );
+        Ok(())
+    }
+
+    /// Replacing an earlier extraction that its owner made private keeps it
+    /// private
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_keeps_an_earlier_copy_private() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let destination = output.child("notes.txt");
+        destination.write_str("earlier copy")?;
+        fs::set_permissions(destination.path(), fs::Permissions::from_mode(0o600))?;
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        destination.assert("from the backup");
+        let mode = fs::metadata(destination.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// A source that records whether anything was at the path it was given,
+    /// then writes there
+    #[derive(Default)]
+    struct RecordingSource {
+        found: RefCell<Vec<bool>>,
+    }
+
+    impl BackupFileSource for RecordingSource {
+        fn has_data(&self, _file: &File) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn write_file(&self, _file: &File, destination: &Path) -> Result<()> {
+            self.found
+                .borrow_mut()
+                .push(fs::symlink_metadata(destination).is_ok());
+            fs::write(destination, "from the backup")?;
+            Ok(())
+        }
+    }
+
+    /// Each writer creates its file at a path with nothing at it. On APFS,
+    /// `fs::copy` can then clone the backup's file instead of copying its
+    /// data, as it did before temporary files.
+    #[tokio::test]
+    async fn test_extract_gives_writers_an_unused_path() -> Result<()> {
+        let output = TempDir::new()?;
+        output.child("notes.txt").write_str("earlier copy")?;
+        let source = RecordingSource::default();
+        let repo = MockFileRepository::new(vec![
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "new.txt")?,
+        ]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract_from(&repo, &source, output.path(), params)
+            .await?;
+
+        assert_eq!(result.extracted_count, 2);
+        assert_eq!(*source.found.borrow(), vec![false, false]);
+        output.child("notes.txt").assert("from the backup");
+        Ok(())
+    }
+
+    /// A source that makes `dir` read-only and then fails, so that the
+    /// temporary file it was given cannot be removed
+    #[cfg(unix)]
+    struct LockingSource {
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl BackupFileSource for LockingSource {
+        fn has_data(&self, _file: &File) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn write_file(&self, _file: &File, destination: &Path) -> Result<()> {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(destination, "part of the data")?;
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o500))?;
+            anyhow::bail!("decryption failed")
+        }
+    }
+
+    /// A temporary file left behind is reported, since it may hold decrypted
+    /// data
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_reports_a_temporary_file_it_cannot_remove() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let output = TempDir::new()?;
+        let source = LockingSource {
+            dir: output.path().to_path_buf(),
+        };
+        let repo = MockFileRepository::new(vec![create_test_file_with_params(
+            LINK_TEST_ID,
+            "HomeDomain",
+            "notes.txt",
+        )?]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract_from(&repo, &source, output.path(), params)
+            .await;
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
+
+        let result = result?;
+        let messages = error_messages(&result);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.contains("decryption failed") && m.contains("could not be removed")),
+            "{messages:?}"
+        );
+        Ok(())
+    }
+
+    const LINK_TEST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+
+    /// Extracts the file `LINK_TEST_ID` of the backup at `backup` to
+    /// `relative_path` under `output`
+    async fn extract_to(
+        backup: &Path,
+        relative_path: &str,
+        output: &Path,
+    ) -> Result<ExtractResult> {
+        let repo = MockFileRepository::new(vec![create_test_file_with_params(
+            LINK_TEST_ID,
+            "HomeDomain",
+            relative_path,
+        )?]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+        ExtractService::new()
+            .extract(&repo, backup, output, params)
+            .await
+    }
+
+    /// Creates a backup in `temp` whose file `LINK_TEST_ID` holds "from the
+    /// backup"
+    fn backup_in(temp: &TempDir) -> Result<ChildPath> {
+        let backup = temp.child("backup");
+        backup
+            .child("da")
+            .child(LINK_TEST_ID)
+            .write_str("from the backup")?;
+        Ok(backup)
+    }
+
+    fn error_messages(result: &ExtractResult) -> Vec<&str> {
+        result
+            .errors
+            .iter()
+            .map(|error| error.error.as_str())
+            .collect()
+    }
+
+    /// A link that someone placed in the output directory, for example one
+    /// that a backup extracted into its own directory ships, must not
+    /// redirect a write outside it (#133)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_refuses_symbolic_links_in_the_output() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let outside = temp.child("outside");
+        outside.create_dir_all()?;
+        let output = temp.child("out");
+        output.create_dir_all()?;
+        symlink(outside.path(), output.child("Library").path())?;
+
+        let result =
+            extract_to(backup.path(), "Library/Preferences/x.plist", output.path()).await?;
+
+        assert_eq!(result.extracted_count, 0);
+        let messages = error_messages(&result);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.contains("symbolic link")),
+            "{messages:?}"
+        );
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// A link where the file itself goes is replaced, not written through
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_replaces_a_linked_file_without_following_it() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let outside = temp.child("outside.txt");
+        outside.write_str("not from the backup")?;
+        let output = temp.child("out");
+        output.create_dir_all()?;
+        let destination = output.child("notes.txt");
+        symlink(outside.path(), destination.path())?;
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        assert_eq!(result.extracted_count, 1);
+        outside.assert("not from the backup");
+        destination.assert("from the backup");
+        assert!(
+            !fs::symlink_metadata(destination.path())?
+                .file_type()
+                .is_symlink()
+        );
+        Ok(())
+    }
+
+    /// A hard link where the file goes is replaced, not written through
+    #[tokio::test]
+    async fn test_extract_replaces_a_hard_linked_file_without_writing_through_it() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let outside = temp.child("outside.txt");
+        outside.write_str("not from the backup")?;
+        let output = temp.child("out");
+        output.create_dir_all()?;
+        let destination = output.child("notes.txt");
+        fs::hard_link(outside.path(), destination.path())?;
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(result.extracted_count, 1);
+        outside.assert("not from the backup");
+        destination.assert("from the backup");
+        Ok(())
+    }
+
+    /// The output directory itself may be a link, as `--output` is the
+    /// user's choice
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_accepts_a_linked_output_directory() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let real_output = temp.child("real-out");
+        real_output.create_dir_all()?;
+        let output = temp.child("out");
+        symlink(real_output.path(), output.path())?;
+
+        let result = extract_to(backup.path(), "Documents/notes.txt", output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        assert_eq!(result.extracted_count, 1);
+        real_output
+            .child("Documents/notes.txt")
+            .assert("from the backup");
+        Ok(())
+    }
+
+    /// A file that fails to extract keeps an earlier copy and leaves no
+    /// temporary file behind
+    #[tokio::test]
+    async fn test_extract_failure_keeps_earlier_copy_and_leaves_nothing_behind() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        // The data exists, but as a directory, so copying it fails.
+        backup.child("da").child(LINK_TEST_ID).create_dir_all()?;
+        let output = temp.child("out");
+        output.child("notes.txt").write_str("earlier copy")?;
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(result.extracted_count, 0);
+        assert_eq!(error_messages(&result).len(), 1);
+        output.child("notes.txt").assert("earlier copy");
+        let names: Vec<_> = fs::read_dir(output.path())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(names, vec!["notes.txt"]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_extract_service_file_not_found_skipped() -> Result<()> {
         let service = ExtractService::new();
@@ -453,14 +781,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let id = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
         for flags in [FileFlags::DIRECTORY, FileFlags::SYMBOLIC_LINK] {
-            let entry = File::new(
-                FileId::new(id)?,
-                Domain::new("HomeDomain".to_owned())?,
-                RelativePath::new("Library/entry".to_owned())?,
-                flags.clone(),
-                Vec::new(),
-            );
-            let repo = MockFileRepository::new(vec![entry]);
+            // The second is a domain's root, whose relative path is empty.
+            let entries = ["Library/entry", ""]
+                .into_iter()
+                .map(|path| {
+                    Ok(File::new(
+                        FileId::new(id)?,
+                        Domain::new("HomeDomain".to_owned())?,
+                        RelativePath::new(path.to_owned())?,
+                        flags.clone(),
+                        Vec::new(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let repo = MockFileRepository::new(entries);
             let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
             let temp_backup = TempDir::new()?;
             let temp_output = TempDir::new()?;
@@ -475,7 +809,7 @@ mod tests {
 
             let result = result?;
             assert_eq!(result.errors, Vec::new(), "{flags:?}");
-            assert_eq!(result.skipped_count, 1, "{flags:?}");
+            assert_eq!(result.skipped_count, 2, "{flags:?}");
         }
         Ok(())
     }

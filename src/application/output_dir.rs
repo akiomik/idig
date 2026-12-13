@@ -1,0 +1,337 @@
+//! Writing files below an output directory without following links in it
+//!
+//! `extract` and `device pull` write files at paths that a backup or a device
+//! chose. An output directory may be reused, or overlap the backup, so it may
+//! hold symbolic links or hard links that someone else placed there. These
+//! helpers keep the writes inside it:
+//!
+//! - Directories are created one at a time, and a symbolic link below the
+//!   output directory is refused rather than followed.
+//! - Each file is written to a new file at a temporary name next to its
+//!   destination, which is then moved into place. A link or hard link at the
+//!   destination is replaced, not written through, and a failed write keeps
+//!   an earlier copy.
+
+use anyhow::{Context as _, Result};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process;
+
+/// How many temporary names to try before giving up on a file
+const PARTIAL_NAME_ATTEMPTS: u32 = 100;
+
+/// Creates `dir` and its missing parents below `output_dir`, one at a time
+///
+/// Symbolic links below `output_dir` are refused rather than followed, so a
+/// link placed in a reused output directory cannot redirect writes outside
+/// it. `output_dir` itself may be a link. A directory whose attributes cannot
+/// be read, for example because an access control list denies it, is refused
+/// too: whether it is a link cannot be checked.
+pub fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
+    let relative = dir
+        .strip_prefix(output_dir)
+        .with_context(|| format!("{} is outside {}", dir.display(), output_dir.display()))?;
+    let mut current = output_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => ensure_real_dir(&current, &metadata)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
+                Ok(()) => {}
+                // Another run into the same output created it in the meantime.
+                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&current)
+                        .with_context(|| format!("Failed to check {}", current.display()))?;
+                    ensure_real_dir(&current, &metadata)?;
+                }
+                Err(create_error) => {
+                    return Err(create_error).with_context(|| {
+                        format!("Failed to create directory: {}", current.display())
+                    });
+                }
+            },
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to check {}", current.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless `metadata`, read without following links, is a directory's
+fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to follow a symbolic link in the output directory: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("Not a directory: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Returns a temporary path next to `destination` that nothing has yet
+///
+/// The caller creates a new file there, which on APFS lets `fs::copy` clone
+/// a file rather than copy its data, then moves it into place with
+/// [`move_into_place`] or removes it with [`discard_partial`]. A name that
+/// something already has, such as a link that someone placed, is skipped,
+/// and the path is never `destination` itself, even if that is named like a
+/// temporary file.
+pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
+    let pid = process::id();
+    for attempt in 0..PARTIAL_NAME_ATTEMPTS {
+        let path = partial_path(destination, pid, attempt);
+        if path == destination {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to check {}", path.display()));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Failed to find a free temporary name next to {}",
+        destination.display()
+    ))
+}
+
+/// Moves the finished temporary file `partial` to `destination`
+///
+/// `rename` replaces a symbolic link or hard link at `destination` instead of
+/// following it. If `destination` is a regular file, the new file gets at
+/// most its permissions: an earlier copy that its owner made private stays
+/// private, as it did when files were written in place.
+///
+/// This is best effort, like the collision checks of `device pull`: if the
+/// attributes of either file cannot be read, for example because an access
+/// control list denies it, the new file keeps its own permissions.
+pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
+    if let (Ok(earlier), Ok(new)) = (fs::symlink_metadata(destination), fs::metadata(partial)) {
+        let mode = new.permissions().mode() & 0o7777;
+        let narrowed = mode & earlier.permissions().mode();
+        if earlier.is_file() && narrowed != mode {
+            fs::set_permissions(partial, fs::Permissions::from_mode(narrowed))
+                .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
+        }
+    }
+    fs::rename(partial, destination)
+        .with_context(|| format!("Failed to move {} into place", destination.display()))
+}
+
+/// Removes the temporary file `partial` after writing it failed with `error`
+///
+/// The file may hold part of the data, decrypted, so a file that cannot be
+/// removed is added to the error rather than left behind silently. One being
+/// written when idig is stopped is still left behind (#139).
+pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
+    match fs::remove_file(partial) {
+        Ok(()) => error,
+        Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => error,
+        Err(remove_error) => anyhow::anyhow!(
+            "{error:#}; the temporary file {} could not be removed: {remove_error}",
+            partial.display()
+        ),
+    }
+}
+
+/// Returns a temporary path next to `destination`, unique to process `pid`
+/// and `attempt`
+///
+/// The name is short, so it fits in any directory. It can be longer than the
+/// destination's name, though, and a path within about 20 bytes of macOS's
+/// 1024-byte limit then becomes too long (#142).
+pub fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
+    destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::TempDir;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_partial_path() {
+        assert_eq!(
+            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
+            PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
+        );
+    }
+
+    /// A temporary name that something already has, such as a link that
+    /// someone placed, is skipped rather than written through
+    #[cfg(unix)]
+    #[test]
+    fn test_unused_partial_path_skips_taken_names() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let destination = output.path().join("x");
+        let pid = process::id();
+        symlink("/nonexistent", partial_path(&destination, pid, 0))?;
+        fs::create_dir(partial_path(&destination, pid, 1))?;
+
+        assert_eq!(
+            unused_partial_path(&destination)?,
+            partial_path(&destination, pid, 2)
+        );
+        Ok(())
+    }
+
+    /// A file may be named like a temporary file; its temporary file must
+    /// still be another one
+    #[test]
+    fn test_unused_partial_path_is_never_the_destination() -> Result<()> {
+        let output = TempDir::new()?;
+        let destination = partial_path(&output.path().join("x"), process::id(), 0);
+
+        let partial = unused_partial_path(&destination)?;
+
+        assert_ne!(partial, destination);
+        Ok(())
+    }
+
+    /// Replacing an earlier file never lets more people read or write it
+    #[cfg(unix)]
+    #[test]
+    fn test_move_into_place_keeps_narrower_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let mode =
+            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+        let new_file = |name: &str, permissions: u32| -> Result<PathBuf> {
+            let path = output.path().join(name);
+            fs::write(&path, name)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(permissions))?;
+            Ok(path)
+        };
+
+        // An earlier copy that its owner made private stays private.
+        let private = new_file("private", 0o600)?;
+        move_into_place(&new_file("partial-1", 0o644)?, &private)?;
+        assert_eq!(mode(&private)?, 0o600);
+        assert_eq!(fs::read_to_string(&private)?, "partial-1");
+
+        // Otherwise the new file keeps its own permissions.
+        let open = new_file("open", 0o644)?;
+        move_into_place(&new_file("partial-2", 0o640)?, &open)?;
+        assert_eq!(mode(&open)?, 0o640);
+        let absent = output.path().join("absent");
+        move_into_place(&new_file("partial-3", 0o644)?, &absent)?;
+        assert_eq!(mode(&absent)?, 0o644);
+
+        // A link's own permissions say nothing about the file, and the file
+        // it points to is not the one being replaced.
+        let link = output.path().join("link");
+        symlink(&private, &link)?;
+        move_into_place(&new_file("partial-4", 0o666)?, &link)?;
+        assert_eq!(mode(&link)?, 0o666);
+        assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
+        Ok(())
+    }
+
+    /// A temporary file that cannot be removed is reported, as it may hold
+    /// part of a file, for example decrypted data
+    #[cfg(unix)]
+    #[test]
+    fn test_discard_partial_reports_a_file_it_cannot_remove() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let output = TempDir::new()?;
+        let partial = unused_partial_path(&output.path().join("x"))?;
+        fs::write(&partial, "part of the data")?;
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o500))?;
+
+        let kept = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
+        let removed = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+
+        let kept = format!("{kept:#}");
+        assert!(kept.starts_with("copy failed"), "{kept}");
+        assert!(kept.contains("could not be removed"), "{kept}");
+        assert!(kept.contains(".idig-partial-"), "{kept}");
+        assert_eq!(format!("{removed:#}"), "copy failed");
+        assert!(!partial.exists());
+        // A file that is already gone needs no mention.
+        let gone = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+        assert_eq!(format!("{gone:#}"), "copy failed");
+        Ok(())
+    }
+
+    /// Other errors than the expected "not found" and "already exists" are
+    /// reported, each saying which step failed
+    #[cfg(unix)]
+    #[test]
+    fn test_helpers_report_which_step_failed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let output = TempDir::new()?;
+        // Without search permission, nothing in it can be checked.
+        let unsearchable = output.path().join("unsearchable");
+        fs::create_dir(&unsearchable)?;
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o600))?;
+        // Without write permission, nothing can be created in it.
+        let read_only = output.path().join("read-only");
+        fs::create_dir(&read_only)?;
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
+
+        let checked = create_dirs_below(output.path(), &unsearchable.join("a"));
+        let created = create_dirs_below(output.path(), &read_only.join("a"));
+        let partial = unused_partial_path(&unsearchable.join("file"));
+        for dir in [&unsearchable, &read_only] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+
+        let message = |result: Result<_>| result.err().map(|error| format!("{error:#}"));
+        let checked = message(checked).unwrap_or_default();
+        assert!(checked.starts_with("Failed to check"), "{checked}");
+        let created = message(created).unwrap_or_default();
+        assert!(
+            created.starts_with("Failed to create directory"),
+            "{created}"
+        );
+        let partial = message(partial.map(|_| ())).unwrap_or_default();
+        assert!(partial.starts_with("Failed to check"), "{partial}");
+        Ok(())
+    }
+
+    /// Two runs into the same output may create the same new directory at
+    /// once; neither may fail because the other got there first
+    #[test]
+    fn test_create_dirs_below_tolerates_a_concurrent_creator() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        let output = TempDir::new()?;
+        for round in 0..200 {
+            let dir = output.path().join(format!("round-{round}/DCIM/100APPLE"));
+            let barrier = Arc::new(Barrier::new(2));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (output, dir, barrier) = (
+                        output.path().to_path_buf(),
+                        dir.clone(),
+                        Arc::clone(&barrier),
+                    );
+                    thread::spawn(move || {
+                        barrier.wait();
+                        create_dirs_below(&output, &dir).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let created = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker panicked"))?;
+                assert_eq!(created, Ok(()), "round {round}");
+            }
+        }
+        Ok(())
+    }
+}

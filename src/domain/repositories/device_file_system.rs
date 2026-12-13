@@ -28,7 +28,8 @@ pub trait DeviceFileSystem {
     )]
     async fn list_dir(&mut self, path: &str) -> Result<Vec<String>>;
 
-    /// Copies the file at `path` to `destination` on the host, returning the number of bytes copied
+    /// Copies the file at `path` to a new file at `destination` on the host,
+    /// where nothing is yet, returning the number of bytes copied
     ///
     /// # Errors
     /// Returns an error if the file cannot be read or the destination cannot be written

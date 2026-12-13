@@ -16,7 +16,8 @@ pub trait BackupFileSource {
     /// permission is denied
     fn has_data(&self, file: &File) -> Result<bool>;
 
-    /// Writes the contents of `file` to `destination`, replacing it if it exists
+    /// Writes the contents of `file` to a new file at `destination`, where
+    /// nothing is yet
     ///
     /// # Errors
     /// Returns an error if the data cannot be read, decoded, or written

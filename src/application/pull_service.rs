@@ -1,17 +1,13 @@
 //! Pull service for copying files from a connected device
 
+use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process;
-
-/// How many temporary names to try before giving up on a file
-const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -122,23 +118,17 @@ impl PullService {
             );
         }
 
-        let partial = create_partial_file(&destination)?;
+        let partial = unused_partial_path(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
             // Recorded under its final name: some file systems, such as SMB
             // shares without file IDs, derive the inode from the name.
-            Ok(bytes) => fs::rename(&partial, &destination)
-                .with_context(|| format!("Failed to move {} into place", destination.display()))
-                .map(|()| {
-                    written.record(&destination, path);
-                    bytes
-                }),
+            Ok(bytes) => move_into_place(&partial, &destination).map(|()| {
+                written.record(&destination, path);
+                bytes
+            }),
             Err(error) => Err(error),
         };
-        if copied.is_err() {
-            // Best effort: this pull created the file, and a leftover is harmless.
-            drop(fs::remove_file(&partial));
-        }
-        copied
+        copied.map_err(|error| discard_partial(&partial, error))
     }
 
     /// Lists the directory at `path`, creates its local counterpart, and
@@ -249,59 +239,6 @@ fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
-/// Creates `dir` and its missing parents below `output_dir`, one at a time
-///
-/// Symbolic links below `output_dir` are refused rather than followed, so a
-/// link placed in a reused output directory cannot redirect writes outside
-/// it. `output_dir` itself may be a link. A directory whose attributes cannot
-/// be read, for example because an access control list denies it, is refused
-/// too: whether it is a link cannot be checked.
-fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
-    let relative = dir
-        .strip_prefix(output_dir)
-        .with_context(|| format!("{} is outside {}", dir.display(), output_dir.display()))?;
-    let mut current = output_dir.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure_real_dir(&current, &metadata)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
-                Ok(()) => {}
-                // Another pull into the same output created it in the meantime.
-                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
-                    let metadata = fs::symlink_metadata(&current)
-                        .with_context(|| format!("Failed to check {}", current.display()))?;
-                    ensure_real_dir(&current, &metadata)?;
-                }
-                Err(create_error) => {
-                    return Err(create_error).with_context(|| {
-                        format!("Failed to create directory: {}", current.display())
-                    });
-                }
-            },
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to check {}", current.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Fails unless `metadata`, read without following links, is a directory's
-fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if metadata.file_type().is_symlink() {
-        anyhow::bail!(
-            "Refusing to follow a symbolic link in the output directory: {}",
-            path.display()
-        );
-    }
-    if !metadata.is_dir() {
-        anyhow::bail!("Not a directory: {}", path.display());
-    }
-    Ok(())
-}
-
 /// The local files written by one pull, by file identity, with the device
 /// path each came from
 ///
@@ -354,38 +291,6 @@ impl FileIdentity {
     }
 }
 
-/// Creates an empty temporary file next to `destination` and returns its path
-///
-/// The file is created exclusively, so it never replaces an existing file,
-/// and only this pull writes to it.
-fn create_partial_file(destination: &Path) -> Result<PathBuf> {
-    let pid = process::id();
-    for attempt in 0..PARTIAL_NAME_ATTEMPTS {
-        let path = partial_path(destination, pid, attempt);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to create temporary file: {}", path.display())
-                });
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "Failed to find a free temporary name next to {}",
-        destination.display()
-    ))
-}
-
-/// Returns a temporary path next to `destination`, unique to process `pid`
-/// and `attempt`
-///
-/// The name is short, so it fits wherever the destination's name fits.
-fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
-    destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
-}
-
 /// Maps a normalized device path to its location under `output_dir`
 fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
     remote_path
@@ -399,13 +304,16 @@ fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::output_dir::partial_path;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
     use pretty_assertions::assert_eq;
     use std::collections::{BTreeMap, HashSet};
+    use std::io::ErrorKind;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::process;
 
     enum MockEntry {
         File(Vec<u8>),
@@ -931,14 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_path() {
-        assert_eq!(
-            partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
-            PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
-        );
-    }
-
-    #[test]
     fn test_local_path() {
         let output = Path::new("/tmp/out");
         assert_eq!(local_path(output, "/"), PathBuf::from("/tmp/out"));
@@ -996,39 +896,6 @@ mod tests {
         let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(failed, vec!["/DCIM/100APPLE/IMG_0001.HEIC"]);
         assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
-        Ok(())
-    }
-
-    /// Two pulls into the same output may create the same new directory at
-    /// once; neither may fail because the other got there first
-    #[test]
-    fn test_create_dirs_below_tolerates_a_concurrent_creator() -> Result<()> {
-        use std::sync::{Arc, Barrier};
-        use std::thread;
-        let output = TempDir::new()?;
-        for round in 0..200 {
-            let dir = output.path().join(format!("round-{round}/DCIM/100APPLE"));
-            let barrier = Arc::new(Barrier::new(2));
-            let workers: Vec<_> = (0..2)
-                .map(|_| {
-                    let (output, dir, barrier) = (
-                        output.path().to_path_buf(),
-                        dir.clone(),
-                        Arc::clone(&barrier),
-                    );
-                    thread::spawn(move || {
-                        barrier.wait();
-                        create_dirs_below(&output, &dir).map_err(|error| format!("{error:#}"))
-                    })
-                })
-                .collect();
-            for worker in workers {
-                let created = worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("worker panicked"))?;
-                assert_eq!(created, Ok(()), "round {round}");
-            }
-        }
         Ok(())
     }
 
