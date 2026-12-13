@@ -104,7 +104,7 @@ fn ensure_writable_dir(
     source: Option<&SourceDir>,
 ) -> Result<()> {
     ensure_real_dir(path, metadata)?;
-    if source.is_some_and(|source| source.identity == FileIdentity::from_metadata(metadata)) {
+    if source.is_some_and(|source| source.identity == Some(FileIdentity::from_metadata(metadata))) {
         anyhow::bail!(
             "Refusing to write into the backup being read: {}",
             path.display()
@@ -270,25 +270,29 @@ impl WrittenFiles {
 /// the system volume. The data volume's directories that it skips, such as
 /// `/System/Volumes/Data` or `/System/Volumes/Data/usr`, are not seen above
 /// an output directory below it. Only an administrator can make one of them
-/// a backup.
+/// a backup. Nor is a backup on a network share seen through another mount
+/// of that share, which gives its files another device number (#167).
 #[derive(Debug)]
 pub struct SourceDir {
     path: PathBuf,
-    identity: FileIdentity,
+    /// `None` if its attributes cannot be read, even through a descriptor.
+    /// Any directory whose attributes cannot be read may then be it.
+    identity: Option<FileIdentity>,
 }
 
 impl SourceDir {
     /// Returns the directory `dir`, following links
     ///
     /// # Errors
-    /// Returns an error if the attributes of `dir` cannot be read
+    /// Returns an error if `dir` cannot be opened, or its attributes cannot
+    /// be read for a reason other than a denial
     pub fn new(dir: &Path) -> Result<Self> {
-        let metadata = open_dir(CWD, dir)
-            .and_then(|opened| opened.metadata())
+        let identity = open_dir(CWD, dir)
+            .and_then(|opened| identity_through(&opened))
             .with_context(|| format!("Failed to check {}", dir.display()))?;
         Ok(Self {
             path: dir.to_path_buf(),
-            identity: FileIdentity::from_metadata(&metadata),
+            identity,
         })
     }
 
@@ -357,7 +361,8 @@ impl SourceDir {
     ///
     /// A directory opened only to search it, as it cannot be read, may also
     /// deny reading its attributes. It is passed over: it is not this one,
-    /// whose attributes were read in the same way. Nothing above a directory
+    /// whose attributes were read in the same way. If this one's could not
+    /// be, it may be this one, and `dir` is refused. Nothing above a directory
     /// that cannot be searched can be reached, so whether `dir` is inside this
     /// directory is then not known, and it is refused.
     fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
@@ -371,10 +376,9 @@ impl SourceDir {
             .with_context(|| format!("Failed to check {}", dir.display()))?;
         let mut below = None;
         for _ in 0..MAX_LEVELS {
-            match current.metadata() {
-                Ok(metadata) => {
-                    let identity = FileIdentity::from_metadata(&metadata);
-                    if identity == self.identity {
+            match identity_through(&current).with_context(unknown)? {
+                Some(identity) => {
+                    if Some(identity) == self.identity {
                         anyhow::bail!(
                             "Refusing to extract into the backup being read: {} is {} or inside it",
                             output_dir.display(),
@@ -387,12 +391,27 @@ impl SourceDir {
                     }
                     below = Some(identity);
                 }
-                Err(error) if error.kind() == ErrorKind::PermissionDenied => below = None,
-                Err(error) => return Err(error).with_context(unknown),
+                None if self.identity.is_some() => below = None,
+                None => {
+                    anyhow::bail!(
+                        "{}: a directory there, like the backup, denies reading its attributes",
+                        unknown()
+                    );
+                }
             }
             current = open_dir(&current, Path::new("..")).with_context(unknown)?;
         }
         Err(anyhow::anyhow!(unknown()))
+    }
+}
+
+/// The identity of the directory open as `dir`, or `None` if its attributes
+/// cannot be read even through it, as when it was opened only to search it
+fn identity_through(dir: &File) -> io::Result<Option<FileIdentity>> {
+    match dir.metadata() {
+        Ok(metadata) => Ok(Some(FileIdentity::from_metadata(&metadata))),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -709,6 +728,43 @@ mod tests {
         );
         assert!(!backup.join("new").exists());
         assert!(matches!(outside, Ok(Ok(()))), "{outside:?}");
+        Ok(())
+    }
+
+    /// A backup that denies listing it and reading its attributes cannot be
+    /// identified, but its files can still be read by name. An output
+    /// directory outside it is allowed, and one that may be inside it, as a
+    /// directory on the way cannot be identified either, is refused (#159)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_source_dir_that_cannot_be_identified() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let hidden = temp.path().join("hidden");
+        fs::create_dir_all(hidden.join("existing"))?;
+        deny(&backup, "list,readattr")?;
+        deny(&hidden, "list,readattr")?;
+
+        let source = SourceDir::new(&backup)?;
+        let outside = source.create_output_dir(&temp.path().join("out"));
+        let results = [backup.join("new"), hidden.join("existing")]
+            .map(|output| (source.create_output_dir(&output), output));
+        allow_attributes(temp.path())?;
+
+        assert_eq!(source.identity, None);
+        assert!(outside.is_ok(), "{outside:?}");
+        for (result, output) in results {
+            assert_eq!(
+                result.err().map(|error| format!("{error:#}")),
+                Some(format!(
+                    "Failed to check whether {} is inside the backup being read: a directory \
+                     there, like the backup, denies reading its attributes",
+                    output.display()
+                ))
+            );
+        }
+        assert!(!backup.join("new").exists());
         Ok(())
     }
 

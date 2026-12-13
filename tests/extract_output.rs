@@ -13,6 +13,7 @@ use assert_fs::TempDir;
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
 use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -72,6 +73,11 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
     fs::create_dir_all(&outside)?;
     for denied in [backup.join("denied"), temp.path().join("denied")] {
         chmod(&["+a", "everyone deny readattr"], &denied)?;
+        ensure!(
+            fs::metadata(&denied).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied),
+            "reading the attributes of {} is not denied",
+            denied.display()
+        );
     }
 
     let refused = extract_here(&backup, &inside);
