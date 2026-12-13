@@ -170,6 +170,13 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// share an identity and the second is reported as a collision. Comparing
 /// names as well would miss real collisions on APFS. See
 /// <https://github.com/akiomik/idig/issues/127>.
+///
+/// Another known gap, left for #146: on a volume that cannot store extended
+/// attributes, such as exFAT, macOS keeps a file's extended attributes in a
+/// `._name` file beside it, and a rename moves that file too. A copy that
+/// keeps the extended attributes of a backup's file can therefore replace an
+/// extracted file named `._name`, which no check here sees. Copying only the
+/// data would avoid it. See <https://github.com/akiomik/idig/issues/146>.
 #[derive(Default)]
 pub struct WrittenFiles {
     sources: HashMap<FileIdentity, String>,
