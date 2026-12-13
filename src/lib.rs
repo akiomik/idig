@@ -3,6 +3,15 @@
 //!
 //! A tool for extracting files from iPhone backups.
 
+// The methods in clippy.toml are disallowed in production code only.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests use them to set up and inspect files"
+    )
+)]
+
 pub mod application;
 pub mod cli;
 pub mod domain;

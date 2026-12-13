@@ -35,9 +35,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+  # On macOS, which idig is built for, so that code only compiled there is
+  # checked too, including the methods that clippy.toml disallows.
   clippy:
     name: Clippy
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1

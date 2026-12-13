@@ -1,0 +1,12 @@
+# Methods that review kept catching. Each reason says what to use instead.
+# Tests may use them; see the `cfg_attr` at the top of src/lib.rs and
+# src/main.rs.
+disallowed-methods = [
+    { path = "std::path::Path::exists", reason = "it returns false on any error, such as permission denied, and the error is lost. Use `try_exists` from std or tokio and propagate the error" },
+    { path = "std::path::Path::is_file", reason = "it returns false on any error, and the error is lost. Read the metadata and propagate errors other than `NotFound`" },
+    { path = "std::path::Path::is_dir", reason = "it returns false on any error, and the error is lost. Read the metadata and propagate errors other than `NotFound`" },
+    { path = "std::path::Path::is_symlink", reason = "it returns false on any error, and the error is lost. Read `symlink_metadata` and propagate errors other than `NotFound`" },
+    { path = "std::fs::File::create", reason = "it truncates an existing file at once, so a later failure destroys what was there. Validate the input first, or write a new file and rename it into place; then `#[expect]` this lint with the reason" },
+    { path = "tokio::fs::File::create", reason = "it truncates an existing file at once, so a later failure destroys what was there. Validate the input first, or write a new file and rename it into place; then `#[expect]` this lint with the reason" },
+    { path = "sea_orm::Database::connect", reason = "it parses a URL, so a path with `?`, `#` or `%` opens another file (#117). Open the file with `SqliteConnectOptions::filename` instead" },
+]

@@ -107,7 +107,8 @@ impl ExtractService {
                 Err(e) => result.errors.push(ExtractError {
                     file_id: file.id().to_string(),
                     relative_path: file.relative_path().to_string(),
-                    error: e.to_string(),
+                    // With the causes, such as "Permission denied"
+                    error: format!("{e:#}"),
                 }),
             }
         }
@@ -125,8 +126,11 @@ impl ExtractService {
     ) -> Result<bool> {
         let dest_path = Self::destination(output_dir, file.relative_path().value())?;
 
-        // Skip files the backup holds no data for
-        if !source.has_data(file) {
+        // Skip files the backup holds no data for. A directory or symbolic
+        // link never has any (a link's target is in Manifest.db), so its data
+        // is not looked for, which could fail.
+        let flags = file.flags();
+        if flags.is_directory() || flags.is_symbolic_link() || !source.has_data(file)? {
             return Ok(false);
         }
 
@@ -180,8 +184,10 @@ impl UnencryptedBackupFiles {
 }
 
 impl BackupFileSource for UnencryptedBackupFiles {
-    fn has_data(&self, file: &File) -> bool {
-        self.stored_path(file).exists()
+    fn has_data(&self, file: &File) -> Result<bool> {
+        let path = self.stored_path(file);
+        path.try_exists()
+            .with_context(|| format!("Failed to check {}", path.display()))
     }
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
@@ -398,6 +404,79 @@ mod tests {
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 1);
         assert!(result.errors.is_empty());
+        Ok(())
+    }
+
+    /// A file whose data cannot be checked is reported, not skipped as if
+    /// the backup held no data for it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_service_reports_unreadable_backup_data() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let service = ExtractService::new();
+        let test_file = create_test_file()?;
+        let repo = MockFileRepository::new(vec![test_file.clone()]);
+        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
+        let temp_backup = TempDir::new()?;
+        let temp_output = TempDir::new()?;
+        let file_id = test_file.id().to_string();
+        let prefix = temp_backup.child(file_id.get(..2).unwrap_or_default());
+        prefix.child(&file_id).write_str("test file content")?;
+        // Without search permission, the file in it cannot be checked.
+        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
+
+        let result = service
+            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .await;
+        fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
+
+        let result = result?;
+        assert_eq!(result.extracted_count, 0);
+        assert_eq!(result.skipped_count, 0);
+        let messages: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+        assert_eq!(messages.len(), 1);
+        // The cause, not only what failed
+        assert!(
+            messages.iter().all(|m| m.contains("Permission denied")),
+            "{messages:?}"
+        );
+        Ok(())
+    }
+
+    /// A directory or symbolic link has no data in a backup (a link's target
+    /// is in Manifest.db), so it is skipped without looking for any, even
+    /// where that lookup would fail
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_service_skips_directories_and_links_without_checking_data() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let id = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        for flags in [FileFlags::DIRECTORY, FileFlags::SYMBOLIC_LINK] {
+            let entry = File::new(
+                FileId::new(id)?,
+                Domain::new("HomeDomain".to_owned())?,
+                RelativePath::new("Library/entry".to_owned())?,
+                flags.clone(),
+                Vec::new(),
+            );
+            let repo = MockFileRepository::new(vec![entry]);
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+            let temp_backup = TempDir::new()?;
+            let temp_output = TempDir::new()?;
+            let prefix = temp_backup.child("da");
+            prefix.create_dir_all()?;
+            fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
+
+            let result = ExtractService::new()
+                .extract(&repo, temp_backup.path(), temp_output.path(), params)
+                .await;
+            fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
+
+            let result = result?;
+            assert_eq!(result.errors, Vec::new(), "{flags:?}");
+            assert_eq!(result.skipped_count, 1, "{flags:?}");
+        }
         Ok(())
     }
 
