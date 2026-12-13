@@ -27,11 +27,12 @@ use std::process;
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
-/// How many directories `SourceDir::ensure_outside` looks at, at most
+/// How many directories `SourceDir::ensure_outside_through_parents` looks at,
+/// at most
 ///
 /// A path on macOS has at most 1024 bytes, so no directory is more than 512
 /// levels deep. The limit only ends the walk if every directory above some
-/// point denies reading its attributes.
+/// point denies reading its attributes, and the path never gets too long.
 const MAX_LEVELS: usize = 1024;
 
 /// How `FileIdentity::of` opens a file: without following a link, and
@@ -297,6 +298,15 @@ impl SourceDir {
             missing.push(last);
             existing = parent;
         }
+        if missing.is_empty()
+            && fs::metadata(or_current(existing)).is_ok_and(|metadata| !metadata.is_dir())
+        {
+            anyhow::bail!(
+                "Failed to create output directory: {}: something other than a directory is \
+                 there",
+                output_dir.display()
+            );
+        }
         self.ensure_outside(existing, output_dir)?;
         let mut current = existing.to_path_buf();
         for component in missing.into_iter().rev() {
@@ -321,24 +331,54 @@ impl SourceDir {
 
     /// Fails if `dir`, or a directory above it, is this directory
     ///
-    /// The directories above are reached through `..`, which the system
-    /// resolves from where `dir` really is, after any links. A directory
-    /// whose attributes cannot be read is passed over: it is not this one,
-    /// whose attributes were read.
+    /// The directories above are those of the path that `dir` resolves to,
+    /// without links, `.` or `..`. Resolving it needs the attributes of each,
+    /// which an access control list can deny. The directories above are then
+    /// reached through `..` instead.
     fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
-        let mut current = or_current(dir).to_path_buf();
+        let dir = or_current(dir);
+        match fs::canonicalize(dir) {
+            Ok(resolved) => {
+                for ancestor in resolved.ancestors() {
+                    let metadata = fs::metadata(ancestor)
+                        .with_context(|| format!("Failed to check {}", ancestor.display()))?;
+                    self.ensure_not(&metadata, output_dir)?;
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                self.ensure_outside_through_parents(dir, output_dir)
+            }
+            Err(error) => Err(error).with_context(|| format!("Failed to check {}", dir.display())),
+        }
+    }
+
+    /// Fails if `dir`, or a directory above it, is this directory, reaching
+    /// the directories above through `..`
+    ///
+    /// The system resolves `..` from where a directory really is, after any
+    /// links. A directory whose attributes cannot be read is passed over: it
+    /// is not this one, whose attributes were read.
+    ///
+    /// Nothing above a directory that cannot be searched can be reached
+    /// this way, and the path grows by three bytes a level, so it can become
+    /// too long. Whether `dir` is inside this directory is then not known,
+    /// and it is refused.
+    fn ensure_outside_through_parents(&self, dir: &Path, output_dir: &Path) -> Result<()> {
+        let unknown = || {
+            format!(
+                "Failed to check whether {} is inside the backup being read, as a directory \
+                 above it cannot be read",
+                output_dir.display()
+            )
+        };
+        let mut current = dir.to_path_buf();
         let mut below = None;
         for _ in 0..MAX_LEVELS {
             match fs::metadata(&current) {
                 Ok(metadata) => {
+                    self.ensure_not(&metadata, output_dir)?;
                     let identity = FileIdentity::from_metadata(&metadata);
-                    if identity == self.identity {
-                        anyhow::bail!(
-                            "Refusing to extract into the backup being read: {} is {} or inside it",
-                            output_dir.display(),
-                            self.path.display()
-                        );
-                    }
                     // The root is its own parent.
                     if below == Some(identity) {
                         return Ok(());
@@ -346,17 +386,23 @@ impl SourceDir {
                     below = Some(identity);
                 }
                 Err(error) if error.kind() == ErrorKind::PermissionDenied => below = None,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("Failed to check {}", current.display()));
-                }
+                Err(error) => return Err(error).with_context(unknown),
             }
             current.push("..");
         }
-        anyhow::bail!(
-            "Failed to check the directories above {}: their attributes cannot be read",
-            dir.display()
-        )
+        Err(anyhow::anyhow!(unknown()))
+    }
+
+    /// Fails if `metadata` is this directory's
+    fn ensure_not(&self, metadata: &fs::Metadata, output_dir: &Path) -> Result<()> {
+        if FileIdentity::from_metadata(metadata) == self.identity {
+            anyhow::bail!(
+                "Refusing to extract into the backup being read: {} is {} or inside it",
+                output_dir.display(),
+                self.path.display()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -449,9 +495,12 @@ mod tests {
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
         let broken = temp.path().join("broken");
         symlink(temp.path().join("missing"), &broken)?;
+        let file = temp.path().join("file");
+        fs::write(&file, "")?;
 
         let unwritable = source.create_output_dir(&read_only.join("new"));
         let unresolved = source.create_output_dir(&broken);
+        let not_a_dir = source.create_output_dir(&file);
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700))?;
 
         let unwritable = unwritable.err().map(|error| format!("{error:#}"));
@@ -469,6 +518,37 @@ mod tests {
                 broken.display()
             ))
         );
+        assert_eq!(
+            not_a_dir.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Failed to create output directory: {}: something other than a directory is \
+                 there",
+                file.display()
+            ))
+        );
+        Ok(())
+    }
+
+    /// An output directory with a long path, near the limit on a path's
+    /// length, is checked and created (#159)
+    #[test]
+    fn test_create_output_dir_accepts_a_long_path() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let source = SourceDir::new(&backup)?;
+        // macOS allows 1023 bytes. Each level adds 26 bytes, and the new
+        // directory 4 more.
+        let mut long = fs::canonicalize(temp.path())?;
+        while long.as_os_str().len() < 990 {
+            long.push("abcdefghijklmnopqrstuvwxy");
+        }
+        fs::create_dir_all(&long)?;
+
+        source.create_output_dir(&long)?;
+        source.create_output_dir(&long.join("new"))?;
+
+        assert!(long.join("new").is_dir());
         Ok(())
     }
 
@@ -533,6 +613,53 @@ mod tests {
         );
         assert_eq!(of_link?, None);
         assert_eq!(of_missing?, None);
+        Ok(())
+    }
+
+    /// An output directory below one whose attributes are denied is still
+    /// checked: it is refused inside the backup, and also when the path
+    /// becomes too long to check it (#159)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_output_dir_below_a_directory_whose_attributes_are_denied() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        let inside = backup.join("denied");
+        fs::create_dir_all(inside.join("existing"))?;
+        let source = SourceDir::new(&backup)?;
+        let mut long = fs::canonicalize(temp.path())?.join("denied");
+        let outside = long.clone();
+        while long.as_os_str().len() < 1000 {
+            long.push("abcdefghijklmnopqrstuvwxy");
+        }
+        fs::create_dir_all(&long)?;
+        deny(&inside, "readattr")?;
+        deny(&outside, "readattr")?;
+
+        let existing = source.create_output_dir(&inside.join("existing"));
+        let new = source.create_output_dir(&inside.join("new"));
+        let too_long = source.create_output_dir(&long);
+        allow_attributes(temp.path())?;
+
+        for (result, output) in [(existing, "existing"), (new, "new")] {
+            assert_eq!(
+                result.err().map(|error| format!("{error:#}")),
+                Some(format!(
+                    "Refusing to extract into the backup being read: {} is {} or inside it",
+                    inside.join(output).display(),
+                    backup.display()
+                ))
+            );
+        }
+        assert!(!inside.join("new").exists());
+        assert_eq!(
+            too_long.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Failed to check whether {} is inside the backup being read, as a directory \
+                 above it cannot be read: File name too long (os error 63)",
+                long.display()
+            ))
+        );
         Ok(())
     }
 
