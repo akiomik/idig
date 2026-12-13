@@ -9,8 +9,9 @@
 //! backup's own files, such as `Manifest.db`, are not checked here (#145).
 
 use anyhow::{Context as _, Result, bail};
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::domain::value_objects::FileId;
@@ -36,6 +37,51 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
         bail!("{} is not a regular file", path.display());
     }
     Ok(Some(path))
+}
+
+/// The permission bits of a copy of a backup's file: readable and writable
+/// only by you, as for a file decrypted from an encrypted backup
+const COPY_MODE: u32 = 0o600;
+
+/// Copies the data of the backup's file at `path`, which `stored_file`
+/// returned, to a new file at `destination` that only you can read and write
+///
+/// Only the data is copied, as for an encrypted backup's files. A crafted
+/// backup could store a file that anyone may write, and `fs::copy` would
+/// keep its permission bits, extended attributes and flags, and where it
+/// cannot clone the file, its access control list (#146). On APFS,
+/// `fs::copy` clones the file, which shares its data with the backup's. A clone would also start with the backup file's
+/// permission bits, which another user could open it with before they were
+/// changed, and keep its flags, which can keep it from being changed or
+/// removed (#139). Cloning safely is
+/// <https://github.com/akiomik/idig/issues/158>.
+///
+/// The new file is created with mode 0600, less any bits that the umask
+/// removes.
+///
+/// # Errors
+/// Returns an error if `path` is not a regular file, something is at
+/// `destination`, or copying fails
+pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
+    let mut source =
+        File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    // `stored_file` checked what is at `path`, but it may have been replaced
+    // since, and `fs::copy` checked too.
+    let source_metadata = source
+        .metadata()
+        .with_context(|| format!("Failed to check {}", path.display()))?;
+    if !source_metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(COPY_MODE)
+        .open(destination)
+        .with_context(|| format!("Failed to create {}", destination.display()))?;
+    io::copy(&mut source, &mut copy)
+        .with_context(|| format!("Failed to copy data to {}", destination.display()))?;
+    Ok(())
 }
 
 /// Returns whether something that is not a symbolic link is at `path`, to
@@ -103,7 +149,7 @@ mod tests {
         stored_file(backup_dir, &FileId::new(ID)?)
     }
 
-    fn error_of(result: Result<Option<PathBuf>>) -> String {
+    fn error_of<T>(result: Result<T>) -> String {
         result
             .err()
             .map(|error| format!("{error:#}"))
@@ -208,6 +254,120 @@ mod tests {
 
         assert_eq!(without_dir, None);
         assert_eq!(without_file, None);
+        Ok(())
+    }
+
+    /// Whether the file at `path` has the extended attribute `name`
+    fn mode_of(path: &Path) -> Result<u32> {
+        use std::os::unix::fs::PermissionsExt as _;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
+    }
+
+    /// The copy is readable and writable only by you, whatever the backup's
+    /// file allowed (#146)
+    #[test]
+    fn test_copies_a_stored_file_privately() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        fs::set_permissions(stored.path(), fs::Permissions::from_mode(0o777))?;
+        let copy = temp.path().join("copy");
+
+        copy_stored_file(stored.path(), &copy)?;
+
+        assert_eq!(fs::read_to_string(&copy)?, "data");
+        assert_eq!(mode_of(&copy)?, 0o600);
+        Ok(())
+    }
+
+    /// Only the data is copied, not the extended attributes, which a crafted
+    /// backup could set too
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_copies_no_extended_attributes() -> Result<()> {
+        use std::process::Command;
+        let has_attribute = |path: &Path| -> Result<bool> {
+            let output = Command::new("xattr").arg("-l").arg(path).output()?;
+            anyhow::ensure!(output.status.success(), "xattr failed");
+            Ok(String::from_utf8_lossy(&output.stdout).contains("com.example.crafted"))
+        };
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        let written = Command::new("xattr")
+            .args(["-w", "com.example.crafted", "value"])
+            .arg(stored.path())
+            .status()?;
+        assert!(written.success());
+        let copy = temp.path().join("copy");
+
+        copy_stored_file(stored.path(), &copy)?;
+
+        assert!(has_attribute(stored.path())?);
+        assert!(!has_attribute(&copy)?);
+        Ok(())
+    }
+
+    /// Nor are its flags, such as append-only, which would keep the copy
+    /// from being changed or removed (#139)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_copies_no_flags() -> Result<()> {
+        use std::os::macos::fs::MetadataExt as _;
+        use std::process::Command;
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        let copy = temp.path().join("copy");
+        let flagged = Command::new("chflags")
+            .arg("uappnd")
+            .arg(stored.path())
+            .status()?;
+        assert!(flagged.success());
+
+        let result = copy_stored_file(stored.path(), &copy);
+        let flags = fs::symlink_metadata(&copy).map(|metadata| metadata.st_flags());
+        let cleared = Command::new("chflags")
+            .args(["-R", "0"])
+            .arg(temp.path())
+            .status()?;
+
+        assert!(cleared.success());
+        result?;
+        assert_eq!(flags?, 0);
+        Ok(())
+    }
+
+    /// `stored_file` checked what is at `path`, but what is opened is
+    /// checked again, as `fs::copy` did, in case it was replaced since
+    #[test]
+    fn test_copies_only_regular_files() -> Result<()> {
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.child("inside").write_str("data")?;
+        let copy = temp.path().join("copy");
+
+        let message = error_of(copy_stored_file(stored.path(), &copy));
+
+        assert!(message.contains("is not a regular file"), "{message}");
+        assert!(fs::symlink_metadata(&copy).is_err());
+        Ok(())
+    }
+
+    /// Nothing at the destination is replaced
+    #[test]
+    fn test_copies_never_replace_anything() -> Result<()> {
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        let earlier = temp.child("earlier");
+        earlier.write_str("earlier")?;
+
+        let message = error_of(copy_stored_file(stored.path(), earlier.path()));
+
+        assert!(message.starts_with("Failed to create"), "{message}");
+        earlier.assert("earlier");
         Ok(())
     }
 

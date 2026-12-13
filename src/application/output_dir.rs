@@ -85,8 +85,8 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 
 /// Returns a temporary path next to `destination` that nothing has yet
 ///
-/// The caller creates a new file there, which on APFS lets `fs::copy` clone
-/// a file rather than copy its data, then moves it into place with
+/// The caller creates a new file there, so that it never writes through
+/// something already there, then moves it into place with
 /// [`move_into_place`] or removes it with [`discard_partial`]. A name that
 /// something already has, such as a link that someone placed, is skipped,
 /// and the path is never `destination` itself, even if that is named like a
@@ -171,12 +171,12 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// names as well would miss real collisions on APFS. See
 /// <https://github.com/akiomik/idig/issues/127>.
 ///
-/// Another known gap, left for #146: on a volume that cannot store extended
-/// attributes, such as exFAT, macOS keeps a file's extended attributes in a
-/// `._name` file beside it, and a rename moves that file too. A copy that
-/// keeps the extended attributes of a backup's file can therefore replace an
-/// extracted file named `._name`, which no check here sees. Copying only the
-/// data would avoid it. See <https://github.com/akiomik/idig/issues/146>.
+/// Another known gap: on a volume that cannot store extended attributes, such
+/// as exFAT, macOS keeps a file's extended attributes in a `._name` file
+/// beside it, and a rename moves that file too. macOS attaches attributes
+/// such as `com.apple.provenance` to files that idig writes, so writing
+/// `name` can replace an extracted file named `._name`, which no check here
+/// sees. See <https://github.com/akiomik/idig/issues/154>.
 #[derive(Default)]
 pub struct WrittenFiles {
     sources: HashMap<FileIdentity, String>,

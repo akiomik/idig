@@ -3,7 +3,7 @@
 use super::output_dir::{
     WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
 };
-use super::stored_files::stored_file;
+use super::stored_files::{copy_stored_file, stored_file};
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
@@ -229,22 +229,11 @@ impl BackupFileSource for UnencryptedBackupFiles {
     }
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
-        // `fs::copy` follows a link at the source, but `stored_file` has
+        // Opening the source follows a link at it, but `stored_file` has
         // checked that the backup holds none there.
         let source_path = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
-        // Nothing is at `destination` yet, so on APFS this clones the file
-        // instead of copying its data. Either way, it copies an immutable
-        // flag too, which keeps the file from being moved into place (#139),
-        // and the file's permission bits, even world-writable ones (#146).
-        fs::copy(&source_path, destination).with_context(|| {
-            format!(
-                "Failed to copy file from {} to {}",
-                source_path.display(),
-                destination.display()
-            )
-        })?;
-        Ok(())
+        copy_stored_file(&source_path, destination)
     }
 }
 
@@ -543,6 +532,30 @@ mod tests {
         Ok(())
     }
 
+    /// A crafted backup could store a file that anyone may write. Its copy is
+    /// readable and writable only by you, as for an encrypted backup (#146).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_writes_files_only_you_can_access() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        fs::set_permissions(
+            backup.child("da").child(LINK_TEST_ID).path(),
+            fs::Permissions::from_mode(0o777),
+        )?;
+        let output = temp.child("out");
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        let destination = output.child("notes.txt");
+        destination.assert("from the backup");
+        let mode = fs::metadata(destination.path())?.permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
     /// A source that records whether anything was at the path it was given,
     /// then writes there
     #[derive(Default)]
@@ -564,9 +577,8 @@ mod tests {
         }
     }
 
-    /// Each writer creates its file at a path with nothing at it. On APFS,
-    /// `fs::copy` can then clone the backup's file instead of copying its
-    /// data, as it did before temporary files.
+    /// Each writer is given a path with nothing at it, where it creates a
+    /// new file.
     #[tokio::test]
     async fn test_extract_gives_writers_an_unused_path() -> Result<()> {
         let output = TempDir::new()?;
