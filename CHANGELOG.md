@@ -45,6 +45,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   permissions than that copy had, and a temporary file that a failure leaves
   behind is reported. Files extracted from an encrypted backup are readable
   only by you ([#137](https://github.com/akiomik/idig/pull/137)).
+- `extract` refuses a symbolic link where a backup stores a file's data, or in
+  place of the directory that holds it, and anything else that Finder does not
+  store there. A crafted backup could otherwise have another of your files,
+  such as a private key, copied into the output
+  ([#144](https://github.com/akiomik/idig/pull/144)).
 
 ## [0.3.0] - 2026-12-13
 
