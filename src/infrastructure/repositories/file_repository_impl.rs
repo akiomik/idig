@@ -1,7 +1,9 @@
 use anyhow::Result;
+use futures_util::StreamExt as _;
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder as _};
+use std::pin::pin;
 
-use crate::domain::entities::File;
+use crate::domain::entities::{FileListing, FileLoadFailure};
 use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
 use crate::infrastructure::database::{
@@ -89,7 +91,7 @@ impl FileRepositoryImpl {
 
 impl FileRepository for FileRepositoryImpl {
     #[inline]
-    async fn search(&self, query: FileQuery) -> Result<Vec<File>> {
+    async fn search(&self, query: FileQuery) -> Result<FileListing> {
         let mut db_query = Entity::find();
 
         // Apply query conditions
@@ -105,15 +107,34 @@ impl FileRepository for FileRepositoryImpl {
             .order_by_asc(Column::Domain)
             .order_by_asc(Column::RelativePath);
 
-        // Execute query and convert to domain entities
-        let models = db_query.all(self.db.get_connection()).await?;
-        let mut files = Vec::with_capacity(models.len());
-
-        for model in models {
-            files.push(model.to_domain()?);
+        // Each row is read and converted on its own, so that one a damaged or
+        // crafted backup holds does not hide the others (#122).
+        let mut rows = pin!(db_query.stream(self.db.get_connection()).await?);
+        let mut listing = FileListing::default();
+        while let Some(row) = rows.next().await {
+            match row {
+                Ok(model) => {
+                    let (file_id, relative_path) =
+                        (model.file_id.clone(), model.relative_path.clone());
+                    match model.to_domain() {
+                        Ok(file) => listing.files.push(file),
+                        Err(error) => listing.failures.push(FileLoadFailure::new(
+                            Some(file_id),
+                            Some(relative_path),
+                            format!("{error:#}"),
+                        )),
+                    }
+                }
+                // For example a NULL or a number where text should be
+                Err(error) => {
+                    listing
+                        .failures
+                        .push(FileLoadFailure::new(None, None, error.to_string()));
+                }
+            }
         }
 
-        Ok(files)
+        Ok(listing)
     }
 }
 
@@ -170,6 +191,62 @@ mod tests {
         Ok(())
     }
 
+    /// A row that holds no valid file, as in a damaged or crafted backup,
+    /// is returned among the failures, and the other rows are still read
+    /// (#122)
+    #[tokio::test]
+    async fn test_search_reports_rows_that_hold_no_valid_file() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        // The table as Manifest.db defines it, which allows NULL
+        db.execute_unprepared(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             INSERT INTO Files VALUES
+             ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'Documents/keep.txt', 1, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', '/notes.txt', 1, x''),
+             ('not a file ID', 'HomeDomain', 'Documents/bad-id.txt', 1, x''),
+             ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', NULL, 1, x''),
+             ('1b6453892473a467d07372d45eb05abc2031647a', 'HomeDomain', 'Documents/later.txt', 1, x'');",
+        )
+        .await?;
+        let repo = FileRepositoryImpl::new(DatabaseConnection::new_from_connection(db));
+
+        let listing = repo.search(FileQuery::domain_exact("HomeDomain")).await?;
+
+        let paths: Vec<&str> = listing
+            .files
+            .iter()
+            .map(|file| file.relative_path().value())
+            .collect();
+        assert_eq!(paths, ["Documents/keep.txt", "Documents/later.txt"]);
+        // Sorted by path, where NULL comes first
+        let failures: Vec<(Option<&str>, Option<&str>)> = listing
+            .failures
+            .iter()
+            .map(|failure| (failure.file_id.as_deref(), failure.relative_path.as_deref()))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                (None, None),
+                (
+                    Some("da4b9237bacccdf19c0760cab7aec4a8359010b0"),
+                    Some("/notes.txt")
+                ),
+                (Some("not a file ID"), Some("Documents/bad-id.txt")),
+            ]
+        );
+        let errors: Vec<&str> = listing
+            .failures
+            .iter()
+            .map(|failure| failure.error.as_str())
+            .collect();
+        assert!(errors[0].contains("relativePath"), "{errors:?}");
+        assert!(errors[1].contains("Invalid RelativePath"), "{errors:?}");
+        assert!(errors[2].contains("Invalid FileId"), "{errors:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_search_domain_exact() -> Result<()> {
         let db = setup_test_db().await?;
@@ -177,7 +254,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::domain_exact("com.apple.news");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].domain().value(), "com.apple.news");
@@ -193,7 +270,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::domain_contains("apple");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 2);
         // Results should contain both apple.news and apple.photos
@@ -211,7 +288,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::path_exact("Documents/news.txt");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].relative_path().value(), "Documents/news.txt");
@@ -227,7 +304,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::path_contains("Documents");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 2);
         // Should find both files in Documents folder
@@ -248,7 +325,7 @@ mod tests {
             BasicQuery::DomainExact("com.apple.news".to_owned()),
             BasicQuery::PathContains("Pictures".to_owned()),
         ]);
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 2);
         // Should find news file (by domain) and photo file (by path)
@@ -266,7 +343,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::domain_exact("com.nonexistent.app");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 0);
 
@@ -280,7 +357,7 @@ mod tests {
         let repo = FileRepositoryImpl::new(db);
 
         let query = FileQuery::any_of(vec![]);
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         // Empty AnyOf should return all records
         assert_eq!(results.len(), 3);
@@ -319,7 +396,7 @@ mod tests {
 
         // Search for domains containing "apple" - should include file with empty path
         let query = FileQuery::domain_contains("apple");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 2);
 
@@ -353,7 +430,7 @@ mod tests {
 
         // Search for exact domain that has empty path
         let query = FileQuery::domain_exact("AppDomain-com.apple.photos");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].domain().value(), "AppDomain-com.apple.photos");
@@ -380,7 +457,7 @@ mod tests {
 
         // Search for exact empty path
         let query = FileQuery::path_exact("");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].domain().value(), "AppDomain-com.apple.photos");
@@ -433,7 +510,7 @@ mod tests {
 
         // Search for all files containing "com" to get multiple results
         let query = FileQuery::domain_contains("com");
-        let results = repo.search(query).await?;
+        let results = repo.search(query).await?.files;
 
         assert_eq!(results.len(), 4);
 

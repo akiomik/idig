@@ -2,7 +2,7 @@
 
 use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
 use crate::SearchParams;
-use crate::domain::entities::File;
+use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
 use std::fs;
@@ -69,24 +69,29 @@ impl ExtractService {
     ) -> Result<ExtractResult> {
         // Search for files matching the criteria
         let query = params.build_query()?;
-        let files = repository
+        let FileListing { files, failures } = repository
             .search(query)
             .await
             .context("Failed to search for files")?;
-
-        if files.is_empty() {
-            return Ok(ExtractResult {
-                extracted_count: 0,
-                skipped_count: 0,
-                errors: Vec::new(),
-            });
-        }
+        // Rows that hold no valid file are reported, and the other files
+        // still extracted (#122).
+        let errors = failures
+            .into_iter()
+            .map(|failure| ExtractError {
+                file_id: failure.file_id.unwrap_or_default(),
+                relative_path: failure.relative_path.unwrap_or_default(),
+                error: format!("Invalid row in Manifest.db: {}", failure.error),
+            })
+            .collect();
 
         let mut result = ExtractResult {
             extracted_count: 0,
             skipped_count: 0,
-            errors: Vec::new(),
+            errors,
         };
+        if files.is_empty() {
+            return Ok(result);
+        }
 
         // Create output directory if it doesn't exist
         let output_dir = output_dir.as_ref();
@@ -259,7 +264,7 @@ pub struct ExtractError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::File;
+    use crate::domain::entities::{File, FileLoadFailure};
     use crate::domain::queries::FileQuery;
     use crate::domain::repositories::FileRepository;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
@@ -275,32 +280,36 @@ mod tests {
 
     // Mock repository for testing
     struct MockFileRepository {
-        files: Vec<File>,
+        listing: FileListing,
         should_fail: bool,
     }
 
     impl MockFileRepository {
         const fn new(files: Vec<File>) -> Self {
+            Self::with_failures(files, vec![])
+        }
+
+        const fn with_failures(files: Vec<File>, failures: Vec<FileLoadFailure>) -> Self {
             Self {
-                files,
+                listing: FileListing::new(files, failures),
                 should_fail: false,
             }
         }
 
         const fn new_failing() -> Self {
             Self {
-                files: vec![],
+                listing: FileListing::new(vec![], vec![]),
                 should_fail: true,
             }
         }
     }
 
     impl FileRepository for MockFileRepository {
-        async fn search(&self, _query: FileQuery) -> Result<Vec<File>> {
+        async fn search(&self, _query: FileQuery) -> Result<FileListing> {
             if self.should_fail {
                 return Err(anyhow::anyhow!("Mock repository failure"));
             }
-            Ok(self.files.clone())
+            Ok(self.listing.clone())
         }
     }
 
@@ -355,6 +364,70 @@ mod tests {
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 0);
         assert!(result.errors.is_empty());
+        Ok(())
+    }
+
+    /// A row of Manifest.db that holds no valid file is reported, and the
+    /// other files are still extracted (#122)
+    #[tokio::test]
+    async fn test_extract_reports_rows_that_hold_no_valid_file() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let failures = vec![
+            FileLoadFailure::new(
+                Some("not a file ID".to_owned()),
+                Some("/notes.txt".to_owned()),
+                "Invalid FileId".to_owned(),
+            ),
+            FileLoadFailure::new(None, None, "unexpected null".to_owned()),
+        ];
+        let file = create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?;
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let with_files = ExtractService::new()
+            .extract(
+                &MockFileRepository::with_failures(vec![file], failures.clone()),
+                backup.path(),
+                output.path(),
+                params.clone(),
+            )
+            .await?;
+        let without_files = ExtractService::new()
+            .extract(
+                &MockFileRepository::with_failures(vec![], failures),
+                backup.path(),
+                output.path(),
+                params,
+            )
+            .await?;
+
+        assert_eq!(with_files.extracted_count, 1);
+        output.child("notes.txt").assert("from the backup");
+        for result in [&with_files, &without_files] {
+            let errors: Vec<(&str, &str, &str)> = result
+                .errors
+                .iter()
+                .map(|error| {
+                    (
+                        error.file_id.as_str(),
+                        error.relative_path.as_str(),
+                        error.error.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                errors,
+                [
+                    (
+                        "not a file ID",
+                        "/notes.txt",
+                        "Invalid row in Manifest.db: Invalid FileId"
+                    ),
+                    ("", "", "Invalid row in Manifest.db: unexpected null"),
+                ]
+            );
+        }
         Ok(())
     }
 

@@ -24,8 +24,8 @@ pub use application::{
 };
 pub use cli::{Cli, Commands, DeviceCommands};
 pub use domain::entities::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, File, Metadata,
-    MetadataListing, MetadataLoadFailure,
+    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, File, FileListing,
+    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure,
 };
 pub use domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 pub use domain::repositories::{

@@ -1,4 +1,4 @@
-use crate::domain::entities::File;
+use crate::domain::entities::FileListing;
 use crate::domain::queries::FileQuery;
 use anyhow::Result;
 
@@ -8,6 +8,13 @@ use anyhow::Result;
     reason = "Using native async fn in trait for better ergonomics"
 )]
 pub trait FileRepository: Send + Sync {
-    /// Search files
-    async fn search(&self, query: FileQuery) -> Result<Vec<File>>;
+    /// Searches the backup's file list
+    ///
+    /// A row that does not hold a valid file, as in a damaged or crafted
+    /// backup, is returned among the failures, so the other rows can still be
+    /// used.
+    ///
+    /// # Errors
+    /// Returns an error if the file list cannot be searched at all
+    async fn search(&self, query: FileQuery) -> Result<FileListing>;
 }
