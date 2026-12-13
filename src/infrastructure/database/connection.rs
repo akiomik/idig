@@ -165,6 +165,10 @@ impl DatabaseConnection {
         // missing, rebuilds a stale `-shm` file, and gives an empty log the
         // database's permissions. None of these hold anything from the
         // backup, and SQLite expects them there.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the file and the files beside it were checked with `open_backup_file` above"
+        )]
         let options = SqliteConnectOptions::new()
             .filename(&file_name)
             .read_only(true);

@@ -366,6 +366,10 @@ async fn copy_tree(src: &Path, dst: &Path, protected_root: Option<&Path>) -> io:
                 pending.push((entry.path(), to.join(entry.file_name())));
             }
         } else if file_type.is_file() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Only partly guarded. `from` is checked to be a regular file above, but opened again by its path. `to` is checked only against Finder's directory, and only when the home directory is known, so a link there is followed until #124 confines the device's changes (#112). The copy writes into an existing file, so through a hard link (#134)"
+            )]
             fs::copy(&from, &to).await?;
         }
     }

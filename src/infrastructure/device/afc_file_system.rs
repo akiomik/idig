@@ -106,6 +106,10 @@ impl DeviceFileSystem for AfcFileSystem {
             .with_context(|| format!("Failed to open {path}"))?;
 
         let copied = async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`create_new` refuses whatever is at the path, a link included"
+            )]
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
