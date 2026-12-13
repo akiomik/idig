@@ -476,27 +476,34 @@ mod tests {
         Ok(())
     }
 
-    // Damages the file into a partial block only; a check for whole blocks
-    // alone would also pass (#119).
+    /// A damaged file is refused before its output is created (#119)
+    ///
+    /// The output is created with `create_new`, so an earlier file is never
+    /// emptied. Without the check of the lengths, a damaged file would leave
+    /// an empty or partial output behind. 32 bytes are whole AES blocks, so a
+    /// check for whole blocks alone would let them through, though they are
+    /// too long for the 15 bytes the backup lists.
     #[test]
-    fn test_damaged_file_keeps_the_existing_output() -> Result<()> {
+    fn test_damaged_file_creates_no_output() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
         let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, metadata)?;
-        let destination = temp.path().join("out.txt");
-        backup.write_file(&file, &destination)?;
         let stored = temp.path().join(&id[..2]).join(id);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&stored)?
-            .set_len(15)?;
 
-        let result = backup.write_file(&file, &destination);
+        for len in [0, 15, 32] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&stored)?
+                .set_len(len)?;
+            let destination = temp.path().join(format!("out-{len}.txt"));
 
-        assert!(result.is_err());
-        assert_eq!(read_to_string(&destination)?, "secret contents");
+            let result = backup.write_file(&file, &destination);
+
+            assert!(result.is_err(), "{len}");
+            assert!(!destination.try_exists()?, "{len}");
+        }
         Ok(())
     }
 
