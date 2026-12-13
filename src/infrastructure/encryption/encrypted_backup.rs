@@ -502,6 +502,8 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&earlier)?, "earlier");
             assert!(!missing.try_exists()?);
+            assert_eq!(fs::read_link(&link)?, earlier);
+            assert_eq!(fs::read_link(&nowhere)?, missing);
         }
         Ok(())
     }

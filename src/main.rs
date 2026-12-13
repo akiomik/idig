@@ -398,9 +398,27 @@ mod tests {
     /// Set in the child processes that [`test_signal_dispositions`] starts,
     /// to the signals that they start with ignored
     const SIGNAL_CHILD: &str = "IDIG_TEST_SIGNAL_CHILD";
+    /// Set in those child processes to the signal that stops them
+    const SIGNAL_TO_RAISE: &str = "IDIG_TEST_SIGNAL_TO_RAISE";
     /// Printed by a child once its checks have passed, before a signal stops
     /// it
     const CHECKED: &str = "signal dispositions checked";
+
+    /// Unblocks the signal `number` in this thread, which may have inherited
+    /// a mask that blocks it from whatever started the tests
+    fn unblock(number: c_int) -> Result<()> {
+        // SAFETY: `sigset_t` is a plain C type, valid when all zero.
+        let mut set: libc::sigset_t = unsafe { mem::zeroed() };
+        // SAFETY: `set` is valid for writes.
+        unsafe { libc::sigemptyset(&raw mut set) };
+        // SAFETY: `set` is initialized, and `number` is a valid signal.
+        unsafe { libc::sigaddset(&raw mut set, number) };
+        // SAFETY: `set` is initialized, and the old mask may be null.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, ptr::null_mut()) };
+        anyhow::ensure!(result == 0, "Failed to unblock signal {number}: {result}");
+        Ok(())
+    }
 
     /// Sets the disposition of the signal `number` in this process
     fn set_disposition(number: c_int, handler: libc::sighandler_t) {
@@ -411,21 +429,29 @@ mod tests {
 
     /// Checks which signals idig handles, starting from known dispositions
     ///
-    /// Dispositions belong to the whole process and are inherited from
-    /// whatever started the tests (`nohup` or a background job ignores
-    /// some). So the checks run in a child process, this test binary run again
-    /// with only this test, which sets every disposition it relies on.
+    /// Dispositions and signal masks are inherited from whatever started the
+    /// tests (`nohup` or a background job ignores some). So the checks run in
+    /// child processes, this test binary run again with only this test, which
+    /// set every disposition and unblock every signal they rely on.
     #[test]
     fn test_signal_dispositions() -> Result<()> {
-        if let Some(ignored) = env::var_os(SIGNAL_CHILD) {
-            return check_signal_dispositions(&ignored);
+        if let (Some(ignored), Some(stop)) =
+            (env::var_os(SIGNAL_CHILD), env::var(SIGNAL_TO_RAISE).ok())
+        {
+            return check_signal_dispositions(&ignored, stop.parse()?);
         }
-        // Each signal starts ignored in one child and not in the other. Each
-        // child is stopped by a signal it handles, and exits with its status.
-        for (ignored, status) in [("SIGHUP", 143), ("SIGINT SIGTERM SIGQUIT", 129)] {
+        // Each signal starts ignored in one child and not in another. Each
+        // handled signal stops a child, which then exits with its status.
+        for (ignored, stop, status) in [
+            ("SIGHUP", libc::SIGINT, 130),
+            ("SIGHUP", libc::SIGTERM, 143),
+            ("SIGHUP", libc::SIGQUIT, 131),
+            ("SIGINT SIGTERM SIGQUIT", libc::SIGHUP, 129),
+        ] {
             let output = process::Command::new(env::current_exe()?)
                 .args(["--exact", "tests::test_signal_dispositions", "--nocapture"])
                 .env(SIGNAL_CHILD, ignored)
+                .env(SIGNAL_TO_RAISE, stop.to_string())
                 .output()?;
 
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -433,7 +459,7 @@ mod tests {
             assert_eq!(
                 output.status.code(),
                 Some(status),
-                "{ignored}: {stdout}{stderr}"
+                "{ignored}, signal {stop}: {stdout}{stderr}"
             );
             // Make sure the child ran the checks rather than filtering them out.
             assert!(stdout.contains(CHECKED), "{ignored}: {stdout}{stderr}");
@@ -441,10 +467,11 @@ mod tests {
         Ok(())
     }
 
-    fn check_signal_dispositions(start_ignored: &OsStr) -> Result<()> {
+    fn check_signal_dispositions(start_ignored: &OsStr, stop: c_int) -> Result<()> {
         let all = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
         for number in all {
             set_disposition(number, libc::SIG_DFL);
+            unblock(number)?;
         }
         set_disposition(libc::SIGUSR2, libc::SIG_DFL);
         assert!(!is_ignored(libc::SIGUSR2)?);
@@ -509,11 +536,11 @@ mod tests {
                 for &number in &ignored {
                     assert!(is_ignored(number)?, "signal {number} is no longer ignored");
                 }
+                assert!(handled.contains(&stop), "signal {stop} is not handled");
                 println!("{CHECKED}");
 
                 // The handler exits with the signal's status, which the parent
                 // checks.
-                let stop = handled[0];
                 // SAFETY: `raise` only sends a signal to this thread, and this
                 // child process runs no other test.
                 unsafe { libc::raise(stop) };
@@ -557,5 +584,18 @@ mod tests {
         assert_eq!(password.expose_secret(), "correct horse");
         assert!(typed.wiped);
         assert!(typed.text.is_empty());
+
+        // A password deleted with Backspace is empty, but its bytes may still
+        // be in the buffer, so it is wiped too.
+        let mut deleted = Typed {
+            text: "correct horse".to_owned(),
+            wiped: false,
+        };
+        deleted.text.clear();
+
+        let empty = take_password(&mut deleted);
+
+        assert_eq!(empty.expose_secret(), "");
+        assert!(deleted.wiped);
     }
 }
