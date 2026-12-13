@@ -18,4 +18,8 @@ exclude_re = [
     # named "<function>::<nested>".
     '^src/infrastructure/device/backup\.rs:\d+:\d+: (replace|.* in) DeviceBackup::(run|back_up|transfer)\b',
     '^src/infrastructure/device/usbmux\.rs:\d+:\d+: (replace|.* in) (connected_devices|provider_for)\b',
+    # Equivalent mutants: `|` and `^` give the same value for flags whose bits
+    # do not overlap, so no test can tell them apart. Only constants outside
+    # functions, whose mutants name no function, are matched.
+    '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
 ]

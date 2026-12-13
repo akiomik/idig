@@ -427,8 +427,8 @@ mod tests {
         Ok(())
     }
 
-    /// Collision checks are best effort: a file whose attributes cannot be
-    /// read is still pulled, as it was before the checks existed
+    /// A file whose attributes cannot be read by its path is checked through a
+    /// descriptor instead, so a later pull still replaces it
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_pull_copes_with_unreadable_file_attributes() -> Result<()> {

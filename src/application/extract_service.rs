@@ -1120,4 +1120,55 @@ mod tests {
         output.child("Documents/notes.txt").assert("first");
         Ok(())
     }
+
+    /// Files whose attributes cannot be read, for example because an
+    /// inherited access control list denies it, are still checked: the second
+    /// file is reported, while a file from an earlier run is replaced
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_checks_files_whose_attributes_are_denied() -> Result<()> {
+        use std::process::Command;
+        let output = TempDir::new()?;
+        let documents = output.child("Documents");
+        documents.create_dir_all()?;
+        // Files created in Documents deny reading their attributes, even to
+        // their owner. Documents itself stays readable.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(documents.path())
+            .status()?;
+        assert!(denied.success());
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(
+                extract_pair(
+                    ("AppDomain-com.example.one", "Documents/notes.txt"),
+                    ("AppDomain-com.example.two", "Documents/notes.txt"),
+                    output.path(),
+                )
+                .await,
+            );
+        }
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(output.path())
+            .status()?;
+        assert!(allowed.success());
+
+        // Each run extracts the first file, replacing the earlier run's
+        // copy, and reports the second.
+        for result in results {
+            let result = result?;
+            assert_eq!(result.extracted_count, 1);
+            let failed: Vec<&str> = result
+                .errors
+                .iter()
+                .map(|error| error.file_id.as_str())
+                .collect();
+            assert_eq!(failed, vec![SECOND_ID]);
+        }
+        documents.child("notes.txt").assert("first");
+        Ok(())
+    }
 }

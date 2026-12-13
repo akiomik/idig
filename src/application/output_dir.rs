@@ -16,14 +16,18 @@
 
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
 
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
+
+/// How `FileIdentity::of` opens a file: without following a link, and
+/// without waiting for a writer to open a pipe
+const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Creates `dir` and its missing parents below `output_dir`, one at a time
 ///
@@ -154,9 +158,9 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// file. The second one must not silently replace the first, so a run checks
 /// each destination against the files it already wrote.
 ///
-/// The checks are best effort. A file whose attributes cannot be read is
-/// neither recorded nor checked, so it is written as it was before these
-/// checks existed.
+/// The checks are best effort. A file that can be neither checked by its path
+/// nor opened is not recorded or checked, so it is written as it was before
+/// these checks existed.
 ///
 /// Known gap, deliberately left for now: on SMB shares without file IDs, the
 /// inode is made up from the names along the path, so two different files can
@@ -197,8 +201,21 @@ struct FileIdentity {
 impl FileIdentity {
     /// The identity of the file at `path`, or `None` if it does not exist or
     /// its attributes cannot be read
+    ///
+    /// An access control list can deny reading a file's attributes by its
+    /// path, but not through a descriptor for it, so the file is opened then.
+    /// A link is not followed: this run never writes one. Nor does a pipe
+    /// block the open.
     fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path).ok()?;
+        let metadata = fs::symlink_metadata(path)
+            .or_else(|_| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(IDENTITY_OPEN_FLAGS)
+                    .open(path)
+                    .and_then(|file| file.metadata())
+            })
+            .ok()?;
         Some(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
@@ -221,6 +238,86 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
+
+    /// Denies reading the attributes of the file or link at `path` itself,
+    /// even to its owner
+    ///
+    /// `chmod` opens a pipe, which blocks, so a pipe is given the denial
+    /// through its directory instead.
+    #[cfg(target_os = "macos")]
+    fn deny_attributes(path: &Path) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod")
+            .args(["-h", "+a", "everyone deny readattr"])
+            .arg(path)
+            .status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
+        anyhow::ensure!(fs::symlink_metadata(path).is_err(), "still readable");
+        Ok(())
+    }
+
+    /// Allows reading the attributes of everything in `dir` again
+    #[cfg(target_os = "macos")]
+    fn allow_attributes(dir: &Path) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod").args(["-R", "-N"]).arg(dir).status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
+        Ok(())
+    }
+
+    /// A file whose attributes cannot be read is identified through a
+    /// descriptor, and a link whose attributes cannot be read is not
+    /// followed: it is not the file it leads to
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_identity_of_files_whose_attributes_are_denied() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new()?;
+        let file = dir.path().join("file.txt");
+        fs::write(&file, "data")?;
+        let expected = FileIdentity::of(&file);
+        let link = dir.path().join("link.txt");
+        symlink(&file, &link)?;
+        deny_attributes(&file)?;
+        deny_attributes(&link)?;
+
+        let of_file = FileIdentity::of(&file);
+        let of_link = FileIdentity::of(&link);
+        allow_attributes(dir.path())?;
+
+        assert!(expected.is_some());
+        assert_eq!(of_file, expected);
+        assert_eq!(of_link, None);
+        Ok(())
+    }
+
+    /// Opening a pipe to identify it does not wait for a writer
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_identity_of_a_pipe_does_not_block() -> Result<()> {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        let dir = TempDir::new()?;
+        // Files created in `dir` deny reading their attributes.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(dir.path())
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        let pipe = dir.path().join("pipe");
+        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
+        anyhow::ensure!(fs::symlink_metadata(&pipe).is_err(), "still readable");
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(FileIdentity::of(&pipe)));
+        let identity = receiver.recv_timeout(Duration::from_secs(10));
+        allow_attributes(dir.path())?;
+
+        assert!(identity.is_ok_and(|identity| identity.is_some()));
+        Ok(())
+    }
 
     #[test]
     fn test_partial_path() {
