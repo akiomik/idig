@@ -237,6 +237,51 @@ fn test_list_warns_about_a_backup_it_cannot_read() -> Result<()> {
     Ok(())
 }
 
+/// A backup whose Info.plist makes `plist` panic is warned about like any
+/// other that cannot be read, and the others are still listed (#174). The
+/// warning gives the panic's message, and Rust's own report of the panic is
+/// left out.
+#[test]
+fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
+    let root = TempDir::new()?;
+    root.child("00008140-001234567890801E")
+        .child("Info.plist")
+        .write_str("<plist><dict><key>Last Backup Date</key><date>9999-12-31T23:59:59-01:00</date></dict></plist>")?;
+    root.child("00008140-00123456789A801E")
+        .child("Info.plist")
+        .write_str(
+            "<plist><dict>\
+             <key>Device Name</key><string>Healthy iPhone</string>\
+             <key>Last Backup Date</key><date>2024-01-15T10:30:00Z</date>\
+             <key>Product Name</key><string>iPhone16,1</string>\
+             <key>Unique Identifier</key><string>00008140-00123456789A801E</string>\
+             </dict></plist>",
+        )?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_idig"))
+        .arg("list")
+        .arg("--backups-root")
+        .arg(root.path())
+        .output()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("Healthy iPhone"), "{stdout}");
+    assert!(!stdout.contains("00008140-001234567890801E"), "{stdout}");
+    // All of stderr, with the folder of backups in place of its path, which
+    // could hold any of the words checked here. The panic's message is the
+    // message of `time`, which panics for `plist`.
+    assert_eq!(
+        stderr.replace(&root.path().display().to_string(), "<root>"),
+        "Warning: could not read the backup in <root>/00008140-001234567890801E: Failed to \
+         parse Info.plist file: <root>/00008140-001234567890801E/Info.plist: Failed to parse \
+         plist content: The property list holds something that `plist` panics on (local \
+         datetime out of valid range), as a crafted one can, to crash idig\n"
+    );
+    Ok(())
+}
+
 /// When the reader of stderr has gone, warnings are dropped and the command
 /// ends as it would have, rather than with a panic's 101 (#164)
 #[test]
