@@ -26,6 +26,7 @@ use tokio::fs;
 use super::sync_lock::SyncLock;
 use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
+use crate::infrastructure::plist::bounded;
 
 /// Minimum interval between progress callbacks
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
@@ -329,7 +330,7 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
     let status_path = backup_dir.join("Status.plist");
     let file = open_backup_file(&status_path)?
         .with_context(|| format!("{} does not exist", status_path.display()))?;
-    let status = Value::from_reader(io::BufReader::new(file))
+    let status: Value = bounded::from_reader(io::BufReader::new(file))
         .with_context(|| format!("Failed to read {}", status_path.display()))?;
     match status
         .as_dictionary()
@@ -767,6 +768,19 @@ mod tests {
             .map(|error| format!("{error:#}"))
             .unwrap_or_default();
         assert!(message.contains("is a symbolic link"), "{message}");
+        Ok(())
+    }
+
+    /// A property list that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_ensure_snapshot_finished_refuses_a_list_that_expands() -> anyhow::Result<()> {
+        use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
+        let temp = assert_fs::TempDir::new()?;
+        write(temp.path().join("Status.plist"), expanding(20)?)?;
+
+        let error = ensure_snapshot_finished(temp.path()).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 

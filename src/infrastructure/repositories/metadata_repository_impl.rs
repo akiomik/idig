@@ -2,6 +2,7 @@ use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{Metadata, MetadataListing, MetadataLoadFailure};
 use crate::domain::repositories::MetadataRepository;
 use crate::domain::value_objects::MetadataId;
+use crate::infrastructure::plist::bounded;
 use crate::infrastructure::plist::entities::BackupInfo;
 use anyhow::{Context as _, Result};
 use std::ffi::OsStr;
@@ -34,7 +35,7 @@ impl MetadataRepositoryImpl {
     fn load_from_plist_content(plist_content: &[u8], id: MetadataId) -> Result<Metadata> {
         // Parse the plist content
         let plist_info: BackupInfo =
-            plist::from_bytes(plist_content).with_context(|| "Failed to parse plist content")?;
+            bounded::from_bytes(plist_content).with_context(|| "Failed to parse plist content")?;
 
         // Convert to domain entity
         plist_info.to_domain(id)
@@ -283,6 +284,18 @@ mod tests {
             let error_message = error.to_string();
             assert!(error_message.contains("Failed to parse plist content"));
         }
+        Ok(())
+    }
+
+    /// A property list that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_load_from_plist_content_refuses_a_list_that_expands() -> Result<()> {
+        use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
+        let id = MetadataId::new("backup-folder")?;
+
+        let error = MetadataRepositoryImpl::load_from_plist_content(&expanding(20)?, id).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 

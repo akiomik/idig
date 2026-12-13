@@ -4,9 +4,9 @@
 //! `NSKeyedArchiver` property list. For an encrypted backup, its root object
 //! has the file's wrapped key in `EncryptionKey` and its length in `Size`.
 
+use crate::infrastructure::plist::bounded;
 use anyhow::{Context as _, Result};
 use plist::{Dictionary, Value};
-use std::io::Cursor;
 
 /// The key and size of an encrypted file
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +27,8 @@ impl FileKey {
     /// Returns an error if the data is not a keyed archive of the expected shape
     #[inline]
     pub fn from_archive(archive: &[u8]) -> Result<Option<Self>> {
-        let value = Value::from_reader(Cursor::new(archive))
-            .context("The file's metadata is not a property list")?;
+        let value: Value =
+            bounded::from_bytes(archive).context("The file's metadata is not a property list")?;
         let dictionary = value
             .as_dictionary()
             .context("The file's metadata is not a dictionary")?;
@@ -88,7 +88,17 @@ fn ns_data(object: &Dictionary) -> Result<Vec<u8>> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
     use plist::Uid;
+
+    /// A property list that expands far beyond its size is refused (#170)
+    #[test]
+    fn test_from_archive_refuses_a_list_that_expands() -> Result<()> {
+        let error = FileKey::from_archive(&expanding(20)?).err();
+
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
+        Ok(())
+    }
 
     /// Builds a `file` column laid out like one from a real encrypted backup
     pub fn archive(wrapped_key: Option<&[u8]>, size: u64) -> Result<Vec<u8>> {

@@ -115,6 +115,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   iterations than iOS writes is refused: more than 100,000,000 for `DPIC`,
   or 1,000,000 for `ITER`
   ([#168](https://github.com/akiomik/idig/pull/168)).
+- idig refuses a `Manifest.plist`, `Info.plist` or `Status.plist`, or the
+  entry for a file in an encrypted backup's `Manifest.db`, that holds far
+  more than its size can, as a crafted binary list that refers to an array
+  more than once can. Such a list could make `list`, `search`, `extract` and
+  `device backup` use up memory. They also refuse one that nests arrays and
+  dictionaries more than 128 deep, instead of crashing, and one that holds a
+  date before the year 0, which made `list`, `search` and `extract` crash in
+  an `Info.plist` or `Manifest.plist`
+  ([#173](https://github.com/akiomik/idig/pull/173)).
 
 ## [0.3.0] - 2026-12-13
 
