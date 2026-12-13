@@ -1,0 +1,21 @@
+# Settings for cargo-mutants, run on pull requests by ci.yml.
+# https://mutants.rs/
+
+exclude_globs = [
+    # Only runs against a connected device, which CI does not have (#128)
+    "src/infrastructure/device/afc_file_system.rs",
+    "src/infrastructure/device/device_repository_impl.rs",
+    "src/infrastructure/device/sync_lock.rs",
+    # Wires the commands together; end-to-end tests are to cover it (#129)
+    "src/main.rs",
+]
+
+exclude_re = [
+    # The parts of other files that talk to a connected device. Each pattern
+    # names its file, so a function of the same name elsewhere is kept. A
+    # mutant of a whole function is named "replace <function> -> ...", one
+    # inside it ends in "in <function>", and a function nested in it is
+    # named "<function>::<nested>".
+    '^src/infrastructure/device/backup\.rs:\d+:\d+: (replace|.* in) DeviceBackup::(run|back_up|transfer)\b',
+    '^src/infrastructure/device/usbmux\.rs:\d+:\d+: (replace|.* in) (connected_devices|provider_for)\b',
+]

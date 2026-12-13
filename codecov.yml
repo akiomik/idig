@@ -1,0 +1,29 @@
+# Codecov settings. CI uploads coverage from the Linux test run.
+# https://docs.codecov.com/docs/codecov-yaml
+
+codecov:
+  # Report coverage even when another check fails. By default Codecov
+  # withholds its statuses then, so a missed mutant in the advisory
+  # Mutation Testing job would hide the coverage result too.
+  require_ci_to_pass: false
+
+coverage:
+  status:
+    project:
+      default:
+        # A pull request may lower total coverage by at most this much.
+        target: auto
+        threshold: 1%
+    patch:
+      default:
+        # Share of the lines a pull request changes that tests must run
+        target: 80%
+
+ignore:
+  # Only runs against a connected device, which CI does not have. The little
+  # logic in these files is to move where tests can reach it (#128).
+  # src/main.rs stays counted: it holds logic that end-to-end tests are to
+  # cover (#129).
+  - "src/infrastructure/device/afc_file_system.rs"
+  - "src/infrastructure/device/device_repository_impl.rs"
+  - "src/infrastructure/device/sync_lock.rs"
