@@ -162,6 +162,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   any other that cannot be read, so `list`, for one, still shows the other
   backups
   ([#176](https://github.com/akiomik/idig/pull/176)).
+- `device backup` replaces a file when the device copies an item onto it,
+  instead of writing into it, so a hard link to it, for example in a
+  snapshot of the backup made with `cp -al`, keeps what it held. A file
+  copied onto itself keeps its content instead of being emptied
+  ([#190](https://github.com/akiomik/idig/pull/190)).
 
 ## [0.3.0] - 2026-12-13
 
