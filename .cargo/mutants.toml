@@ -1,6 +1,12 @@
 # Settings for cargo-mutants, run on pull requests by ci.yml.
 # https://mutants.rs/
 
+# A mutant that leaves, say, an import unused should still be built and
+# tested, not counted as unviable. In CI, setup-rust-toolchain sets
+# CARGO_BUILD_WARNINGS=deny, which Cargo honours since 1.97. A `--config` on
+# the command line takes precedence over it.
+additional_cargo_args = ["--config", 'build.warnings="warn"']
+
 exclude_globs = [
     # Only runs against a connected device, which CI does not have (#128)
     "src/infrastructure/device/afc_file_system.rs",
