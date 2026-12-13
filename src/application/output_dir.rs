@@ -27,6 +27,13 @@ use std::process;
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
+/// How many directories `SourceDir::ensure_outside` looks at, at most
+///
+/// A path on macOS has at most 1024 bytes, so no directory is more than 512
+/// levels deep. The limit only ends the walk if every directory above some
+/// point denies reading its attributes.
+const MAX_LEVELS: usize = 1024;
+
 /// How `FileIdentity::of` opens a file: without following a link, and
 /// without waiting for a writer to open a pipe
 const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -234,47 +241,131 @@ impl WrittenFiles {
 /// The directory that a run reads from, which nothing is written into
 ///
 /// `extract` can be told to write into a folder that holds the backup it
-/// reads. A path from a crafted backup, or one that happens to match, could
-/// then replace one of the backup's own files (#159). The directory is
-/// identified by device and inode, so every path that leads to it is
-/// recognized, whatever the case or Unicode form of its names, or the links
-/// on the way.
+/// reads, or into the backup itself. A path from a crafted backup, or one
+/// that happens to match, could then replace one of the backup's own files
+/// (#159). The directory is identified by device and inode, so every path
+/// that leads to it is recognized, whatever the case or Unicode form of its
+/// names, or the links on the way.
+///
+/// Known gap: a firmlink, such as `/Users`, leads from the system volume into
+/// the data volume without passing through the data volume's root. A backup
+/// that is that root itself, `/System/Volumes/Data`, is not seen above an
+/// output directory under `/Users`. Only an administrator can make that
+/// folder a backup.
 #[derive(Debug)]
 pub struct SourceDir {
+    path: PathBuf,
     identity: FileIdentity,
 }
 
 impl SourceDir {
-    /// Returns the directory `dir`, after checking that the existing
-    /// directory `output_dir` is neither `dir` nor inside it
-    ///
-    /// Links are followed, in `dir`, in `output_dir` and in the directories
-    /// above it, so that a link to the backup counts as the backup.
+    /// Returns the directory `dir`, following links
     ///
     /// # Errors
-    /// Returns an error if `output_dir` is `dir` or inside it, or if either,
-    /// or a directory above `output_dir`, cannot be checked
-    pub fn new(dir: &Path, output_dir: &Path) -> Result<Self> {
-        let identity = Self::identity_of(dir)?;
-        let resolved = fs::canonicalize(output_dir)
-            .with_context(|| format!("Failed to resolve {}", output_dir.display()))?;
-        for ancestor in resolved.ancestors() {
-            if Self::identity_of(ancestor)? == identity {
-                anyhow::bail!(
-                    "Refusing to extract into the backup being read: {} is {} or inside it",
-                    output_dir.display(),
-                    dir.display()
-                );
-            }
-        }
-        Ok(Self { identity })
+    /// Returns an error if the attributes of `dir` cannot be read
+    pub fn new(dir: &Path) -> Result<Self> {
+        let metadata =
+            fs::metadata(dir).with_context(|| format!("Failed to check {}", dir.display()))?;
+        Ok(Self {
+            path: dir.to_path_buf(),
+            identity: FileIdentity::from_metadata(&metadata),
+        })
     }
 
-    /// Returns the identity of `path`, following links
-    fn identity_of(path: &Path) -> Result<FileIdentity> {
-        let metadata =
-            fs::metadata(path).with_context(|| format!("Failed to check {}", path.display()))?;
-        Ok(FileIdentity::from_metadata(&metadata))
+    /// Creates the output directory `output_dir` and its missing parents,
+    /// without creating anything inside this directory
+    ///
+    /// The longest part of `output_dir` that exists is checked first, and
+    /// then each directory as it is created, before anything is created in
+    /// it. Links in `output_dir` are followed, as it is your choice.
+    ///
+    /// # Errors
+    /// Returns an error if `output_dir` is this directory or inside it, or if
+    /// it cannot be created or checked
+    pub fn create_output_dir(&self, output_dir: &Path) -> Result<()> {
+        let mut existing = output_dir;
+        let mut missing = Vec::new();
+        // Something whose attributes cannot be read, for example because an
+        // access control list denies it, is there, and is checked below.
+        while fs::metadata(or_current(existing))
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            let (Some(parent), Some(last)) = (existing.parent(), existing.components().next_back())
+            else {
+                break;
+            };
+            missing.push(last);
+            existing = parent;
+        }
+        self.ensure_outside(existing, output_dir)?;
+        let mut current = existing.to_path_buf();
+        for component in missing.into_iter().rev() {
+            current.push(component);
+            match fs::create_dir(&current) {
+                Ok(()) => {}
+                // Created in the meantime, or `.` or `..`
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to create output directory: {}",
+                            output_dir.display()
+                        )
+                    });
+                }
+            }
+            self.ensure_outside(&current, output_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Fails if `dir`, or a directory above it, is this directory
+    ///
+    /// The directories above are reached through `..`, which the system
+    /// resolves from where `dir` really is, after any links. A directory
+    /// whose attributes cannot be read is passed over: it is not this one,
+    /// whose attributes were read.
+    fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
+        let mut current = or_current(dir).to_path_buf();
+        let mut below = None;
+        for _ in 0..MAX_LEVELS {
+            match fs::metadata(&current) {
+                Ok(metadata) => {
+                    let identity = FileIdentity::from_metadata(&metadata);
+                    if identity == self.identity {
+                        anyhow::bail!(
+                            "Refusing to extract into the backup being read: {} is {} or inside it",
+                            output_dir.display(),
+                            self.path.display()
+                        );
+                    }
+                    // The root is its own parent.
+                    if below == Some(identity) {
+                        return Ok(());
+                    }
+                    below = Some(identity);
+                }
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => below = None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to check {}", current.display()));
+                }
+            }
+            current.push("..");
+        }
+        anyhow::bail!(
+            "Failed to check the directories above {}: their attributes cannot be read",
+            dir.display()
+        )
+    }
+}
+
+/// Returns `path`, or `.` if it is empty, as the parent of a relative name is
+fn or_current(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
     }
 }
 
@@ -341,6 +432,45 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
+
+    /// An output directory that cannot be created is reported as such, and
+    /// one that cannot be checked, such as a broken link, is not taken for
+    /// a directory outside the backup (#159)
+    #[cfg(unix)]
+    #[test]
+    fn test_create_output_dir_reports_what_fails() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let source = SourceDir::new(&backup)?;
+        let read_only = temp.path().join("read-only");
+        fs::create_dir(&read_only)?;
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
+        let broken = temp.path().join("broken");
+        symlink(temp.path().join("missing"), &broken)?;
+
+        let unwritable = source.create_output_dir(&read_only.join("new"));
+        let unresolved = source.create_output_dir(&broken);
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700))?;
+
+        let unwritable = unwritable.err().map(|error| format!("{error:#}"));
+        assert!(
+            unwritable
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Failed to create output directory")),
+            "{unwritable:?}"
+        );
+        let unresolved = unresolved.err().map(|error| format!("{error:#}"));
+        assert_eq!(
+            unresolved,
+            Some(format!(
+                "Failed to check {}: No such file or directory (os error 2)",
+                broken.display()
+            ))
+        );
+        Ok(())
+    }
 
     /// Denies `rights`, which include reading attributes, on the file or link
     /// at `path` itself, even to its owner
