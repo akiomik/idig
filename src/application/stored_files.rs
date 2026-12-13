@@ -258,49 +258,54 @@ mod tests {
     }
 
     /// Whether the file at `path` has the extended attribute `name`
-    fn has_attribute(path: &Path, name: &str) -> Result<bool> {
-        use std::process::Command;
-        let output = Command::new("xattr").arg("-l").arg(path).output()?;
-        anyhow::ensure!(output.status.success(), "xattr failed");
-        Ok(String::from_utf8_lossy(&output.stdout).contains(name))
-    }
-
-    /// Gives the file at `path` permission bits that let anyone write it,
-    /// and an extended attribute, as a crafted backup could
-    fn make_writable_by_anyone(path: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::process::Command;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o777))?;
-        let status = Command::new("xattr")
-            .args(["-w", "com.example.crafted", "value"])
-            .arg(path)
-            .status()?;
-        anyhow::ensure!(status.success(), "xattr failed");
-        Ok(())
-    }
-
     fn mode_of(path: &Path) -> Result<u32> {
         use std::os::unix::fs::PermissionsExt as _;
         Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
     }
 
-    /// Only the data is copied, into a file that only you can read and
-    /// write, whatever the backup's file allowed (#146): not its permission
-    /// bits, nor its extended attributes
+    /// The copy is readable and writable only by you, whatever the backup's
+    /// file allowed (#146)
     #[test]
-    fn test_copies_only_the_data_privately() -> Result<()> {
+    fn test_copies_a_stored_file_privately() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
         let temp = TempDir::new()?;
         let stored = temp.child("stored");
         stored.write_str("data")?;
-        make_writable_by_anyone(stored.path())?;
+        fs::set_permissions(stored.path(), fs::Permissions::from_mode(0o777))?;
         let copy = temp.path().join("copy");
 
         copy_stored_file(stored.path(), &copy)?;
 
         assert_eq!(fs::read_to_string(&copy)?, "data");
         assert_eq!(mode_of(&copy)?, 0o600);
-        assert!(has_attribute(stored.path(), "com.example.crafted")?);
-        assert!(!has_attribute(&copy, "com.example.crafted")?);
+        Ok(())
+    }
+
+    /// Only the data is copied, not the extended attributes, which a crafted
+    /// backup could set too
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_copies_no_extended_attributes() -> Result<()> {
+        use std::process::Command;
+        let has_attribute = |path: &Path| -> Result<bool> {
+            let output = Command::new("xattr").arg("-l").arg(path).output()?;
+            anyhow::ensure!(output.status.success(), "xattr failed");
+            Ok(String::from_utf8_lossy(&output.stdout).contains("com.example.crafted"))
+        };
+        let temp = TempDir::new()?;
+        let stored = temp.child("stored");
+        stored.write_str("data")?;
+        let written = Command::new("xattr")
+            .args(["-w", "com.example.crafted", "value"])
+            .arg(stored.path())
+            .status()?;
+        assert!(written.success());
+        let copy = temp.path().join("copy");
+
+        copy_stored_file(stored.path(), &copy)?;
+
+        assert!(has_attribute(stored.path())?);
+        assert!(!has_attribute(&copy)?);
         Ok(())
     }
 
