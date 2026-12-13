@@ -159,7 +159,7 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// Moves the finished temporary file `partial` to `destination`
 ///
 /// The writer created `partial` as a regular file, so anything else there
-/// was swapped in, and is refused. `rename` replaces a symbolic link or hard
+/// was swapped in, and is refused where its type can be read. `rename` replaces a symbolic link or hard
 /// link at `destination` instead of following it. If `destination` is a
 /// regular file, the new file gets at most its permissions: an earlier copy
 /// that its owner made private stays private, as it did when files were
@@ -169,9 +169,12 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// attributes of `destination` cannot be read, for example because an access
 /// control list denies it, the new file keeps its own permissions. If those
 /// of `partial` cannot be read by its path, they are read and narrowed
-/// through a descriptor where that is allowed. Where it is not, the new file
-/// keeps its own permissions, as before, but a link or anything else that is
-/// not a regular file is still refused.
+/// through a descriptor where that is allowed, which also refuses a link or
+/// anything else that is not a regular file. Where it is not, the new file
+/// keeps its own permissions, as before, and its type is unknown, so it is
+/// moved whatever it is, also as before. Only someone who can write to the
+/// output directory can put such an entry there, and they could as well
+/// swap in anything just before the rename, which is done by path (#161).
 ///
 /// # Errors
 /// Returns an error if `partial` is not a regular file, if its permissions,
