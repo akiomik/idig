@@ -11,16 +11,24 @@
 //!   destination, which is then moved into place. A link or hard link at the
 //!   destination is replaced, not written through, and a failed write keeps
 //!   an earlier copy.
+//! - A file that would replace one written earlier in the same run, under a
+//!   name the volume does not tell apart, is refused, and so is one whose
+//!   destination holds something that cannot be identified.
 
 use anyhow::{Context as _, Result};
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt as _;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
 
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
+
+/// How `FileIdentity::of` opens a file: without following a link, and
+/// without waiting for a writer to open a pipe
+const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Creates `dir` and its missing parents below `output_dir`, one at a time
 ///
@@ -143,6 +151,110 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The files written below an output directory in one run, by file
+/// identity, with where each came from
+///
+/// On a volume that does not tell apart names that differ only in case or in
+/// Unicode form, such as APFS by default, two such names lead to the same
+/// file. The second one must not silently replace the first, so a run checks
+/// each destination against the files it already wrote.
+///
+/// A file is identified by its path or, when reading its attributes is
+/// denied, through a descriptor. Something at a destination that can be
+/// identified neither way may be a file from this run, so the file meant for
+/// that destination is refused. A file left there by an earlier run is then
+/// refused too, which only happens where you cannot read your own files.
+///
+/// Known gap, deliberately left for now: on SMB shares without file IDs, the
+/// inode is made up from the names along the path, so two different files can
+/// share an identity and the second is reported as a collision. Comparing
+/// names as well would miss real collisions on APFS. See
+/// <https://github.com/akiomik/idig/issues/127>.
+///
+/// Another known gap, left for #146: on a volume that cannot store extended
+/// attributes, such as exFAT, macOS keeps a file's extended attributes in a
+/// `._name` file beside it, and a rename moves that file too. A copy that
+/// keeps the extended attributes of a backup's file can therefore replace an
+/// extracted file named `._name`, which no check here sees. Copying only the
+/// data would avoid it. See <https://github.com/akiomik/idig/issues/146>.
+#[derive(Default)]
+pub struct WrittenFiles {
+    sources: HashMap<FileIdentity, String>,
+}
+
+impl WrittenFiles {
+    /// Records that `local` now holds the file from `source`
+    ///
+    /// Call this once the file is at its final name: some file systems, such
+    /// as SMB shares without file IDs, derive the inode from the name. A file
+    /// that cannot be identified is not recorded, and `written_to` then
+    /// refuses its path.
+    pub fn record(&mut self, local: &Path, source: &str) {
+        if let Ok(Some(identity)) = FileIdentity::of(local) {
+            self.sources.insert(identity, source.to_owned());
+        }
+    }
+
+    /// Returns where the file this run already wrote to `local` came from,
+    /// if it wrote one
+    ///
+    /// # Errors
+    /// Returns an error if something at `local` cannot be identified, so that
+    /// it may be a file this run wrote
+    pub fn written_to(&self, local: &Path) -> Result<Option<&str>> {
+        let identity = FileIdentity::of(local).with_context(|| {
+            format!(
+                "Failed to check whether {} holds a file written earlier in this run",
+                local.display()
+            )
+        })?;
+        Ok(identity.and_then(|identity| self.sources.get(&identity).map(String::as_str)))
+    }
+}
+
+/// Identifies a local file independently of the name used to reach it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    /// The identity of the file at `path`, or `None` if nothing that this run
+    /// could have written is there
+    ///
+    /// An access control list can deny reading a file's attributes by its
+    /// path, but not through a descriptor for it, so the file is opened then.
+    /// A link is not followed: this run never writes one. Nor does a pipe
+    /// block the open.
+    ///
+    /// # Errors
+    /// Returns the error from reading the attributes if something is at
+    /// `path` but can be neither checked nor opened
+    fn of(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => match OpenOptions::new()
+                .read(true)
+                .custom_flags(IDENTITY_OPEN_FLAGS)
+                .open(path)
+            {
+                Ok(file) => file.metadata()?,
+                // `O_NOFOLLOW` refuses a link with `ELOOP`.
+                Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(error),
+            },
+        };
+        Ok(Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }))
+    }
+}
+
 /// Returns a temporary path next to `destination`, unique to process `pid`
 /// and `attempt`
 ///
@@ -158,6 +270,98 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
+
+    /// Denies `rights`, which include reading attributes, on the file or link
+    /// at `path` itself, even to its owner
+    ///
+    /// `chmod` opens a pipe, which blocks, so a pipe is given the denial
+    /// through its directory instead.
+    #[cfg(target_os = "macos")]
+    fn deny(path: &Path, rights: &str) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod")
+            .args(["-h", "+a", &format!("everyone deny {rights}")])
+            .arg(path)
+            .status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
+        anyhow::ensure!(fs::symlink_metadata(path).is_err(), "still readable");
+        Ok(())
+    }
+
+    /// Allows reading the attributes of everything in `dir` again
+    #[cfg(target_os = "macos")]
+    fn allow_attributes(dir: &Path) -> Result<()> {
+        use std::process::Command;
+        let status = Command::new("chmod").args(["-R", "-N"]).arg(dir).status()?;
+        anyhow::ensure!(status.success(), "chmod failed");
+        Ok(())
+    }
+
+    /// A file whose attributes cannot be read is identified through a
+    /// descriptor, and a link whose attributes cannot be read is not
+    /// followed: it is not the file it leads to, and this run never writes a
+    /// link. A file that can be neither checked nor opened may be one from
+    /// this run, so it is an error, while nothing at all is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_identity_of_files_whose_attributes_are_denied() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new()?;
+        let file = dir.path().join("file.txt");
+        fs::write(&file, "data")?;
+        let expected = FileIdentity::of(&file)?;
+        let unreadable = dir.path().join("unreadable.txt");
+        fs::write(&unreadable, "data")?;
+        let link = dir.path().join("link.txt");
+        symlink(&file, &link)?;
+        deny(&file, "readattr")?;
+        deny(&unreadable, "read,readattr")?;
+        deny(&link, "readattr")?;
+
+        let of_file = FileIdentity::of(&file);
+        let of_unreadable = FileIdentity::of(&unreadable);
+        let of_link = FileIdentity::of(&link);
+        let of_missing = FileIdentity::of(&dir.path().join("missing.txt"));
+        allow_attributes(dir.path())?;
+
+        assert!(expected.is_some());
+        assert_eq!(of_file?, expected);
+        assert_eq!(
+            of_unreadable.map_err(|error| error.kind()),
+            Err(ErrorKind::PermissionDenied)
+        );
+        assert_eq!(of_link?, None);
+        assert_eq!(of_missing?, None);
+        Ok(())
+    }
+
+    /// Opening a pipe to identify it does not wait for a writer
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_identity_of_a_pipe_does_not_block() -> Result<()> {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        let dir = TempDir::new()?;
+        // Files created in `dir` deny reading their attributes.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(dir.path())
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        let pipe = dir.path().join("pipe");
+        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
+        anyhow::ensure!(fs::symlink_metadata(&pipe).is_err(), "still readable");
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(FileIdentity::of(&pipe)));
+        let identity = receiver.recv_timeout(Duration::from_secs(10));
+        allow_attributes(dir.path())?;
+
+        assert!(matches!(identity, Ok(Ok(Some(_)))), "{identity:?}");
+        Ok(())
+    }
 
     #[test]
     fn test_partial_path() {
