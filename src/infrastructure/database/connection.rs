@@ -417,11 +417,13 @@ mod tests {
         .await?;
         setup.close().await?;
         // A cache of one page makes the change spill into the database file
-        // before it is committed. The bundled SQLite shares one page cache
-        // among the connections in the process, so a connection that has
-        // read the pages before may keep them while other tests' connections
-        // are open, and never spill. This one has read none, so it reads
-        // each page as it changes it, which spills the ones changed before.
+        // before it is committed. The bundled SQLite puts the page caches of
+        // a process's connections in one group, which evicts pages only once
+        // the group as a whole is full. So while other tests' connections are
+        // open, a connection that has read the pages may keep them all,
+        // change them where they are, and never spill. This one has read
+        // none, so it reads each page as it changes it, which spills the ones
+        // changed before.
         let mut writer = connect_writer(&database).await?;
         raw_sql(
             "PRAGMA cache_size = 1;
