@@ -230,9 +230,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         eprintln!("Unlocking the encrypted backup. This takes a few seconds.");
         let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
-        // Paths with `?` or `%` break this URL, as below (#117)
-        let db_url = format!("sqlite://{}", manifest.path().display());
-        let db = DatabaseConnection::new(&db_url).await?;
+        let db = DatabaseConnection::open(manifest.path()).await?;
         return Ok(OpenedBackup {
             path: backup_path,
             db,
@@ -240,9 +238,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         });
     }
 
-    // Not escaped: a backup path with `?` or `%` cannot be opened (#117)
-    let db_url = format!("sqlite://{}", manifest_path.display());
-    let db = DatabaseConnection::new(&db_url).await?;
+    let db = DatabaseConnection::open(&manifest_path).await?;
     Ok(OpenedBackup {
         path: backup_path,
         db,

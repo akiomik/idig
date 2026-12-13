@@ -3,8 +3,10 @@
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -63,12 +65,13 @@ impl PullService {
         })?;
 
         let mut result = PullResult::default();
+        let mut written = WrittenFiles::default();
         let mut pending = vec![(root, root_kind)];
 
         while let Some((path, kind)) = pending.pop() {
             match kind {
                 DeviceEntryKind::File => {
-                    match Self::pull_file(file_system, &path, output_dir).await {
+                    match Self::pull_file(file_system, &path, output_dir, &mut written).await {
                         Ok(bytes) => {
                             result.pulled_count = result.pulled_count.saturating_add(1);
                             result.total_bytes = result.total_bytes.saturating_add(bytes);
@@ -98,31 +101,37 @@ impl PullService {
     /// Copies a single file, returning the number of bytes copied
     ///
     /// The file is written to a new temporary file next to its destination and
-    /// moved into place only once it is complete.
-    ///
-    /// Known gaps, deliberately left for now:
-    /// - Symbolic links already inside the output directory are followed, so a
-    ///   linked parent directory can lead outside it
-    ///   (<https://github.com/akiomik/idig/issues/110>).
-    /// - On a case-insensitive volume, device files whose names differ only in
-    ///   case replace one another (<https://github.com/akiomik/idig/issues/111>).
+    /// moved into place only once it is complete. A destination that already
+    /// holds another file from this pull is an error: on a case-insensitive
+    /// volume, device names that differ only in case map to the same file.
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
         output_dir: &Path,
+        written: &mut WrittenFiles,
     ) -> Result<u64> {
         let destination = local_path(output_dir, path);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory: {}", parent.display())
-            })?;
+            create_dirs_below(output_dir, parent)?;
+        }
+        if let Some(earlier) = written.pulled_to(&destination) {
+            anyhow::bail!(
+                "{} already holds {earlier} from this pull; the names differ only in case \
+                 or in Unicode form, which this volume does not distinguish",
+                destination.display()
+            );
         }
 
         let partial = create_partial_file(&destination)?;
         let copied = match file_system.copy_file(path, &partial).await {
+            // Recorded under its final name: some file systems, such as SMB
+            // shares without file IDs, derive the inode from the name.
             Ok(bytes) => fs::rename(&partial, &destination)
-                .map(|()| bytes)
-                .with_context(|| format!("Failed to move {} into place", destination.display())),
+                .with_context(|| format!("Failed to move {} into place", destination.display()))
+                .map(|()| {
+                    written.record(&destination, path);
+                    bytes
+                }),
             Err(error) => Err(error),
         };
         if copied.is_err() {
@@ -144,9 +153,7 @@ impl PullService {
         let mut names = file_system.list_dir(path).await?;
         names.sort();
 
-        let local_dir = local_path(output_dir, path);
-        fs::create_dir_all(&local_dir)
-            .with_context(|| format!("Failed to create directory: {}", local_dir.display()))?;
+        create_dirs_below(output_dir, &local_path(output_dir, path))?;
 
         let mut children = Vec::with_capacity(names.len());
         let mut errors = Vec::new();
@@ -240,6 +247,111 @@ fn join_remote_path(dir: &str, name: &str) -> String {
 /// Returns whether `name` is a single, safe path component
 fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+/// Creates `dir` and its missing parents below `output_dir`, one at a time
+///
+/// Symbolic links below `output_dir` are refused rather than followed, so a
+/// link placed in a reused output directory cannot redirect writes outside
+/// it. `output_dir` itself may be a link. A directory whose attributes cannot
+/// be read, for example because an access control list denies it, is refused
+/// too: whether it is a link cannot be checked.
+fn create_dirs_below(output_dir: &Path, dir: &Path) -> Result<()> {
+    let relative = dir
+        .strip_prefix(output_dir)
+        .with_context(|| format!("{} is outside {}", dir.display(), output_dir.display()))?;
+    let mut current = output_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => ensure_real_dir(&current, &metadata)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
+                Ok(()) => {}
+                // Another pull into the same output created it in the meantime.
+                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&current)
+                        .with_context(|| format!("Failed to check {}", current.display()))?;
+                    ensure_real_dir(&current, &metadata)?;
+                }
+                Err(create_error) => {
+                    return Err(create_error).with_context(|| {
+                        format!("Failed to create directory: {}", current.display())
+                    });
+                }
+            },
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to check {}", current.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless `metadata`, read without following links, is a directory's
+fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to follow a symbolic link in the output directory: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("Not a directory: {}", path.display());
+    }
+    Ok(())
+}
+
+/// The local files written by one pull, by file identity, with the device
+/// path each came from
+///
+/// The checks are best effort. A file whose attributes cannot be read is
+/// neither recorded nor checked, so it is copied as it was before these
+/// checks existed.
+///
+/// Known gap, deliberately left for now: on SMB shares without file IDs, the
+/// inode is made up from the names along the path, so two different files can
+/// share an identity and the second is reported as a collision. Comparing
+/// names as well would miss real collisions on APFS. See
+/// <https://github.com/akiomik/idig/issues/127>.
+#[derive(Default)]
+struct WrittenFiles {
+    paths: HashMap<FileIdentity, String>,
+}
+
+impl WrittenFiles {
+    /// Records that `local` now holds the device file `remote_path`
+    fn record(&mut self, local: &Path, remote_path: &str) {
+        if let Some(identity) = FileIdentity::of(local) {
+            self.paths.insert(identity, remote_path.to_owned());
+        }
+    }
+
+    /// Returns the device path of the file this pull already wrote to
+    /// `local`, if any
+    fn pulled_to(&self, local: &Path) -> Option<&str> {
+        let identity = FileIdentity::of(local)?;
+        self.paths.get(&identity).map(String::as_str)
+    }
+}
+
+/// Identifies a local file independently of the name used to reach it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    /// The identity of the file at `path`, or `None` if it does not exist or
+    /// its attributes cannot be read
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
 }
 
 /// Creates an empty temporary file next to `destination` and returns its path
@@ -456,6 +568,49 @@ mod tests {
         assert_eq!(result.pulled_count, 1);
         assert_eq!(result.total_bytes, 3);
         output.child("Downloads/report.pdf").assert("pdf");
+        Ok(())
+    }
+
+    /// Collision checks are best effort: a file whose attributes cannot be
+    /// read is still pulled, as it was before the checks existed
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_copes_with_unreadable_file_attributes() -> Result<()> {
+        use std::process::Command;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Downloads")
+            .file("/Downloads/report.pdf", "pdf");
+        let output = TempDir::new()?;
+        let downloads = output.child("Downloads");
+        downloads.create_dir_all()?;
+        // Files created in Downloads deny reading their attributes, even to
+        // their owner. Downloads itself stays readable.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
+            .arg(downloads.path())
+            .status()?;
+        assert!(denied.success());
+
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(
+                PullService::new()
+                    .pull(&mut file_system, "Downloads/report.pdf", output.path())
+                    .await,
+            );
+        }
+        let allowed = Command::new("chmod")
+            .args(["-R", "-N"])
+            .arg(output.path())
+            .status()?;
+        assert!(allowed.success());
+
+        for result in results {
+            let result = result?;
+            assert_eq!(result.errors, Vec::new());
+            assert_eq!(result.pulled_count, 1);
+        }
+        downloads.child("report.pdf").assert("pdf");
         Ok(())
     }
 
@@ -791,5 +946,138 @@ mod tests {
             local_path(output, "/DCIM/100APPLE/a.jpg"),
             PathBuf::from("/tmp/out/DCIM/100APPLE/a.jpg")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_refuses_linked_directory_in_output() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/DCIM")
+            .file("/DCIM/IMG_0001.HEIC", "photo")
+            .dir("/Books")
+            .file("/Books/a.epub", "book");
+        let output = TempDir::new()?;
+        let elsewhere = TempDir::new()?;
+        symlink(elsewhere.path(), output.path().join("DCIM"))?;
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        output.child("Books/a.epub").assert("book");
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(failed, vec!["/DCIM"]);
+        assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_file_refuses_linked_parent_in_output() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/DCIM")
+            .dir("/DCIM/100APPLE")
+            .file("/DCIM/100APPLE/IMG_0001.HEIC", "photo");
+        let output = TempDir::new()?;
+        let elsewhere = TempDir::new()?;
+        output.child("DCIM").create_dir_all()?;
+        symlink(elsewhere.path(), output.path().join("DCIM/100APPLE"))?;
+
+        let result = PullService::new()
+            .pull(
+                &mut file_system,
+                "/DCIM/100APPLE/IMG_0001.HEIC",
+                output.path(),
+            )
+            .await?;
+
+        assert_eq!(result.pulled_count, 0);
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(failed, vec!["/DCIM/100APPLE/IMG_0001.HEIC"]);
+        assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Two pulls into the same output may create the same new directory at
+    /// once; neither may fail because the other got there first
+    #[test]
+    fn test_create_dirs_below_tolerates_a_concurrent_creator() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        let output = TempDir::new()?;
+        for round in 0..200 {
+            let dir = output.path().join(format!("round-{round}/DCIM/100APPLE"));
+            let barrier = Arc::new(Barrier::new(2));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (output, dir, barrier) = (
+                        output.path().to_path_buf(),
+                        dir.clone(),
+                        Arc::clone(&barrier),
+                    );
+                    thread::spawn(move || {
+                        barrier.wait();
+                        create_dirs_below(&output, &dir).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let created = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker panicked"))?;
+                assert_eq!(created, Ok(()), "round {round}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Device names that a volume may not tell apart: differing in case, in
+    /// Unicode form, and in a case pair that plain lowercasing misses
+    #[tokio::test]
+    async fn test_pull_never_silently_overwrites_name_variants() -> Result<()> {
+        let pairs = [
+            ("Report.pdf", "report.pdf"),
+            ("\u{e9}.txt", "e\u{301}.txt"),
+            ("\u{3a3}.txt", "\u{3c2}.txt"),
+        ];
+        for (one, other) in pairs {
+            // The device lists names in byte order, so `first` is pulled first.
+            let (first, second) = if one < other {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let mut file_system = MockFileSystem::new()
+                .dir("/Docs")
+                .file(&format!("/Docs/{first}"), "first")
+                .file(&format!("/Docs/{second}"), "second");
+            let output = TempDir::new()?;
+            // Probed separately, so a wrong result cannot pick the branch
+            // that accepts it.
+            output.child(first).touch()?;
+            let distinct = fs::symlink_metadata(output.path().join(second))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+
+            let result = PullService::new()
+                .pull(&mut file_system, "/Docs", output.path())
+                .await?;
+
+            let entries = fs::read_dir(output.path().join("Docs"))?.count();
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            if distinct {
+                assert_eq!(entries, 2, "{first}");
+                assert_eq!(result.pulled_count, 2, "{first}");
+                assert!(failed.is_empty(), "{first}: {failed:?}");
+                output.child(format!("Docs/{second}")).assert("second");
+            } else {
+                // The second file is reported, and the first one is kept.
+                assert_eq!(entries, 1, "{first}");
+                assert_eq!(result.pulled_count, 1, "{first}");
+                assert_eq!(failed, vec![format!("/Docs/{second}")], "{first}");
+            }
+            output.child(format!("Docs/{first}")).assert("first");
+        }
+        Ok(())
     }
 }

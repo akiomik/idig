@@ -15,11 +15,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `search` and `extract` open backups in folders whose path contains `?` or
+  `%`, instead of failing with a connection error
+  ([#121](https://github.com/akiomik/idig/pull/121)).
+- `device pull` refuses to follow symbolic links inside the output directory,
+  which could redirect writes outside it
+  ([#123](https://github.com/akiomik/idig/pull/123)).
+- `device pull` reports a device file whose name differs from an earlier one
+  only in case or in Unicode form, instead of overwriting the earlier file on
+  a volume that does not tell such names apart and counting both as pulled
+  ([#123](https://github.com/akiomik/idig/pull/123)).
 - `extract` reports a file whose backup data it cannot check, for example
   because of permissions, instead of skipping it as if the backup held no data
   for it. `list`, `search` and `extract` likewise report a backup directory or
   `Manifest.db` they cannot check, instead of saying it does not exist
   ([#130](https://github.com/akiomik/idig/pull/130)).
+
+### Security
+
+- `extract` refuses paths from the backup's file list that contain `..`, which
+  a crafted backup could use to write outside the output directory
+  ([#120](https://github.com/akiomik/idig/pull/120)).
 
 ## [0.3.0] - 2026-12-13
 

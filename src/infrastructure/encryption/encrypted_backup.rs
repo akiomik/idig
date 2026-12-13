@@ -478,8 +478,7 @@ mod tests {
 
         let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
         let manifest = backup.decrypt_manifest()?;
-        let db =
-            DatabaseConnection::new(&format!("sqlite://{}", manifest.path().display())).await?;
+        let db = DatabaseConnection::open(manifest.path()).await?;
         let repository = FileRepositoryImpl::new(db);
         let output = temp.path().join("out");
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
