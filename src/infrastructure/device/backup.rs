@@ -273,7 +273,7 @@ async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
-        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. Before this, it is checked against Finder's directory, but only when the home directory is known, until #124 confines the device's changes (#112). The mode is set to 0700, which removes all access for group and others, and may add write or search access for the owner"
+        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. Before this, it is checked against Finder's directory as far as that can be done, and only when the home directory is known, until #124 confines the device's changes (#112). Mode 0700 clears the mode bits of group and others, though an access control list may still grant them access, and may add access for the owner"
     )]
     fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
         .await
@@ -323,7 +323,7 @@ fn finalize_backup(
     }
     #[expect(
         clippy::disallowed_methods,
-        reason = "Only partly guarded. A link at the path is checked against Finder's directory only, and only when the home directory is known, until #124 confines the device's changes (#112). The file is truncated in place, so written through a hard link (#134). Writing a new file and renaming it into place is left for after #124 (#180)"
+        reason = "Only partly guarded. A link at the path is checked against Finder's directory as far as that can be done, and only when the home directory is known: a link whose target does not exist yet can be missed, until #124 confines the device's changes (#112). The file is truncated in place, so written through a hard link (#134). Writing a new file and renaming it into place is left for after #124 (#180)"
     )]
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
