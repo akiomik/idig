@@ -45,6 +45,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   permissions than that copy had, and a temporary file that a failure leaves
   behind is reported. Files extracted from an encrypted backup are readable
   only by you ([#137](https://github.com/akiomik/idig/pull/137)).
+- `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
+  backup no longer changes it. Before, SQLite rolled back a journal beside
+  `Manifest.db`, which in a crafted backup could delete any file you can
+  delete, and applied a write-ahead log to it. A backup whose
+  `Manifest.db-journal` may hold an unfinished change, or whose `Manifest.db`
+  is empty, is now reported instead
+  ([#140](https://github.com/akiomik/idig/pull/140)).
 - `extract` refuses a symbolic link where a backup stores a file's data, or in
   place of the directory that holds it, and anything else that Finder does not
   store there. A crafted backup could otherwise have another of your files,
