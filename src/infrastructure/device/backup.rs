@@ -24,10 +24,11 @@ use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
+use tokio::task;
 
 use super::sync_lock::SyncLock;
 use crate::application::output_dir::{discard_partial, unused_partial_path};
-use crate::application::stored_files::open_backup_file;
+use crate::application::stored_files::{copy_stored_file, open_backup_file};
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 use crate::infrastructure::plist::bounded;
 
@@ -627,10 +628,12 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 /// an existing entry inside `dst` may be a link. Backups hold only regular
 /// files and directories, so other kinds of entries are not copied.
 ///
-/// A file is copied to a new file next to its destination, which is then
-/// renamed over it. So an existing file there is replaced rather than
+/// A file's data is copied to a new file next to its destination, which is
+/// then renamed over it. So an existing file there is replaced rather than
 /// written into: a hard link to it keeps what it held (#134), and a file
-/// copied onto itself keeps its content.
+/// copied onto itself keeps its content. As in `extract`, only the data is
+/// copied, into a file only you can read and write: flags such as Finder's
+/// Locked would keep the new file from being renamed into place (#139).
 async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
@@ -645,21 +648,18 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
         } else if file_type.is_file() {
             // Created next to `to`, so the check above covers the way to it.
             let partial = unused_partial_path(&to)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Only partly guarded. `from` is checked to be a regular file above, but opened again by its path, and reads are not confined yet (#126). `partial` was unused just above, but is written by its path, so a process racing the backup could put a link there in between"
-            )]
-            let copied = fs::copy(&from, &partial).await;
+            let copied = {
+                let (from, partial) = (from.clone(), partial.clone());
+                task::spawn_blocking(move || copy_stored_file(&from, &partial)).await?
+            };
             let moved = match copied {
-                Ok(_) => fs::rename(&partial, &to).await.with_context(|| {
+                Ok(()) => fs::rename(&partial, &to).await.with_context(|| {
                     format!("Failed to move {} to {}", partial.display(), to.display())
                 }),
-                Err(error) => {
-                    Err(error).with_context(|| format!("Failed to copy {}", from.display()))
-                }
+                Err(error) => Err(error),
             };
-            // A failed copy may have created `partial`. Nothing else was at its
-            // name, short of a race as above, so it is removed either way.
+            // `partial` was unused just above. Short of a race, as in #188, a
+            // file there is the one the copy created.
             moved.map_err(|error| discard_partial(&partial, error))?;
         }
     }
@@ -1865,6 +1865,79 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(names(&dir)?, ["file", "taken"]);
         assert_eq!(names(&dir.join("taken"))?, ["inside"]);
+        Ok(())
+    }
+
+    /// A source's flags are not copied: a locked file would keep its copy
+    /// from being renamed into place or removed (#139)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_delegate_copy_leaves_flags_behind() -> anyhow::Result<()> {
+        use std::os::macos::fs::MetadataExt as _;
+        use std::process::Command;
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(&dir)?;
+        write(dir.join("earlier"), "earlier")?;
+        let mut results = Vec::new();
+        for flag in ["uchg", "uappnd"] {
+            let source = dir.join(flag);
+            write(&source, "data")?;
+            let flagged = Command::new("chflags").arg(flag).arg(&source).status()?;
+            assert!(flagged.success());
+            let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+            let new = delegate
+                .copy(&source, &dir.join(format!("{flag}-new")))
+                .await;
+            let onto = delegate.copy(&source, &dir.join("earlier")).await;
+            results.push((flag, new, onto));
+        }
+        let names = read_dir(&dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let flags = [dir.join("uchg-new"), dir.join("earlier")]
+            .iter()
+            .map(|path| Ok(symlink_metadata(path)?.st_flags()))
+            .collect::<anyhow::Result<Vec<_>>>();
+        let cleared = Command::new("chflags")
+            .args(["-R", "0"])
+            .arg(&dir)
+            .status()?;
+
+        assert!(cleared.success());
+        for (flag, new, onto) in results {
+            new.map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+            onto.map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+        }
+        assert_eq!(flags?, [0, 0]);
+        assert_eq!(read_to_string(dir.join("earlier"))?, "data");
+        assert!(
+            names.iter().all(|name| !name.starts_with(".idig-partial")),
+            "{names:?}"
+        );
+        Ok(())
+    }
+
+    /// A copy that fails keeps the file it would have replaced
+    #[tokio::test]
+    async fn test_delegate_copy_keeps_destination_when_it_fails() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(&dir)?;
+        write(dir.join("unreadable"), "data")?;
+        set_permissions(dir.join("unreadable"), Permissions::from_mode(0o000))?;
+        write(dir.join("earlier"), "earlier")?;
+        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+
+        let result = delegate
+            .copy(&dir.join("unreadable"), &dir.join("earlier"))
+            .await;
+        set_permissions(dir.join("unreadable"), Permissions::from_mode(0o600))?;
+
+        assert!(result.is_err());
+        assert_eq!(read_to_string(dir.join("earlier"))?, "earlier");
+        assert_eq!(read_dir(&dir)?.count(), 2);
         Ok(())
     }
 
