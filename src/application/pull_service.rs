@@ -1,6 +1,6 @@
 //! Pull service for copying files from a connected device
 
-use super::output_dir::{create_dirs_below, create_partial_file};
+use super::output_dir::{create_dirs_below, create_partial_file, discard_partial, move_into_place};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
@@ -122,19 +122,13 @@ impl PullService {
         let copied = match file_system.copy_file(path, &partial).await {
             // Recorded under its final name: some file systems, such as SMB
             // shares without file IDs, derive the inode from the name.
-            Ok(bytes) => fs::rename(&partial, &destination)
-                .with_context(|| format!("Failed to move {} into place", destination.display()))
-                .map(|()| {
-                    written.record(&destination, path);
-                    bytes
-                }),
+            Ok(bytes) => move_into_place(&partial, &destination).map(|()| {
+                written.record(&destination, path);
+                bytes
+            }),
             Err(error) => Err(error),
         };
-        if copied.is_err() {
-            // Best effort: this pull created the file, and a leftover is harmless.
-            drop(fs::remove_file(&partial));
-        }
-        copied
+        copied.map_err(|error| discard_partial(&partial, error))
     }
 
     /// Lists the directory at `path`, creates its local counterpart, and

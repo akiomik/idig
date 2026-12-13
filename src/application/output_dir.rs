@@ -15,6 +15,7 @@
 use anyhow::{Context as _, Result};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -77,13 +78,16 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 /// Creates an empty temporary file next to `destination` and returns its path
 ///
 /// The file is created exclusively, so it never replaces an existing file,
-/// and only this process writes to it. Move it into place with
-/// [`fs::rename`], which replaces a link at `destination` instead of
-/// following it, and remove it if writing fails.
+/// and only this process writes to it. It is never `destination` itself,
+/// even if that is named like a temporary file. Move it into place with
+/// [`move_into_place`], or remove it with [`discard_partial`].
 pub fn create_partial_file(destination: &Path) -> Result<PathBuf> {
     let pid = process::id();
     for attempt in 0..PARTIAL_NAME_ATTEMPTS {
         let path = partial_path(destination, pid, attempt);
+        if path == destination {
+            continue;
+        }
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => return Ok(path),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -98,6 +102,44 @@ pub fn create_partial_file(destination: &Path) -> Result<PathBuf> {
         "Failed to find a free temporary name next to {}",
         destination.display()
     ))
+}
+
+/// Moves the finished temporary file `partial` to `destination`
+///
+/// `rename` replaces a symbolic link or hard link at `destination` instead of
+/// following it. If `destination` is a regular file, the new file gets at
+/// most its permissions: an earlier copy that its owner made private stays
+/// private, as it did when files were written in place.
+///
+/// This is best effort, like the collision checks of `device pull`: if the
+/// attributes of either file cannot be read, for example because an access
+/// control list denies it, the new file keeps its own permissions.
+pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
+    if let (Ok(earlier), Ok(new)) = (fs::symlink_metadata(destination), fs::metadata(partial)) {
+        let mode = new.permissions().mode() & 0o7777;
+        let narrowed = mode & earlier.permissions().mode();
+        if earlier.is_file() && narrowed != mode {
+            fs::set_permissions(partial, fs::Permissions::from_mode(narrowed))
+                .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
+        }
+    }
+    fs::rename(partial, destination)
+        .with_context(|| format!("Failed to move {} into place", destination.display()))
+}
+
+/// Removes the temporary file `partial` after writing it failed with `error`
+///
+/// The file may hold part of the data, decrypted, so a file that cannot be
+/// removed is added to the error rather than left behind silently.
+pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
+    match fs::remove_file(partial) {
+        Ok(()) => error,
+        Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => error,
+        Err(remove_error) => anyhow::anyhow!(
+            "{error:#}; the temporary file {} could not be removed: {remove_error}",
+            partial.display()
+        ),
+    }
 }
 
 /// Returns a temporary path next to `destination`, unique to process `pid`
@@ -120,6 +162,85 @@ mod tests {
             partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
             PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
         );
+    }
+
+    /// A file may be named like a temporary file; its temporary file must
+    /// still be another one
+    #[test]
+    fn test_partial_file_is_never_the_destination() -> Result<()> {
+        let output = TempDir::new()?;
+        let destination = partial_path(&output.path().join("x"), process::id(), 0);
+
+        let partial = create_partial_file(&destination)?;
+
+        assert_ne!(partial, destination);
+        Ok(())
+    }
+
+    /// Replacing an earlier file never lets more people read or write it
+    #[cfg(unix)]
+    #[test]
+    fn test_move_into_place_keeps_narrower_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+        let output = TempDir::new()?;
+        let mode =
+            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+        let new_file = |name: &str, permissions: u32| -> Result<PathBuf> {
+            let path = output.path().join(name);
+            fs::write(&path, name)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(permissions))?;
+            Ok(path)
+        };
+
+        // An earlier copy that its owner made private stays private.
+        let private = new_file("private", 0o600)?;
+        move_into_place(&new_file("partial-1", 0o644)?, &private)?;
+        assert_eq!(mode(&private)?, 0o600);
+        assert_eq!(fs::read_to_string(&private)?, "partial-1");
+
+        // Otherwise the new file keeps its own permissions.
+        let open = new_file("open", 0o644)?;
+        move_into_place(&new_file("partial-2", 0o640)?, &open)?;
+        assert_eq!(mode(&open)?, 0o640);
+        let absent = output.path().join("absent");
+        move_into_place(&new_file("partial-3", 0o644)?, &absent)?;
+        assert_eq!(mode(&absent)?, 0o644);
+
+        // A link's own permissions say nothing about the file, and the file
+        // it points to is not the one being replaced.
+        let link = output.path().join("link");
+        symlink(&private, &link)?;
+        move_into_place(&new_file("partial-4", 0o666)?, &link)?;
+        assert_eq!(mode(&link)?, 0o666);
+        assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
+        Ok(())
+    }
+
+    /// A temporary file that cannot be removed is reported, as it may hold
+    /// part of a file, for example decrypted data
+    #[cfg(unix)]
+    #[test]
+    fn test_discard_partial_reports_a_file_it_cannot_remove() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let output = TempDir::new()?;
+        let partial = create_partial_file(&output.path().join("x"))?;
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o500))?;
+
+        let kept = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
+        let removed = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+
+        let kept = format!("{kept:#}");
+        assert!(kept.starts_with("copy failed"), "{kept}");
+        assert!(kept.contains("could not be removed"), "{kept}");
+        assert!(kept.contains(".idig-partial-"), "{kept}");
+        assert_eq!(format!("{removed:#}"), "copy failed");
+        assert!(!partial.exists());
+        // A file that is already gone needs no mention.
+        let gone = discard_partial(&partial, anyhow::anyhow!("copy failed"));
+        assert_eq!(format!("{gone:#}"), "copy failed");
+        Ok(())
     }
 
     /// Other errors than the expected "not found" and "already exists" are

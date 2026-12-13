@@ -1,6 +1,6 @@
 //! Extract service for copying files from iPhone backups
 
-use super::output_dir::{create_dirs_below, create_partial_file};
+use super::output_dir::{create_dirs_below, create_partial_file, discard_partial, move_into_place};
 use crate::SearchParams;
 use crate::domain::entities::File;
 use crate::domain::repositories::{BackupFileSource, FileRepository};
@@ -141,15 +141,11 @@ impl ExtractService {
             create_dirs_below(output_dir, parent)?;
         }
         let partial = create_partial_file(&dest_path)?;
-        let written = source.write_file(file, &partial).and_then(|()| {
-            fs::rename(&partial, &dest_path)
-                .with_context(|| format!("Failed to move {} into place", dest_path.display()))
-        });
-        if written.is_err() {
-            // Best effort: this extraction created the file, and a leftover is harmless.
-            drop(fs::remove_file(&partial));
-        }
-        written.map(|()| true)
+        source
+            .write_file(file, &partial)
+            .and_then(|()| move_into_place(&partial, &dest_path))
+            .map_err(|error| discard_partial(&partial, error))?;
+        Ok(true)
     }
 }
 
@@ -160,7 +156,21 @@ impl ExtractService {
     /// controls, so it may only contain names and `.`, not `..`. A root is
     /// rejected here too, although `RelativePath` already rejects a leading
     /// `/`, which currently fails the whole search (#122).
+    ///
+    /// It must also end in a name. With a trailing `.` or separator, macOS
+    /// would look up the last name as a directory, through a link if it is
+    /// one, while the checks for links see it as the file. The result is
+    /// built from the names alone, without `.` or repeated separators.
     fn destination(output_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+        if relative_path
+            .rsplit('/')
+            .next()
+            .is_none_or(|last| last.is_empty() || last == ".")
+        {
+            anyhow::bail!(
+                "Refusing to extract a path that does not end in a name: {relative_path}"
+            );
+        }
         let relative_path = Path::new(relative_path);
         if !relative_path
             .components()
@@ -171,7 +181,10 @@ impl ExtractService {
                 relative_path.display()
             );
         }
-        Ok(output_dir.join(relative_path))
+        Ok(relative_path
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .fold(output_dir.to_path_buf(), |path, name| path.join(name)))
     }
 }
 
@@ -391,6 +404,101 @@ mod tests {
             assert_eq!(result.errors.len(), 1, "{relative_path}");
             assert!(!temp.child("escaped.txt").exists(), "{relative_path}");
         }
+        Ok(())
+    }
+
+    /// A path must end in a name. With a trailing `.` or separator, macOS
+    /// would look up the last name as a directory, through a link if it is
+    /// one. Names and `.` along the way are fine.
+    #[test]
+    fn test_destination_requires_a_final_name() -> Result<()> {
+        let output = Path::new("/out");
+        for relative_path in ["Library/.", "Library/", "Library//", "a/./.", ".", "./", ""] {
+            assert!(
+                ExtractService::destination(output, relative_path).is_err(),
+                "{relative_path:?}"
+            );
+        }
+        assert_eq!(
+            ExtractService::destination(output, "./Library//Preferences/./x.plist")?,
+            PathBuf::from("/out/Library/Preferences/x.plist")
+        );
+        Ok(())
+    }
+
+    /// Replacing an earlier extraction that its owner made private keeps it
+    /// private
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_keeps_an_earlier_copy_private() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let destination = output.child("notes.txt");
+        destination.write_str("earlier copy")?;
+        fs::set_permissions(destination.path(), fs::Permissions::from_mode(0o600))?;
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        destination.assert("from the backup");
+        let mode = fs::metadata(destination.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// A source that makes `dir` read-only and then fails, so that the
+    /// temporary file it was given cannot be removed
+    #[cfg(unix)]
+    struct LockingSource {
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl BackupFileSource for LockingSource {
+        fn has_data(&self, _file: &File) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn write_file(&self, _file: &File, _destination: &Path) -> Result<()> {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o500))?;
+            anyhow::bail!("decryption failed")
+        }
+    }
+
+    /// A temporary file left behind is reported, since it may hold decrypted
+    /// data
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_reports_a_temporary_file_it_cannot_remove() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let output = TempDir::new()?;
+        let source = LockingSource {
+            dir: output.path().to_path_buf(),
+        };
+        let repo = MockFileRepository::new(vec![create_test_file_with_params(
+            LINK_TEST_ID,
+            "HomeDomain",
+            "notes.txt",
+        )?]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract_from(&repo, &source, output.path(), params)
+            .await;
+        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
+
+        let result = result?;
+        let messages = error_messages(&result);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.contains("decryption failed") && m.contains("could not be removed")),
+            "{messages:?}"
+        );
         Ok(())
     }
 

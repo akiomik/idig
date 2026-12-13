@@ -39,8 +39,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `extract` refuses to follow symbolic links inside the output directory, and
   replaces a link or hard link where a file goes instead of writing through
   it. A backup extracted into its own directory could otherwise write outside
-  the output directory. A file that fails to extract now keeps an earlier copy
-  ([#137](https://github.com/akiomik/idig/pull/137)).
+  the output directory. It also refuses paths that end in `.` or `/`. A file
+  that fails to extract now keeps an earlier copy. In `extract` and
+  `device pull`, a file that replaces an earlier copy gets no wider
+  permissions than that copy had, and a temporary file that a failure leaves
+  behind is reported ([#137](https://github.com/akiomik/idig/pull/137)).
 
 ## [0.3.0] - 2026-12-13
 
