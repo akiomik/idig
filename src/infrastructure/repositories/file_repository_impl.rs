@@ -700,6 +700,42 @@ mod tests {
         Ok(())
     }
 
+    /// A table, column or type name that is not valid UTF-8 makes sqlx 0.9
+    /// panic in its worker, after which the query ends as if it had found no
+    /// rows. The search fails instead of finding nothing.
+    #[tokio::test]
+    async fn test_search_fails_on_names_that_are_not_utf8() -> Result<()> {
+        let schemas = [
+            // A column's type
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             INSERT INTO Files VALUES ('a', 'HomeDomain', 'notes', 1, x'');
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master
+             SET sql = replace(sql, 'relativePath TEXT', 'relativePath TEXT' || CAST(x'ff' AS TEXT))
+             WHERE name = 'Files';",
+            // The table behind a view
+            "CREATE TABLE tq (fileID TEXT, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB);
+             INSERT INTO tq VALUES ('a', 'HomeDomain', 'notes', 1, x'');
+             CREATE VIEW Files AS SELECT * FROM tq;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master
+             SET sql = replace(sql, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
+                 name = replace(name, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
+                 tbl_name = replace(tbl_name, 'tq', 'tq' || CAST(x'ff' AS TEXT));",
+        ];
+        for schema in schemas {
+            let result = search_file(schema, Duration::from_secs(60)).await;
+
+            let error = result
+                .as_ref()
+                .err()
+                .map_or_default(|error| format!("{error:#}"));
+            assert!(error.contains("not valid UTF-8"), "{result:?}");
+        }
+        Ok(())
+    }
+
     /// Other errors from the query are reported as they are, and a backup
     /// opened with a time limit is read as before (#157)
     ///

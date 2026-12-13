@@ -1,8 +1,8 @@
 use crate::application::stored_files::open_backup_file;
 use futures_util::future::{Either, select};
 use rustix::time::{ClockId, clock_gettime};
-use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sea_orm::sqlx::{Error, query};
+use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sea_orm::sqlx::{Error, query, query_as, query_scalar};
 use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs;
 use std::io::{self, Read as _};
@@ -197,13 +197,13 @@ impl DatabaseConnection {
         // so that a database it cannot read is reported here. Reading it
         // also loads the statistics in tables such as `sqlite_stat1`, which
         // a crafted backup can make compute values that take days (#157).
-        until_deadline(
+        read_within(
             deadline,
+            &file_name,
             query("SELECT count(*) FROM sqlite_master").execute(&pool),
         )
-        .await
-        .ok_or_else(|| DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned())))?
-        .map_err(|error| read_error(&file_name, error))?;
+        .await?;
+        check_names(&pool, &file_name, deadline).await?;
         Ok(Self {
             connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             deadline: Some(deadline),
@@ -271,6 +271,72 @@ impl DatabaseConnection {
 /// never starts with `file:`.
 fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
     path::absolute(path)
+}
+
+/// Waits for `read` of the database at `file_name` until `deadline`, and
+/// explains its error
+async fn read_within<T>(
+    deadline: Duration,
+    file_name: &Path,
+    read: impl Future<Output = Result<T, Error>>,
+) -> Result<T, DbErr> {
+    until_deadline(deadline, read)
+        .await
+        .ok_or_else(|| DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned())))?
+        .map_err(|error| read_error(file_name, error))
+}
+
+/// A row of `sqlite_master`, as bytes
+type SchemaRow = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Refuses the database at `file_name` if its schema holds a name that is
+/// not valid UTF-8
+///
+/// sqlx 0.9 panics in its worker on such a table, column or type name, and
+/// the query then ends as if it had found no rows. The names all come from
+/// the schema, read here through expressions, for which sqlx looks up no
+/// names. A database in UTF-16 would need its names converted before they
+/// could be checked, so it is refused too. `SQLite` uses UTF-8 unless asked
+/// otherwise.
+async fn check_names(pool: &SqlitePool, file_name: &Path, deadline: Duration) -> Result<(), DbErr> {
+    let refuse = |problem: &str| {
+        DbErr::Conn(RuntimeErr::Internal(format!(
+            "{} {problem}",
+            file_name.display()
+        )))
+    };
+    let encoding: Vec<u8> = read_within(
+        deadline,
+        file_name,
+        query_scalar("PRAGMA encoding").fetch_one(pool),
+    )
+    .await?;
+    if encoding != b"UTF-8" {
+        return Err(refuse(
+            "is encoded in UTF-16. idig reads only databases in UTF-8, which SQLite \
+             uses unless asked otherwise.",
+        ));
+    }
+    // Each column on its own: bytes that are not valid UTF-8 at the end of
+    // one could be at the start of the next.
+    let rows: Vec<SchemaRow> = read_within(
+        deadline,
+        file_name,
+        query_as("SELECT CAST(name AS BLOB), CAST(tbl_name AS BLOB), CAST(sql AS BLOB) FROM sqlite_master")
+            .fetch_all(pool),
+    )
+    .await?;
+    if rows
+        .iter()
+        .flat_map(|(name, table, sql)| [name, table, sql])
+        .flatten()
+        .any(|text| str::from_utf8(text).is_err())
+    {
+        return Err(refuse(
+            "holds a table, column or type name that is not valid UTF-8",
+        ));
+    }
+    Ok(())
 }
 
 /// Explains `error` from the first read of the database at `file_name`
@@ -584,6 +650,25 @@ mod tests {
         let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("may hold an unfinished change"), "{error}");
         assert_eq!(fs::read(target.path())?, before);
+        Ok(())
+    }
+
+    /// A database in UTF-16 is refused, as its names would need converting
+    /// before they could be checked for sqlx
+    #[tokio::test]
+    async fn test_open_refuses_a_database_in_utf16() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        let mut writer = connect_writer(&path).await?;
+        raw_sql("PRAGMA encoding = 'UTF-16le'; CREATE TABLE Files (fileID TEXT);")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+
+        let result = DatabaseConnection::open(&path).await;
+
+        let error = result.err().map_or_default(|error| error.to_string());
+        assert!(error.contains("is encoded in UTF-16"), "{error}");
         Ok(())
     }
 
