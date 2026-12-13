@@ -85,8 +85,8 @@ fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 
 /// Returns a temporary path next to `destination` that nothing has yet
 ///
-/// The caller creates a new file there, which on APFS lets `fs::copy` clone
-/// a file rather than copy its data, then moves it into place with
+/// The caller creates a new file there, so that it never writes through
+/// something already there, then moves it into place with
 /// [`move_into_place`] or removes it with [`discard_partial`]. A name that
 /// something already has, such as a link that someone placed, is skipped,
 /// and the path is never `destination` itself, even if that is named like a

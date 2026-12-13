@@ -577,9 +577,8 @@ mod tests {
         }
     }
 
-    /// Each writer creates its file at a path with nothing at it. On APFS,
-    /// `fs::copy` can then clone the backup's file instead of copying its
-    /// data, as it did before temporary files.
+    /// Each writer is given a path with nothing at it, where it creates a
+    /// new file.
     #[tokio::test]
     async fn test_extract_gives_writers_an_unused_path() -> Result<()> {
         let output = TempDir::new()?;

@@ -48,9 +48,9 @@ const COPY_MODE: u32 = 0o600;
 ///
 /// Only the data is copied, as for an encrypted backup's files. A crafted
 /// backup could store a file that anyone may write, and `fs::copy` would
-/// keep its permission bits, access control list, extended attributes and
-/// flags (#146). On APFS, `fs::copy` clones the file, which shares its data
-/// with the backup's. A clone would also start with the backup file's
+/// keep its permission bits, extended attributes and flags, and where it
+/// cannot clone the file, its access control list (#146). On APFS,
+/// `fs::copy` clones the file, which shares its data with the backup's. A clone would also start with the backup file's
 /// permission bits, which another user could open it with before they were
 /// changed, and keep its flags, which can keep it from being changed or
 /// removed (#139). Cloning safely is
