@@ -18,10 +18,21 @@ use std::process::{Command, Stdio};
 
 /// Returns the writing end of a pipe whose reader has gone, so that writing
 /// to it fails with EPIPE, as when `head` has read the lines it wants
+///
+/// On macOS, Rust creates a pipe before it marks its ends to be closed on
+/// `exec`, so a child that another test starts in between keeps the reader.
+/// Writing to such a pipe works, so this checks that it fails, and otherwise
+/// tries another pipe. Once no process has the reader, none can get it.
 fn closed_pipe() -> io::Result<PipeWriter> {
-    let (reader, writer) = io::pipe()?;
-    drop(reader);
-    Ok(writer)
+    loop {
+        let (reader, mut writer) = io::pipe()?;
+        drop(reader);
+        match writer.write(b"x") {
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(writer),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+    }
 }
 
 /// An error still exits with 1 when it cannot be written, as when Rust prints

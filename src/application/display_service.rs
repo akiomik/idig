@@ -19,6 +19,10 @@ use tabled::{Table, Tabled, settings::Style};
 /// ending idig, and `println!` would panic (#164). The rest of the output is
 /// then dropped and the command goes on, so that it ends as it would have.
 ///
+/// Rust's stdout turns EBADF, from a closed or read-only stdout, into
+/// success before this sees it, so such output is lost without an error
+/// (#172).
+///
 /// # Errors
 ///
 /// Returns any other failure to write, such as a full disk
