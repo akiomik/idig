@@ -63,7 +63,16 @@ fn finder_backup_root() -> Option<PathBuf> {
 fn ensure_outside(path: &Path, protected_root: &Path) -> Result<()> {
     let resolved = resolve_path(path);
     let protected = resolve_path(protected_root);
-    if starts_with_ignoring_case(&resolved, &protected) {
+    let same_directory = lies_inside_by_identity(&resolved, &protected).with_context(|| {
+        format!(
+            "Failed to check whether {} is inside Finder's backup directory ({}). If macOS \
+             denied access to Finder's directory, grant Full Disk Access to your terminal \
+             application.",
+            resolved.display(),
+            protected.display()
+        )
+    })?;
+    if same_directory || starts_with_ignoring_case(&resolved, &protected) {
         return Err(anyhow::anyhow!(
             "Refusing to write into Finder's backup directory ({}). \
              Choose another output directory so Finder's backups stay untouched.",
@@ -90,6 +99,34 @@ fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
     })
 }
 
+/// Whether the resolved `path` is the resolved `protected` or lies inside it,
+/// comparing the directories that exist by identity
+///
+/// A directory can have more than one name: on macOS, `/Users` is also
+/// `/System/Volumes/Data/Users`, and `canonicalize` keeps the name it is
+/// given. Where `protected` does not exist yet, `path` would create it if it
+/// names the same names, in any case, below the same directory.
+fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
+    match std_fs::metadata(protected) {
+        Ok(metadata) => lies_inside(path, identity(&metadata), true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some((existing, names)), Some((protected_existing, protected_names))) =
+                (resolve_existing(path), resolve_existing(protected))
+            else {
+                return Ok(false);
+            };
+            let same = identity(&std_fs::metadata(&existing)?)
+                == identity(&std_fs::metadata(&protected_existing)?);
+            Ok(same
+                && starts_with_ignoring_case(
+                    &names.iter().collect::<PathBuf>(),
+                    &protected_names.iter().collect::<PathBuf>(),
+                ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Makes `path` absolute and resolves it as macOS will once the directories
 /// that do not exist yet are created, so that different spellings of the
 /// same directory compare equal
@@ -97,7 +134,9 @@ fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
 /// macOS resolves the part that exists, through links. A name that does not
 /// exist yet will be created as a directory, so `..` after it leads back to
 /// the directory before it. From there, the rest is resolved again, since it
-/// may lead through links again.
+/// may lead through links again. A link that leads nowhere exists, so `..`
+/// after it is kept, and creating the directory fails as macOS fails to
+/// resolve it.
 fn resolve_path(path: &Path) -> PathBuf {
     let mut unresolved = if path.is_absolute() {
         path.to_path_buf()
@@ -111,10 +150,15 @@ fn resolve_path(path: &Path) -> PathBuf {
         // `missing` starts with a name that does not exist, so the first `..`
         // after a name cancels that name, unless the existing part is no
         // directory. Only the first: after it, the rest may exist.
+        let absent = missing.first().is_none_or(|first| {
+            std_fs::symlink_metadata(resolved.join(first))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
         let mut rest = Vec::with_capacity(missing.len());
         let mut leading_back = false;
         for component in missing {
-            if !leading_back
+            if absent
+                && !leading_back
                 && component == Component::ParentDir
                 && matches!(rest.last(), Some(Component::Normal(_)))
             {
@@ -1151,6 +1195,65 @@ mod tests {
         Ok(())
     }
 
+    /// A directory can have more than one name: through the firmlink
+    /// `/System/Volumes/Data/private`, the temporary directory has another.
+    /// Finder's directory under another name is refused before anything is
+    /// created, whether it exists or not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ensure_outside_refuses_finder_directory_under_another_name() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let root = temp.path().canonicalize()?;
+        let data = Path::new("/System/Volumes/Data").join(root.strip_prefix("/")?);
+        create_dir_all(root.join("MobileSync/Backup"))?;
+        create_dir_all(root.join("Other"))?;
+        let protected = root.join("MobileSync/Backup");
+        let absent = root.join("Other/Backup");
+
+        assert!(metadata(&data)?.is_dir());
+        assert!(ensure_outside(&data.join("MobileSync/Backup"), &protected).is_err());
+        assert!(ensure_outside(&data.join("MobileSync/Backup/new"), &protected).is_err());
+        assert!(ensure_outside(&data.join("Other/backup/new"), &absent).is_err());
+        assert!(ensure_outside(&data.join("MobileSync"), &protected).is_ok());
+        assert!(ensure_outside(&data.join("Other/Backups"), &absent).is_ok());
+        Ok(())
+    }
+
+    /// Where Finder's directory cannot be checked, as without Full Disk
+    /// Access, the backup stops before anything is created
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_outside_refuses_when_finder_directory_cannot_be_checked() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let mobile_sync = temp.path().join("MobileSync");
+        create_dir_all(mobile_sync.join("Backup"))?;
+        set_permissions(&mobile_sync, Permissions::from_mode(0o000))?;
+
+        let result = ensure_outside(
+            &temp.path().join("idig-backups"),
+            &mobile_sync.join("Backup"),
+        );
+        set_permissions(&mobile_sync, Permissions::from_mode(0o700))?;
+
+        assert!(result.is_err_and(|error| format!("{error:#}").contains("Full Disk Access")));
+        Ok(())
+    }
+
+    /// A link that leads nowhere exists, so `..` after it does not cancel it:
+    /// macOS fails to resolve the path rather than leading elsewhere
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_path_keeps_parent_directories_after_dangling_links() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let root = temp.path().canonicalize()?;
+        symlink("storage/current", temp.path().join("current"))?;
+
+        let path = temp.path().join("current/../backups");
+
+        assert_eq!(resolve_path(&path), root.join("current/../backups"));
+        Ok(())
+    }
+
     /// Where Finder's directory does not exist yet, a name that differs from
     /// it only in case is refused, since a case-insensitive volume would
     /// create it as Finder's directory
@@ -2023,7 +2126,10 @@ mod tests {
     #[tokio::test]
     async fn test_a_refused_change_fails_the_backup() -> anyhow::Result<()> {
         let ws = workspace()?;
-        write(ws.device_dir.join("file"), "data")?;
+        create_dir_all(ws.device_dir.join("src"))?;
+        write(ws.device_dir.join("src/inner"), "data")?;
+        create_dir_all(ws.device_dir.join("dst"))?;
+        symlink(&ws.output, ws.device_dir.join("dst/inner"))?;
         let mut success = Dictionary::new();
         success.insert("ErrorCode".to_owned(), 0.into());
         let delegate = ProgressDelegate::new(|_| {}, &ws.device_dir, None)?;
@@ -2034,15 +2140,19 @@ mod tests {
             .await?;
         let before = check_response(Some(&success), delegate.refusal());
         let refused = delegate.create_dir_all(&ws.output.join("elsewhere")).await;
-        let copied = copying
-            .copy(&ws.device_dir.join("file"), &ws.output.join("copy"))
-            .await;
+        let refused_later = delegate.create_dir_all(&ws.output.join("later")).await;
         delegate
             .create_dir_all(&ws.device_dir.join("Later"))
             .await?;
+        // The destination itself may be changed; only the link it holds is
+        // refused, part way through the copy.
+        let copied = copying
+            .copy(&ws.device_dir.join("src"), &ws.device_dir.join("dst"))
+            .await;
 
         assert!(before.is_ok());
         assert!(refused.is_err());
+        assert!(refused_later.is_err());
         assert!(copied.is_err());
         for refusal in [delegate.refusal(), copying.refusal()] {
             let result = check_response(Some(&success), refusal);
@@ -2051,6 +2161,7 @@ mod tests {
                 "{refusal:?}"
             );
         }
+        // The first refusal is kept.
         assert!(
             delegate
                 .refusal()
@@ -2059,7 +2170,7 @@ mod tests {
         assert!(
             copying
                 .refusal()
-                .is_some_and(|refusal| refusal.contains("copy"))
+                .is_some_and(|refusal| refusal.contains("dst/inner"))
         );
         Ok(())
     }
