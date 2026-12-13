@@ -366,6 +366,10 @@ async fn copy_tree(src: &Path, dst: &Path, protected_root: Option<&Path>) -> io:
                 pending.push((entry.path(), to.join(entry.file_name())));
             }
         } else if file_type.is_file() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`from` is a regular file, checked above. `to` may be a link that the device's directory holds, which #124 refuses (#112). The copy writes into an existing file, so through a hard link (#134)"
+            )]
             fs::copy(&from, &to).await?;
         }
     }

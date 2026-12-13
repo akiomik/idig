@@ -456,6 +456,10 @@ impl FileIdentity {
     /// Returns the error from reading the attributes if something is at
     /// `path` but can be neither checked nor opened
     fn of(path: &Path) -> io::Result<Option<Self>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
+        )]
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

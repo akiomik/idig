@@ -140,6 +140,10 @@ impl BackupFileSource for EncryptedBackup {
         let source = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
         // Without following a link that replaced the file after the check
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`O_NOFOLLOW` refuses a link that replaced the file after the check"
+        )]
         let input = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -150,6 +154,10 @@ impl BackupFileSource for EncryptedBackup {
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
         // Only the current user can read decrypted data, as with the
         // decrypted Manifest.db, also while it is being written.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`create_new` refuses whatever is at the path, a link included"
+        )]
         let output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -255,6 +263,10 @@ impl Registry {
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`create_new` refuses whatever is at the path, a link included"
+        )]
         let file = options.open(path)?;
         state.paths.push(path.to_path_buf());
         drop(state);
