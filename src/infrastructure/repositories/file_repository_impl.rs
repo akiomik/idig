@@ -11,6 +11,7 @@ use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
 use crate::infrastructure::database::{
     DatabaseConnection,
+    connection::explain_read_error,
     entities::files::{Column, Entity, Model},
 };
 
@@ -95,6 +96,15 @@ impl FileRepositoryImpl {
 impl FileRepository for FileRepositoryImpl {
     #[inline]
     async fn search(&self, query: FileQuery) -> Result<FileListing> {
+        // A crafted backup can make the query run until it is stopped (#157).
+        self.db.within_limit(self.read_files(query)).await
+    }
+}
+
+impl FileRepositoryImpl {
+    /// Reads the files that `query` matches, in the order of their domains
+    /// and paths
+    async fn read_files(&self, query: FileQuery) -> Result<FileListing> {
         let mut db_query = Entity::find();
 
         // Apply query conditions
@@ -119,7 +129,8 @@ impl FileRepository for FileRepositoryImpl {
         let mut rows = pin!(connection.stream(statement).await?);
         let mut listing = FileListing::default();
         while let Some(row) = rows.next().await {
-            let row = row?;
+            // SQLite interrupts a query that runs too long (#157).
+            let row = row.map_err(explain_read_error)?;
             match Model::from_query_result(&row, "") {
                 Ok(model) => {
                     let (file_id, relative_path) =
@@ -158,6 +169,7 @@ mod tests {
     use crate::infrastructure::database::entities::files::ActiveModel;
     use anyhow::Context as _;
     use sea_orm::{ActiveModelTrait as _, Database, Set};
+    use std::time::Duration;
 
     async fn setup_test_db() -> Result<DatabaseConnection> {
         // Use in-memory SQLite database for testing
@@ -579,6 +591,140 @@ mod tests {
         assert_eq!(results[3].domain().value(), "com.example.app");
         assert_eq!(results[3].relative_path().value(), "Documents/file2.txt");
 
+        Ok(())
+    }
+
+    /// Searches the database file that `sql` sets up, opened as a backup's
+    /// Manifest.db is, with reading given up after `limit` of processor time
+    ///
+    /// Other tests run at the same time and count towards idig's processor
+    /// time, so a search that is to succeed needs a limit far above what it
+    /// takes.
+    async fn search_file(sql: &str, limit: Duration) -> Result<Result<FileListing, String>> {
+        use sea_orm::sqlx::sqlite::SqliteConnectOptions;
+        use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+        use tokio::time::timeout;
+        let dir = assert_fs::TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        let mut writer = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await?;
+        writer.execute(raw_sql(sql)).await?;
+        writer.close().await?;
+        let db = DatabaseConnection::open_within(&path, limit).await?;
+        let repo = FileRepositoryImpl::new(db);
+        // Only a safety net, so that a failing test ends before cargo-mutants
+        // gives up on it: the search itself gives up after `limit`.
+        let search = timeout(
+            Duration::from_secs(10),
+            repo.search(FileQuery::domain_contains("Home")),
+        );
+        Ok(search.await?.map_err(|error| format!("{error:#}")))
+    }
+
+    /// SQL that sets up `Files` with `count` files, whose `relativePath`
+    /// `SQLite` computes with `path` each time it reads one
+    ///
+    /// `SQLite` computes such a column when it inserts a row too, so the
+    /// column is put in the schema after the rows are inserted, as a crafted
+    /// backup can have it.
+    fn files_with_path(count: u32, path: &str) -> String {
+        let path = path.replace('\'', "''");
+        format!(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, flags INTEGER, file BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT INTO Files SELECT printf('%040d', i), 'HomeDomain', 1, x'' FROM n;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = 'CREATE TABLE Files (fileID TEXT PRIMARY KEY, \
+             domain TEXT, relativePath TEXT GENERATED ALWAYS AS ({path}) VIRTUAL, \
+             flags INTEGER, file BLOB)' WHERE name = 'Files';"
+        )
+    }
+
+    /// What the search reports when it gives up
+    const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor \
+                            time than a backup needs. A crafted backup can make it run until \
+                            it is stopped.";
+
+    /// A search that a crafted backup makes run until it is stopped gives up,
+    /// whether the query never ends, each row takes long, or `SQLite` spends
+    /// long in a single call (#157)
+    #[tokio::test]
+    async fn test_search_gives_up_on_a_query_that_runs_too_long() -> Result<()> {
+        let second = Duration::from_secs(1);
+        let endless = search_file(
+            "CREATE VIEW Files AS \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+             SELECT printf('%040d', i) AS fileID, 'HomeDomain' AS domain, \
+             'notes.txt' AS relativePath, 1 AS flags, x'' AS file FROM n",
+            second,
+        )
+        .await?;
+        // Each row computes its path with a call of `instr` that compares
+        // about 4 * 10^8 bytes, which takes about a hundredth of a second. The
+        // rows together take far longer than the limit, in few instructions.
+        // The values depend on the row, so that SQLite computes them for
+        // each, and are short, so that sorting them is quick.
+        let slow = search_file(
+            &files_with_path(
+                10_000,
+                "instr(printf('%.*c', 40000, substr(fileID, 40, 1)), \
+                 printf('%.*c', 20000, substr(fileID, 40, 1)) || 'b')",
+            ),
+            second,
+        )
+        .await?;
+        // A single row, so that SQLite runs too few instructions to check the
+        // limit itself. Its path is a single call of `instr` that compares
+        // about 10^13 bytes, which takes minutes. So only the check while
+        // waiting can end this search before the safety net, wherever SQLite
+        // is when the limit passes.
+        let single = search_file(
+            &files_with_path(
+                1,
+                "instr(printf('%.*c', 6000000, 'a'), printf('%.*c', 3000000, 'a') || 'b')",
+            ),
+            second,
+        )
+        .await?;
+
+        for result in [endless, slow, single] {
+            assert_eq!(result.err().as_deref(), Some(TOO_LONG));
+        }
+        Ok(())
+    }
+
+    /// Other errors from the query are reported as they are, and a backup
+    /// opened with a time limit is read as before (#157)
+    ///
+    /// `SQLite` checks the limit only every thousand instructions, so the
+    /// backup has enough files for it to be checked.
+    #[tokio::test]
+    async fn test_search_reports_other_errors_and_reads_within_the_limit() -> Result<()> {
+        let minute = Duration::from_secs(60);
+        let missing = search_file("CREATE TABLE Other (id INTEGER)", minute).await?;
+        let ordinary = search_file(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+             INSERT INTO Files SELECT printf('%040x', i), 'HomeDomain', 'notes' || i, 1, x''
+             FROM n;",
+            minute,
+        )
+        .await?;
+
+        let missing = missing.err();
+        assert!(
+            missing
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table: Files")),
+            "{missing:?}"
+        );
+        let ordinary = ordinary.map_err(anyhow::Error::msg)?;
+        assert_eq!(ordinary.files.len(), 10000, "{:?}", ordinary.failures);
         Ok(())
     }
 }
