@@ -158,21 +158,43 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 
 /// Moves the finished temporary file `partial` to `destination`
 ///
-/// `rename` replaces a symbolic link or hard link at `destination` instead of
-/// following it. If `destination` is a regular file, the new file gets at
-/// most its permissions: an earlier copy that its owner made private stays
-/// private, as it did when files were written in place. If the attributes of
-/// `destination` cannot be read, for example because an access control list
-/// denies it, the new file keeps its own permissions.
+/// The writer created `partial` as a regular file, so anything else there
+/// was swapped in, and is refused. `rename` replaces a symbolic link or hard
+/// link at `destination` instead of following it. If `destination` is a
+/// regular file, the new file gets at most its permissions: an earlier copy
+/// that its owner made private stays private, as it did when files were
+/// written in place.
+///
+/// This is best effort, like the collision checks of `device pull`. If the
+/// attributes of `destination` cannot be read, for example because an access
+/// control list denies it, the new file keeps its own permissions. If those
+/// of `partial` cannot be read by its path, they are read through a
+/// descriptor, but only where they may need narrowing.
 ///
 /// # Errors
-/// Returns an error if the permissions of `partial` cannot be narrowed (see
-/// [`narrow_permissions`]), or if it cannot be moved
+/// Returns an error if `partial` is not a regular file, if its permissions
+/// need narrowing and that fails (see [`narrow_permissions`]), or if it
+/// cannot be moved
 pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
+    let new = fs::symlink_metadata(partial).ok();
+    if let Some(new) = &new {
+        anyhow::ensure!(
+            new.is_file(),
+            "{} is no longer a regular file",
+            partial.display()
+        );
+    }
     if let Ok(earlier) = fs::symlink_metadata(destination)
         && earlier.is_file()
     {
-        narrow_permissions(partial, earlier.permissions().mode())?;
+        let allowed = earlier.permissions().mode();
+        let fits = new.is_some_and(|new| {
+            let mode = new.permissions().mode() & 0o7777;
+            mode & allowed == mode
+        });
+        if !fits {
+            narrow_permissions(partial, allowed)?;
+        }
     }
     fs::rename(partial, destination)
         .with_context(|| format!("Failed to move {} into place", destination.display()))
@@ -180,10 +202,12 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
 
 /// Removes the permission bits of `partial` that `allowed` does not have
 ///
-/// The mode is read and set through one descriptor, opened without following
-/// a link. Where another account can write to the output directory, it may
-/// swap `partial` between the steps, but whatever is there then only loses
-/// bits, and a link is refused (#183).
+/// The mode is read again and set through one descriptor, opened without
+/// following a link. Where another account can write to the output
+/// directory, it may swap `partial` between the steps, but whatever is there
+/// then only loses bits, and a link is refused (#183). It is called only when
+/// the mode needs narrowing, so a file that its owner cannot open, as with a
+/// umask that leaves the owner no access, is still moved when it needs none.
 ///
 /// # Errors
 /// Returns an error if `partial` is a link or not a regular file, or if it
@@ -970,6 +994,76 @@ mod tests {
         let unopenable = new_file("partial-6", 0o044)?;
         assert!(move_into_place(&unopenable, &private_again).is_err());
         assert_eq!(fs::read_to_string(&private_again)?, "private-again");
+
+        // But one that needs no narrowing is not opened, so it is moved even
+        // if it cannot be opened, as with a umask that leaves its owner no
+        // access.
+        let private_too = new_file("private-too", 0o600)?;
+        move_into_place(&new_file("partial-7", 0o000)?, &private_too)?;
+        assert_eq!(mode(&private_too)?, 0o000);
+        Ok(())
+    }
+
+    /// The temporary file was created as a regular file, so anything else at
+    /// its path was swapped in, and is not moved into place, even where
+    /// nothing is replaced
+    #[cfg(unix)]
+    #[test]
+    fn test_move_into_place_refuses_anything_but_a_regular_file() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        let output = TempDir::new()?;
+        let yours = output.path().join("yours");
+        fs::write(&yours, "yours")?;
+        let link = output.path().join("link");
+        symlink(&yours, &link)?;
+        let pipe = output.path().join("pipe");
+        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
+
+        for partial in [&link, &pipe] {
+            let destination = output.path().join("destination");
+
+            let result = move_into_place(partial, &destination);
+
+            assert!(result.is_err(), "{} was moved", partial.display());
+            assert!(fs::symlink_metadata(&destination).is_err());
+            assert!(fs::symlink_metadata(partial).is_ok());
+        }
+        Ok(())
+    }
+
+    /// A new file whose attributes cannot be read by its path, for example
+    /// because an access control list denies it, is still narrowed, through a
+    /// descriptor
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_move_into_place_narrows_a_file_whose_attributes_are_denied() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let output = TempDir::new()?;
+        let destination = output.path().join("destination");
+        fs::write(&destination, "earlier")?;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+        let partial = output.path().join("partial");
+        fs::write(&partial, "new")?;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr"])
+            .arg(&partial)
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
+
+        let result = move_into_place(&partial, &destination);
+        let allowed = Command::new("chmod").arg("-N").arg(&destination).status()?;
+        anyhow::ensure!(allowed.success(), "chmod failed");
+
+        result?;
+        assert_eq!(fs::read_to_string(&destination)?, "new");
+        assert_eq!(
+            fs::metadata(&destination)?.permissions().mode() & 0o777,
+            0o600
+        );
         Ok(())
     }
 
