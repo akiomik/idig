@@ -446,8 +446,7 @@ mod tests {
     async fn test_open_refuses_what_finder_does_not_store_beside_the_database() -> anyhow::Result<()>
     {
         use std::os::unix::fs::symlink;
-        use std::time::Duration;
-        use tokio::time::timeout;
+        use tokio::runtime::Builder;
         let elsewhere = TempDir::new()?;
         let elsewhere_file = elsewhere.child("file");
         elsewhere_file.write_str("data")?;
@@ -466,13 +465,17 @@ mod tests {
                 symlink(elsewhere_file.path(), &beside)?;
             }
 
-            let result =
-                timeout(Duration::from_secs(10), DatabaseConnection::open(&database)).await?;
+            // Opening a pipe without a writer would block forever, and with
+            // it the runtime that runs the test.
+            let error = without_blocking(move || -> anyhow::Result<String> {
+                let runtime = Builder::new_current_thread().enable_all().build()?;
+                Ok(runtime
+                    .block_on(DatabaseConnection::open(&database))
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default())
+            })??;
 
-            let error = result
-                .err()
-                .map(|error| error.to_string())
-                .unwrap_or_default();
             let expected = if pipe {
                 "is not a regular file"
             } else {
