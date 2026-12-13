@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
 use super::sync_lock::SyncLock;
+use crate::application::stored_files::open_backup_file;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 
 /// Minimum interval between progress callbacks
@@ -326,7 +327,9 @@ fn finalize_backup(
 /// interrupted backup leaves another state behind.
 fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
     let status_path = backup_dir.join("Status.plist");
-    let status = Value::from_file(&status_path)
+    let file = open_backup_file(&status_path)?
+        .with_context(|| format!("{} does not exist", status_path.display()))?;
+    let status = Value::from_reader(io::BufReader::new(file))
         .with_context(|| format!("Failed to read {}", status_path.display()))?;
     match status
         .as_dictionary()
@@ -735,6 +738,24 @@ mod tests {
         write_status(temp.path(), "finished")?;
 
         assert!(ensure_snapshot_finished(temp.path()).is_ok());
+        Ok(())
+    }
+
+    /// A link at `Status.plist` is refused, not followed (#145)
+    #[test]
+    fn test_ensure_snapshot_finished_refuses_links() -> anyhow::Result<()> {
+        use std::fs::rename;
+        let temp = assert_fs::TempDir::new()?;
+        write_status(temp.path(), "finished")?;
+        let elsewhere = temp.path().join("elsewhere.plist");
+        rename(temp.path().join("Status.plist"), &elsewhere)?;
+        symlink(&elsewhere, temp.path().join("Status.plist"))?;
+
+        let message = ensure_snapshot_finished(temp.path())
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
 

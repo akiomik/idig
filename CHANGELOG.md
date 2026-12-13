@@ -57,6 +57,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   store there. A crafted backup could otherwise have another of your files,
   such as a private key, copied into the output
   ([#144](https://github.com/akiomik/idig/pull/144)).
+- `search`, `extract` and `list` refuse a symbolic link at a backup's
+  `Manifest.db`, `Manifest.plist` or `Info.plist`, and anything else that is
+  not a regular file, instead of reading what it leads to. A crafted backup
+  could otherwise have another backup's file list or keys read instead. So
+  does `device backup` for the `Status.plist` it checks
+  ([#153](https://github.com/akiomik/idig/pull/153)).
 
 ## [0.3.0] - 2026-12-13
 

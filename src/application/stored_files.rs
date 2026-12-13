@@ -1,16 +1,18 @@
-//! Finding a file's data in a backup without following links in it
+//! Reading a backup without following links in it
 //!
 //! A backup stores the data of each file at `XX/fileID`, where `XX` is the
 //! first two characters of the file ID. Finder stores a regular file there,
 //! in a real directory. A crafted backup could store a symbolic link to
 //! another of your files instead, or make `XX` a link, to have that file
-//! copied into the output (#136). Both are refused. The backup directory
-//! itself may be a link, for example to an external drive. Links at the
-//! backup's own files, such as `Manifest.db`, are not checked here (#145).
+//! copied into the output (#136). Both are refused. So is a link at one of
+//! the backup's own files, such as `Manifest.db`, which would have another
+//! backup's file list or keys read instead (#145). The backup directory
+//! itself may be a link, for example to an external drive.
 
 use anyhow::{Context as _, Result, bail};
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::domain::value_objects::FileId;
@@ -36,6 +38,48 @@ pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
         bail!("{} is not a regular file", path.display());
     }
     Ok(Some(path))
+}
+
+/// How `open_backup_file` opens a file: without following a link at it, and
+/// without waiting for a writer to open a pipe
+const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+/// Opens the backup's file at `path` for reading, such as its `Manifest.db`,
+/// or returns `None` if nothing is there
+///
+/// Finder stores only regular files in a backup, so a symbolic link at
+/// `path` is refused rather than followed, and so is anything else. The
+/// directories leading to `path` may be links. The file is checked through
+/// the opened descriptor, which works even where reading its attributes by
+/// its path is denied.
+///
+/// # Errors
+/// Returns an error if a symbolic link or something other than a regular
+/// file is at `path`, or if it cannot be opened
+pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // `O_NOFOLLOW` refuses a link with `ELOOP`.
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => bail!(
+            "{} is a symbolic link, which a backup made by Finder never holds",
+            path.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let file_metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to check {}", path.display()))?;
+    if !file_metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok(Some(file))
 }
 
 /// Returns whether something that is not a symbolic link is at `path`, to
@@ -91,11 +135,26 @@ fn metadata(path: &Path) -> Result<Option<Metadata>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use std::io::Read as _;
     use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Runs `check` on another thread and returns its result, or fails if it
+    /// takes more than a few seconds, as opening a pipe without a writer
+    /// would: a test then fails rather than hangs
+    pub fn without_blocking<T: Send + 'static>(
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(check()));
+        Ok(receiver.recv_timeout(Duration::from_secs(10))?)
+    }
 
     const ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
@@ -103,7 +162,7 @@ mod tests {
         stored_file(backup_dir, &FileId::new(ID)?)
     }
 
-    fn error_of(result: Result<Option<PathBuf>>) -> String {
+    fn error_of<T>(result: Result<T>) -> String {
         result
             .err()
             .map(|error| format!("{error:#}"))
@@ -208,6 +267,109 @@ mod tests {
 
         assert_eq!(without_dir, None);
         assert_eq!(without_file, None);
+        Ok(())
+    }
+
+    /// Reads the backup's file that `open_backup_file` opens at `path`
+    fn read_backup(path: &Path) -> Result<Option<String>> {
+        let Some(mut file) = open_backup_file(path)? else {
+            return Ok(None);
+        };
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        Ok(Some(contents))
+    }
+
+    /// A backup's own files, such as `Manifest.db`, are read where Finder
+    /// stores them, also through a link to the backup itself
+    #[test]
+    fn test_opens_a_backup_file() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup.child("Manifest.plist").write_str("plist")?;
+        let link = temp.child("link");
+        symlink(backup.path(), link.path())?;
+
+        let through_link = read_backup(&link.path().join("Manifest.plist"))?;
+        assert_eq!(
+            read_backup(&backup.path().join("Manifest.plist"))?,
+            Some("plist".to_owned())
+        );
+        assert_eq!(through_link, Some("plist".to_owned()));
+        assert_eq!(read_backup(&backup.path().join("Manifest.db"))?, None);
+        Ok(())
+    }
+
+    /// A crafted backup could store a link to another of your files at one
+    /// of its own files. It is refused, whether or not it leads anywhere
+    /// (#145).
+    #[test]
+    fn test_refuses_a_link_at_a_backup_file() -> Result<()> {
+        let temp = TempDir::new()?;
+        temp.child("elsewhere.db").write_str("private")?;
+        let backup = temp.child("backup");
+        backup.create_dir_all()?;
+        symlink(
+            temp.path().join("elsewhere.db"),
+            backup.path().join("Manifest.db"),
+        )?;
+        symlink(
+            temp.path().join("missing.plist"),
+            backup.path().join("Manifest.plist"),
+        )?;
+
+        for name in ["Manifest.db", "Manifest.plist"] {
+            let message = error_of(open_backup_file(&backup.path().join(name)));
+            assert!(message.contains("is a symbolic link"), "{name}: {message}");
+        }
+        Ok(())
+    }
+
+    /// Anything else that Finder does not store is refused too, and opening
+    /// a pipe does not wait for a writer
+    #[test]
+    fn test_refuses_a_backup_file_that_is_not_a_regular_file() -> Result<()> {
+        use std::process::Command;
+        let backup = TempDir::new()?;
+        backup.child("Manifest.db").create_dir_all()?;
+        let pipe = backup.path().join("Manifest.plist");
+        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
+
+        let dir = backup.path().to_path_buf();
+        let messages = without_blocking(move || {
+            ["Manifest.db", "Manifest.plist"]
+                .map(|name| error_of(open_backup_file(&dir.join(name))))
+        })?;
+
+        for message in messages {
+            assert!(message.contains("is not a regular file"), "{message}");
+        }
+        Ok(())
+    }
+
+    /// A backup's file whose attributes cannot be read by its path, for
+    /// example because of an inherited access control list, is still read
+    /// through its descriptor
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_opens_a_backup_file_whose_attributes_are_denied() -> Result<()> {
+        use std::process::Command;
+        let backup = TempDir::new()?;
+        let file = backup.child("Manifest.db");
+        file.write_str("database")?;
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny readattr"])
+            .arg(file.path())
+            .status()?;
+        assert!(denied.success());
+        let denied_check = fs::symlink_metadata(file.path());
+
+        let read = read_backup(file.path());
+        let allowed = Command::new("chmod").arg("-N").arg(file.path()).status()?;
+        assert!(allowed.success());
+
+        assert!(denied_check.is_err());
+        assert_eq!(read?, Some("database".to_owned()));
         Ok(())
     }
 

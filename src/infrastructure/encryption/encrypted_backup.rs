@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::cipher::{check_lengths, decrypt};
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
-use crate::application::stored_files::stored_file;
+use crate::application::stored_files::{open_backup_file, stored_file};
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
 
@@ -55,12 +55,14 @@ impl EncryptedBackup {
     /// This takes a few seconds, as intended by the backup's key derivation.
     ///
     /// # Errors
-    /// Returns an error if Manifest.plist cannot be read or lacks the keys, or
-    /// the password is wrong
+    /// Returns an error if Manifest.plist is missing, a symbolic link, cannot
+    /// be read or lacks the keys, or the password is wrong
     #[inline]
     pub fn unlock(backup_dir: &Path, password: &SecretString) -> Result<Self> {
         let manifest_path = backup_dir.join("Manifest.plist");
-        let manifest = Value::from_file(&manifest_path)
+        let file = open_backup_file(&manifest_path)?
+            .with_context(|| format!("{} does not exist", manifest_path.display()))?;
+        let manifest = Value::from_reader(BufReader::new(file))
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
         let manifest = manifest
             .as_dictionary()
@@ -89,7 +91,8 @@ impl EncryptedBackup {
     /// user can read, and that is deleted when the result is dropped
     ///
     /// # Errors
-    /// Returns an error if the key does not unwrap, or reading or writing fails
+    /// Returns an error if the key does not unwrap, Manifest.db is missing or
+    /// a symbolic link, or reading or writing fails
     #[inline]
     pub fn decrypt_manifest(&self) -> Result<DecryptedManifest> {
         let key = self
@@ -97,8 +100,8 @@ impl EncryptedBackup {
             .unwrap_class_prefixed_key(&self.manifest_key)
             .context("Failed to unwrap the key of Manifest.db")?;
         let source = self.backup_dir.join("Manifest.db");
-        let input =
-            File::open(&source).with_context(|| format!("Failed to open {}", source.display()))?;
+        let input = open_backup_file(&source)?
+            .with_context(|| format!("{} does not exist", source.display()))?;
         let len = input.metadata()?.len();
 
         let (manifest, output) = DecryptedManifest::create()?;
@@ -425,6 +428,32 @@ mod tests {
                 assert!(message.contains("symbolic link"), "{message}");
             }
             assert!(!destination.exists());
+        }
+        Ok(())
+    }
+
+    /// A crafted backup could store links at `Manifest.plist` and
+    /// `Manifest.db`, for example to another backup's. They are refused, not
+    /// read (#145).
+    #[cfg(unix)]
+    #[test]
+    fn test_refuses_links_at_the_backups_own_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        for name in ["Manifest.plist", "Manifest.db"] {
+            let temp = assert_fs::TempDir::new()?;
+            let backup_dir = temp.path().join("backup");
+            fs::create_dir_all(&backup_dir)?;
+            write_backup(&backup_dir, &[0; 1024], id, b"secret contents")?;
+            let elsewhere = temp.path().join("elsewhere");
+            fs::rename(backup_dir.join(name), &elsewhere)?;
+            symlink(&elsewhere, backup_dir.join(name))?;
+
+            let result = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))
+                .and_then(|backup| backup.decrypt_manifest());
+
+            let message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(message.contains("is a symbolic link"), "{name}: {message}");
         }
         Ok(())
     }
