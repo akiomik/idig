@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+# Jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
 jobs:
 
   test:
@@ -14,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Run tests
@@ -95,6 +101,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
         with:
@@ -110,6 +118,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
         with:
@@ -123,12 +133,37 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --document-private-items --all-features --workspace
+
+  # Lints the workflows for mistakes such as broad token permissions,
+  # credentials left in a checkout, or untrusted input expanded into a
+  # script. With the token it also checks the actions used against known
+  # vulnerabilities.
+  zizmor:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install zizmor
+        uses: taiki-e/install-action@v2.90.12
+        with:
+          tool: zizmor@1.33.1
+      # By default, zizmor skips files that a .gitignore excludes, and warns
+      # about a file it cannot parse but still passes.
+      - name: Lint the workflows
+        run: zizmor --format github --collect=all --strict-collection .github/workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   coverage:
     name: Code Coverage
@@ -138,6 +173,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Install cargo-llvm-cov
