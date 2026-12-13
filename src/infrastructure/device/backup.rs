@@ -184,37 +184,41 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Resolves `path` as [`resolve_path`] does, also following links that lead
-/// nowhere yet
+/// Resolves `path`, also following links that lead nowhere yet
 ///
 /// Finder's backup directory may be such a link, as after its backups were
 /// moved to a volume that is not mounted. Creating the directory it leads to
-/// would make it lead there.
+/// would make it lead there. Unlike [`resolve_path`], `..` after a name that
+/// does not exist is kept: macOS resolves the link only once that name
+/// exists, and idig creates only resolved paths, so never such a name.
 ///
 /// # Errors
 /// Returns an error if `path` cannot be resolved, or if resolving it follows
-/// more than [`MAX_LINKS`] links
+/// more than [`MAX_LINKS`] links that lead nowhere
 fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
-    let mut resolved = resolve_path(path)?;
-    for _ in 0..MAX_LINKS {
-        let Some((existing, missing)) = resolve_existing(&resolved)? else {
-            return Ok(resolved);
+    let mut unresolved = absolute(path)?;
+    for _ in 0..=MAX_LINKS {
+        let Some((existing, missing)) = resolve_existing(&unresolved)? else {
+            return Ok(unresolved);
         };
         // Only the first name that does not exist can be a link: the names
         // after it lie in a directory that does not exist.
-        let Some((Component::Normal(first), rest)) = missing.split_first() else {
-            return Ok(resolved);
+        let next = match missing.split_first() {
+            Some((Component::Normal(first), rest))
+                if std_fs::symlink_metadata(existing.join(first))
+                    .is_ok_and(|metadata| metadata.is_symlink()) =>
+            {
+                let target = std_fs::read_link(existing.join(first))?;
+                rest.iter()
+                    .fold(existing.join(target), |next, name| next.join(name))
+            }
+            _ => {
+                return Ok(missing
+                    .iter()
+                    .fold(existing, |resolved, name| resolved.join(name)));
+            }
         };
-        let link = existing.join(first);
-        if !std_fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_symlink()) {
-            return Ok(resolved);
-        }
-        let target = rest
-            .iter()
-            .fold(existing.join(std_fs::read_link(&link)?), |target, name| {
-                target.join(name)
-            });
-        resolved = resolve_path(&target)?;
+        unresolved = next;
     }
     Err(io::Error::other(format!(
         "Too many levels of symbolic links in {}",
@@ -408,7 +412,7 @@ impl DeviceBackup {
     where
         F: Fn(BackupProgressUpdate) + Send + Sync,
     {
-        prepare_backup_dir(backup_dir).await?;
+        prepare_backup_dir(backup_dir, finder_backup_root().as_deref()).await?;
         Self::transfer(provider, device, output_root, backup_dir, on_progress).await?;
         finalize_backup(
             backup_dir,
@@ -450,10 +454,6 @@ impl DeviceBackup {
     }
 }
 
-/// Creates `backup_dir` if needed and sets its permissions to owner-only (`0700`)
-///
-/// The backup holds the device's data, unencrypted unless the device encrypts
-/// its backups. Access control lists are left as they are.
 /// Returns the device's directory, `<output_root>/<udid>`
 ///
 /// The device reports its UDID itself. Every UDID is hex digits and dashes,
@@ -474,10 +474,56 @@ fn device_dir(output_root: &Path, udid: &str) -> Result<PathBuf> {
     Ok(output_root.join(udid))
 }
 
-async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
+/// Creates `backup_dir` if needed and sets its permissions to owner-only (`0700`)
+///
+/// The backup holds the device's data, unencrypted unless the device encrypts
+/// its backups. Access control lists are left as they are.
+///
+/// Before its permissions are changed, `backup_dir` is checked as the device's
+/// directory (see [`BackupArea::new`]). The check before anything is created
+/// compares the names that do not exist yet ignoring case only, but a volume
+/// may treat other names as equal, such as names in another Unicode
+/// normalization form. If this check refuses, the directories that were
+/// created, which are empty, are removed again.
+///
+/// # Errors
+/// Returns an error if `backup_dir` cannot be created or made owner-only, or
+/// if the device may not back up into it
+async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) -> Result<()> {
+    // The directories that do not exist yet, deepest first. Where another
+    // error stops the walk, creating them fails too.
+    #[expect(
+        clippy::needless_collect,
+        reason = "the walk must run before the directories are created, which a lazy iterator would run after"
+    )]
+    let created: Vec<&Path> = backup_dir
+        .ancestors()
+        .take_while(|ancestor| {
+            std_fs::symlink_metadata(ancestor).is_err_and(|error| is_absent(&error))
+        })
+        .collect();
     fs::create_dir_all(backup_dir)
         .await
         .with_context(|| format!("Failed to create {}", backup_dir.display()))?;
+    if let Err(error) = BackupArea::new(backup_dir, protected_root) {
+        let left: Vec<String> = created
+            .into_iter()
+            .filter_map(|dir| {
+                std_fs::remove_dir(dir).err().map(|remove_error| {
+                    format!(
+                        "; the directory {} that idig created could not be removed: \
+                         {remove_error}",
+                        dir.display()
+                    )
+                })
+            })
+            .collect();
+        anyhow::bail!(
+            "Refusing to back up into {}: {error}{}",
+            backup_dir.display(),
+            left.concat()
+        );
+    }
     #[cfg(unix)]
     fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
         .await
@@ -1377,6 +1423,49 @@ mod tests {
         Ok(())
     }
 
+    /// In a link's target, `..` after a name that does not exist is kept: macOS
+    /// resolves the link only once that name exists, which idig never
+    /// creates, as it creates only resolved paths
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_outside_keeps_parent_directories_in_finder_links() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let mobile_sync = temp.path().join("MobileSync");
+        create_dir_all(&mobile_sync)?;
+        create_dir_all(temp.path().join("external/Backups"))?;
+        let protected = mobile_sync.join("Backup");
+        symlink("../external/Old Mount/../Backups", &protected)?;
+
+        ensure_outside(&temp.path().join("external/Backups"), &protected)?;
+        Ok(())
+    }
+
+    /// macOS follows up to 32 links, so a chain of 32 that leads nowhere is
+    /// resolved, and one of 33 is refused. `link{n}` leads to `link{n + 1}`,
+    /// and `link33` to `missing`. The chain starts from the resolved temporary
+    /// directory, since macOS also counts a link on the way to it, such as
+    /// `/var`.
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_following_links_follows_up_to_32_links() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        let root = temp.path().canonicalize()?;
+        for index in 0..33 {
+            symlink(
+                format!("link{}", index + 1),
+                temp.path().join(format!("link{index}")),
+            )?;
+        }
+        symlink("missing", temp.path().join("link33"))?;
+
+        assert_eq!(
+            resolve_following_links(&root.join("link2"))?,
+            root.join("missing")
+        );
+        assert!(resolve_following_links(&root.join("link1")).is_err());
+        Ok(())
+    }
+
     /// Where a part of the way to Finder's directory is a file, as after a
     /// migration, Finder's directory cannot exist, which does not stop a
     /// backup elsewhere
@@ -1488,6 +1577,46 @@ mod tests {
         Ok(())
     }
 
+    /// Where the check before anything is created misses Finder's directory,
+    /// the area check refuses it once it is created, and the directories
+    /// that idig created, which are empty, are removed again
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_backup_dir_removes_what_it_created_when_refused() -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        create_dir_all(temp.path().join("MobileSync"))?;
+        let finder = temp.path().join("MobileSync/Backup");
+        symlink(temp.path().join("Moved/Backup"), &finder)?;
+        let device_dir = temp.path().join("Moved/Backup/00008140-001234567890801E");
+
+        let result = prepare_backup_dir(&device_dir, Some(&finder)).await;
+
+        assert!(result.is_err());
+        assert!(!temp.path().join("Moved").try_exists()?);
+        Ok(())
+    }
+
+    /// APFS treats names in another Unicode normalization form as equal,
+    /// which the check before anything is created does not
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_prepare_backup_dir_refuses_finder_directory_in_another_normalization()
+    -> anyhow::Result<()> {
+        let temp = assert_fs::TempDir::new()?;
+        create_dir_all(temp.path().join("MobileSync"))?;
+        let finder = temp.path().join("MobileSync/Backup");
+        symlink(temp.path().join("\u{e9}t\u{e9}/Backup"), &finder)?;
+        let device_dir = temp
+            .path()
+            .join("e\u{301}te\u{301}/Backup/00008140-001234567890801E");
+
+        let result = prepare_backup_dir(&device_dir, Some(&finder)).await;
+
+        assert!(result.is_err());
+        assert!(!temp.path().join("\u{e9}t\u{e9}").try_exists()?);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_prepare_backup_dir_is_owner_only() -> anyhow::Result<()> {
@@ -1497,8 +1626,8 @@ mod tests {
         create_dir_all(&existing)?;
         set_permissions(&existing, Permissions::from_mode(0o755))?;
 
-        prepare_backup_dir(&created).await?;
-        prepare_backup_dir(&existing).await?;
+        prepare_backup_dir(&created, None).await?;
+        prepare_backup_dir(&existing, None).await?;
 
         for dir in [&created, &existing] {
             let mode = metadata(dir)?.permissions().mode();
