@@ -130,6 +130,37 @@ fn test_list_warns_about_a_backup_it_cannot_read() -> Result<()> {
     Ok(())
 }
 
+/// A backup whose Info.plist makes `plist` panic is warned about like any
+/// other that cannot be read, without the panic's message, and the others are
+/// still listed (#174)
+#[test]
+fn test_list_warns_about_a_backup_that_plist_panics_on() -> Result<()> {
+    let root = TempDir::new()?;
+    root.child("00008140-001234567890801E")
+        .child("Info.plist")
+        .write_str("<plist><dict><key>Last Backup Date</key><date>9999-12-31T23:59:59-01:00</date></dict></plist>")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_idig"))
+        .arg("list")
+        .arg("--backups-root")
+        .arg(root.path())
+        .output()?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "No backups found.\n"
+    );
+    assert!(
+        stderr.starts_with("Warning: could not read the backup in "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("panics on"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    Ok(())
+}
+
 /// When the reader of stderr has gone, warnings are dropped and the command
 /// ends as it would have, rather than with a panic's 101 (#164)
 #[test]
