@@ -273,7 +273,7 @@ async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
-        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. It was checked against Finder's directory before, and its permissions are only narrowed"
+        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. Before this, it is checked against Finder's directory, but only when the home directory is known, until #124 confines the device's changes (#112). The mode is set to 0700, which removes all access for group and others, and may add write or search access for the owner"
     )]
     fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
         .await

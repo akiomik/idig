@@ -233,8 +233,6 @@ impl BackupFileSource for UnencryptedBackupFiles {
     }
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
-        // Opening the source follows a link at it, but `stored_file` has
-        // checked that the backup holds none there.
         let source_path = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
         copy_stored_file(&source_path, destination)

@@ -173,7 +173,7 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
         if earlier.is_file() && narrowed != mode {
             #[expect(
                 clippy::disallowed_methods,
-                reason = "`partial` is the file that this run created with `create_new`, and its permissions are only narrowed"
+                reason = "Only partly guarded. The writer created `partial` with `create_new`, and the mode is the one both files allow. But the path is used again here, so where another account can write to the output directory, a link or file swapped in at it gets that mode instead (#183)"
             )]
             fs::set_permissions(partial, fs::Permissions::from_mode(narrowed))
                 .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;

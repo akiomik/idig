@@ -142,7 +142,7 @@ impl BackupFileSource for EncryptedBackup {
         // Refuses a link or a named pipe that replaced the file after the
         // check, without waiting on the pipe (#180)
         let input = open_backup_file(&source)?
-            .with_context(|| format!("{} was removed while it was read", source.display()))?;
+            .with_context(|| format!("{} is no longer there", source.display()))?;
         let len = input.metadata()?.len();
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
