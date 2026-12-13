@@ -13,6 +13,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   password, or read it from `IDIG_BACKUP_PASSWORD`
   ([#116](https://github.com/akiomik/idig/pull/116)).
 
+### Fixed
+
+- `search` and `extract` open backups in folders whose path contains `?` or
+  `%`, instead of failing with a connection error
+  ([#121](https://github.com/akiomik/idig/pull/121)).
+
 ### Security
 
 - `extract` refuses paths from the backup's file list that contain `..`, which
