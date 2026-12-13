@@ -1,6 +1,8 @@
 //! Extract service for copying files from iPhone backups
 
-use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
+use super::output_dir::{
+    WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
+};
 use crate::SearchParams;
 use crate::domain::entities::File;
 use crate::domain::repositories::{BackupFileSource, FileRepository};
@@ -97,8 +99,9 @@ impl ExtractService {
             )
         })?;
 
+        let mut written = WrittenFiles::default();
         for file in files {
-            match Self::extract_single_file(&file, source, output_dir) {
+            match Self::extract_single_file(&file, source, output_dir, &mut written) {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -119,11 +122,18 @@ impl ExtractService {
 
     /// Extracts a single file
     ///
+    /// A destination that already holds another file from this run is an
+    /// error, and keeps that file (#138). On a volume that does not tell
+    /// apart names that differ only in case or in Unicode form, such names
+    /// lead to the same file. So does the same path in two domains, since
+    /// files are written at their path within their domain.
+    ///
     /// Returns Ok(true) if extracted, Ok(false) if skipped, Err if failed
     fn extract_single_file<S: BackupFileSource>(
         file: &File,
         source: &S,
         output_dir: &Path,
+        written: &mut WrittenFiles,
     ) -> Result<bool> {
         // Skip files the backup holds no data for. A directory or symbolic
         // link never has any (a link's target is in Manifest.db), so its data
@@ -140,11 +150,23 @@ impl ExtractService {
         if let Some(parent) = dest_path.parent() {
             create_dirs_below(output_dir, parent)?;
         }
+        if let Some(earlier) = written.written_to(&dest_path) {
+            anyhow::bail!(
+                "{} already holds {earlier} from this extraction; the paths are the same, \
+                 or differ only in case or in Unicode form, which this volume does not \
+                 distinguish",
+                dest_path.display()
+            );
+        }
         let partial = unused_partial_path(&dest_path)?;
         source
             .write_file(file, &partial)
             .and_then(|()| move_into_place(&partial, &dest_path))
             .map_err(|error| discard_partial(&partial, error))?;
+        written.record(
+            &dest_path,
+            &format!("{} in {}", file.relative_path(), file.domain()),
+        );
         Ok(true)
     }
 }
@@ -1001,5 +1023,101 @@ mod tests {
         // Test Clone
         let cloned = error1;
         assert_eq!(cloned, error2);
+    }
+
+    const FIRST_ID: &str = "356a192b7913b04c54574d18c28d46e6395428ab";
+    const SECOND_ID: &str = "da4b9237bacccdf19c0760cab7aec4a8359010b0";
+
+    /// Extracts two files whose data is "first" and "second", listed in that
+    /// order with `first` and `second` as their domains and paths
+    async fn extract_pair(
+        first: (&str, &str),
+        second: (&str, &str),
+        output: &Path,
+    ) -> Result<ExtractResult> {
+        let backup = TempDir::new()?;
+        backup.child("35").child(FIRST_ID).write_str("first")?;
+        backup.child("da").child(SECOND_ID).write_str("second")?;
+        let repo = MockFileRepository::new(vec![
+            create_test_file_with_params(FIRST_ID, first.0, first.1)?,
+            create_test_file_with_params(SECOND_ID, second.0, second.1)?,
+        ]);
+        let params = SearchParams::new(None, Some("Domain".to_owned()), None, None, false);
+        ExtractService::new()
+            .extract(&repo, backup.path(), output, params)
+            .await
+    }
+
+    /// Paths that a volume may not tell apart: differing in case, in Unicode
+    /// form, and in a case pair that plain lowercasing misses. The second
+    /// file must not silently replace the first (#138).
+    #[tokio::test]
+    async fn test_extract_never_silently_overwrites_name_variants() -> Result<()> {
+        use std::io::ErrorKind;
+        let pairs = [
+            ("Report.pdf", "report.pdf"),
+            ("\u{e9}.txt", "e\u{301}.txt"),
+            ("\u{3a3}.txt", "\u{3c2}.txt"),
+        ];
+        for (first, second) in pairs {
+            let output = TempDir::new()?;
+            // Probed separately, so a wrong result cannot pick the branch
+            // that accepts it.
+            output.child(first).touch()?;
+            let distinct = fs::symlink_metadata(output.path().join(second))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+            fs::remove_file(output.path().join(first))?;
+
+            let result = extract_pair(
+                ("HomeDomain", &format!("Docs/{first}")),
+                ("HomeDomain", &format!("Docs/{second}")),
+                output.path(),
+            )
+            .await?;
+
+            let entries = fs::read_dir(output.path().join("Docs"))?.count();
+            let failed: Vec<&str> = result
+                .errors
+                .iter()
+                .map(|error| error.file_id.as_str())
+                .collect();
+            if distinct {
+                assert_eq!(entries, 2, "{first}");
+                assert_eq!(result.extracted_count, 2, "{first}");
+                assert!(failed.is_empty(), "{first}: {failed:?}");
+                output.child(format!("Docs/{second}")).assert("second");
+            } else {
+                // The second file is reported, and the first one is kept.
+                assert_eq!(entries, 1, "{first}");
+                assert_eq!(result.extracted_count, 1, "{first}");
+                assert_eq!(failed, vec![SECOND_ID], "{first}");
+            }
+            output.child(format!("Docs/{first}")).assert("first");
+        }
+        Ok(())
+    }
+
+    /// `extract` writes each file at its path within its domain, so the same
+    /// path in two domains is the same file on any volume (#138)
+    #[tokio::test]
+    async fn test_extract_reports_the_same_path_in_two_domains() -> Result<()> {
+        let output = TempDir::new()?;
+
+        let result = extract_pair(
+            ("AppDomain-com.example.one", "Documents/notes.txt"),
+            ("AppDomain-com.example.two", "Documents/notes.txt"),
+            output.path(),
+        )
+        .await?;
+
+        assert_eq!(result.extracted_count, 1);
+        let messages = error_messages(&result);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("Documents/notes.txt in AppDomain-com.example.one"),
+            "{messages:?}"
+        );
+        output.child("Documents/notes.txt").assert("first");
+        Ok(())
     }
 }

@@ -1,12 +1,12 @@
 //! Pull service for copying files from a connected device
 
-use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
+use super::output_dir::{
+    WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
+};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
-use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 /// Service for copying files and directories from a device to the host
@@ -110,7 +110,7 @@ impl PullService {
         if let Some(parent) = destination.parent() {
             create_dirs_below(output_dir, parent)?;
         }
-        if let Some(earlier) = written.pulled_to(&destination) {
+        if let Some(earlier) = written.written_to(&destination) {
             anyhow::bail!(
                 "{} already holds {earlier} from this pull; the names differ only in case \
                  or in Unicode form, which this volume does not distinguish",
@@ -237,58 +237,6 @@ fn join_remote_path(dir: &str, name: &str) -> String {
 /// Returns whether `name` is a single, safe path component
 fn is_valid_entry_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
-}
-
-/// The local files written by one pull, by file identity, with the device
-/// path each came from
-///
-/// The checks are best effort. A file whose attributes cannot be read is
-/// neither recorded nor checked, so it is copied as it was before these
-/// checks existed.
-///
-/// Known gap, deliberately left for now: on SMB shares without file IDs, the
-/// inode is made up from the names along the path, so two different files can
-/// share an identity and the second is reported as a collision. Comparing
-/// names as well would miss real collisions on APFS. See
-/// <https://github.com/akiomik/idig/issues/127>.
-#[derive(Default)]
-struct WrittenFiles {
-    paths: HashMap<FileIdentity, String>,
-}
-
-impl WrittenFiles {
-    /// Records that `local` now holds the device file `remote_path`
-    fn record(&mut self, local: &Path, remote_path: &str) {
-        if let Some(identity) = FileIdentity::of(local) {
-            self.paths.insert(identity, remote_path.to_owned());
-        }
-    }
-
-    /// Returns the device path of the file this pull already wrote to
-    /// `local`, if any
-    fn pulled_to(&self, local: &Path) -> Option<&str> {
-        let identity = FileIdentity::of(local)?;
-        self.paths.get(&identity).map(String::as_str)
-    }
-}
-
-/// Identifies a local file independently of the name used to reach it
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl FileIdentity {
-    /// The identity of the file at `path`, or `None` if it does not exist or
-    /// its attributes cannot be read
-    fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
 }
 
 /// Maps a normalized device path to its location under `output_dir`

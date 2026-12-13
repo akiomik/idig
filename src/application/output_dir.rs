@@ -11,11 +11,14 @@
 //!   destination, which is then moved into place. A link or hard link at the
 //!   destination is replaced, not written through, and a failed write keeps
 //!   an earlier copy.
+//! - A file that would replace one written earlier in the same run, under a
+//!   name the volume does not tell apart, is refused.
 
 use anyhow::{Context as _, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -140,6 +143,66 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
             "{error:#}; the temporary file {} could not be removed: {remove_error}",
             partial.display()
         ),
+    }
+}
+
+/// The files written below an output directory in one run, by file
+/// identity, with where each came from
+///
+/// On a volume that does not tell apart names that differ only in case or in
+/// Unicode form, such as APFS by default, two such names lead to the same
+/// file. The second one must not silently replace the first, so a run checks
+/// each destination against the files it already wrote.
+///
+/// The checks are best effort. A file whose attributes cannot be read is
+/// neither recorded nor checked, so it is written as it was before these
+/// checks existed.
+///
+/// Known gap, deliberately left for now: on SMB shares without file IDs, the
+/// inode is made up from the names along the path, so two different files can
+/// share an identity and the second is reported as a collision. Comparing
+/// names as well would miss real collisions on APFS. See
+/// <https://github.com/akiomik/idig/issues/127>.
+#[derive(Default)]
+pub struct WrittenFiles {
+    sources: HashMap<FileIdentity, String>,
+}
+
+impl WrittenFiles {
+    /// Records that `local` now holds the file from `source`
+    ///
+    /// Call this once the file is at its final name: some file systems, such
+    /// as SMB shares without file IDs, derive the inode from the name.
+    pub fn record(&mut self, local: &Path, source: &str) {
+        if let Some(identity) = FileIdentity::of(local) {
+            self.sources.insert(identity, source.to_owned());
+        }
+    }
+
+    /// Returns where the file this run already wrote to `local` came from,
+    /// if it wrote one
+    pub fn written_to(&self, local: &Path) -> Option<&str> {
+        let identity = FileIdentity::of(local)?;
+        self.sources.get(&identity).map(String::as_str)
+    }
+}
+
+/// Identifies a local file independently of the name used to reach it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    /// The identity of the file at `path`, or `None` if it does not exist or
+    /// its attributes cannot be read
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
     }
 }
 
