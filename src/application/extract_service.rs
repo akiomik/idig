@@ -1,6 +1,7 @@
 //! Extract service for copying files from iPhone backups
 
 use super::output_dir::{create_dirs_below, discard_partial, move_into_place, unused_partial_path};
+use super::stored_files::stored_file;
 use crate::SearchParams;
 use crate::domain::entities::File;
 use crate::domain::repositories::{BackupFileSource, FileRepository};
@@ -194,26 +195,20 @@ struct UnencryptedBackupFiles {
     backup_dir: PathBuf,
 }
 
-impl UnencryptedBackupFiles {
-    fn stored_path(&self, file: &File) -> PathBuf {
-        let id = file.id().to_string();
-        let prefix = id.get(..2).unwrap_or_default();
-        self.backup_dir.join(prefix).join(&id)
-    }
-}
-
 impl BackupFileSource for UnencryptedBackupFiles {
     fn has_data(&self, file: &File) -> Result<bool> {
-        let path = self.stored_path(file);
-        path.try_exists()
-            .with_context(|| format!("Failed to check {}", path.display()))
+        Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
 
     fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
-        let source_path = self.stored_path(file);
+        // `fs::copy` follows a link at the source, but `stored_file` has
+        // checked that the backup holds none there.
+        let source_path = stored_file(&self.backup_dir, file.id())?
+            .context("The backup holds no data for this file")?;
         // Nothing is at `destination` yet, so on APFS this clones the file
         // instead of copying its data. Either way, it copies an immutable
-        // flag too, which keeps the file from being moved into place (#139).
+        // flag too, which keeps the file from being moved into place (#139),
+        // and the file's permission bits, even world-writable ones (#146).
         fs::copy(&source_path, destination).with_context(|| {
             format!(
                 "Failed to copy file from {} to {}",
@@ -589,6 +584,44 @@ mod tests {
             .iter()
             .map(|error| error.error.as_str())
             .collect()
+    }
+
+    /// A backup made by Finder stores each file's data as a regular file. A
+    /// crafted one could store a link to another of your files instead, or
+    /// make the directory holding it a link, to have that file copied into
+    /// the output (#136).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_extract_refuses_links_in_the_backup() -> Result<()> {
+        let temp = TempDir::new()?;
+        let secret = temp.child("secret.txt");
+        secret.write_str("private")?;
+        let elsewhere = temp.child("elsewhere");
+        elsewhere.child(LINK_TEST_ID).write_str("private")?;
+        let cases = [
+            (format!("da/{LINK_TEST_ID}"), secret.path()),
+            ("da".to_owned(), elsewhere.path()),
+        ];
+
+        for (index, (link, target)) in cases.iter().enumerate() {
+            let backup = temp.child(format!("backup-{index}"));
+            let link = backup.child(link);
+            fs::create_dir_all(link.path().parent().unwrap_or_else(|| backup.path()))?;
+            symlink(target, link.path())?;
+            let output = temp.child(format!("out-{index}"));
+
+            let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+            let messages = error_messages(&result);
+            assert_eq!(result.extracted_count, 0, "{messages:?}");
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(
+                messages.iter().all(|m| m.contains("symbolic link")),
+                "{messages:?}"
+            );
+            output.child("notes.txt").assert(path::missing());
+        }
+        Ok(())
     }
 
     /// A link that someone placed in the output directory, for example one
