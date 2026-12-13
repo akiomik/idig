@@ -33,9 +33,19 @@ impl DatabaseConnection {
                 path.display()
             )))
         })?;
+        // An empty file holds no backup's file list, and SQLite would delete a
+        // write-ahead log beside it on the first read, even read-only.
+        if fs::metadata(&file_name).is_ok_and(|metadata| metadata.len() == 0) {
+            return Err(DbErr::Conn(RuntimeErr::Internal(format!(
+                "{} is empty",
+                file_name.display()
+            ))));
+        }
         // Read-only, so that reading a backup never changes it: SQLite would
         // otherwise roll back a journal beside the database, or apply a
-        // write-ahead log to it (#132). For a database in write-ahead log
+        // write-ahead log to it (#132). Rolling back a journal can also
+        // delete any file the journal names as its "super-journal", so a
+        // crafted backup could delete your files. For a database in write-ahead log
         // mode, SQLite still adds a `-shm` file and an empty log if they are
         // missing, rebuilds a stale `-shm` file, and gives an empty log the
         // database's permissions. None of these hold anything from the
@@ -108,17 +118,22 @@ fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
 /// journal beside the database may hold a change that was never finished.
 /// A read-write connection would roll it back, or delete the journal if it
 /// turned out to hold none, but `SQLite` cannot tell which without writing,
-/// nor when it cannot read the journal.
+/// nor when it cannot read the journal. `SQLite` looks for the journal beside
+/// the file that links lead to, so that is the one named.
+///
+/// The error does not suggest rolling the journal back with another tool:
+/// in a crafted backup, that could delete a file the journal names.
 fn read_error(file_name: &Path, error: Error) -> DbErr {
     if let Error::Database(database_error) = &error
         && database_error.code().as_deref() == Some(SQLITE_READONLY_ROLLBACK)
     {
+        let database = fs::canonicalize(file_name).unwrap_or_else(|_| file_name.to_path_buf());
         return DbErr::Conn(RuntimeErr::Internal(format!(
             "{name}-journal may hold an unfinished change to {name}, for example from \
              an interrupted backup, which SQLite would roll back before reading. idig \
-             reads backups without changing them. To read this one, copy the backup \
-             folder and open the copy's Manifest.db once with sqlite3.",
-            name = file_name.display()
+             reads backups without changing them. If this is a backup that Finder made, \
+             backing up the device again should finish or undo the change.",
+            name = database.display()
         )));
     }
     DbErr::Conn(RuntimeErr::SqlxError(error))
@@ -211,6 +226,30 @@ mod tests {
         Ok(entries)
     }
 
+    /// Writes `Manifest.db` and `Manifest.db-journal` into `dir` as they are
+    /// in the middle of a transaction whose change has reached the database
+    async fn write_interrupted_change(dir: &Path) -> anyhow::Result<()> {
+        let source = TempDir::new()?;
+        let mut writer = connect_writer(&source.path().join("Manifest.db")).await?;
+        // A cache of one page makes the change spill into the database file
+        // before it is committed.
+        raw_sql(
+            "PRAGMA cache_size = 1;
+             CREATE TABLE marker (name TEXT, data BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO marker SELECT 'before', zeroblob(1000) FROM n;
+             BEGIN;
+             UPDATE marker SET name = 'after', data = randomblob(1000);",
+        )
+        .execute(&mut writer)
+        .await?;
+        // A copy taken now has the half-written database and its journal.
+        copy_files(source.path(), dir, &["Manifest.db", "Manifest.db-journal"])?;
+        raw_sql("ROLLBACK").execute(&mut writer).await?;
+        writer.close().await?;
+        Ok(())
+    }
+
     /// Reads `name` from the only row of `marker`, then closes the connection
     async fn read_marker(connection: DatabaseConnection) -> anyhow::Result<String> {
         use anyhow::Context as _;
@@ -252,29 +291,8 @@ mod tests {
     #[tokio::test]
     async fn test_open_reports_an_unfinished_change_without_rolling_it_back() -> anyhow::Result<()>
     {
-        let source = TempDir::new()?;
         let backup = TempDir::new()?;
-        let mut writer = connect_writer(&source.path().join("Manifest.db")).await?;
-        // A cache of one page makes the change spill into the database file
-        // before it is committed.
-        raw_sql(
-            "PRAGMA cache_size = 1;
-             CREATE TABLE marker (name TEXT, data BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
-             INSERT INTO marker SELECT 'before', zeroblob(1000) FROM n;
-             BEGIN;
-             UPDATE marker SET name = 'after', data = randomblob(1000);",
-        )
-        .execute(&mut writer)
-        .await?;
-        // A copy taken now has the half-written database and its journal.
-        copy_files(
-            source.path(),
-            backup.path(),
-            &["Manifest.db", "Manifest.db-journal"],
-        )?;
-        raw_sql("ROLLBACK").execute(&mut writer).await?;
-        writer.close().await?;
+        write_interrupted_change(backup.path()).await?;
         let before = snapshot(backup.path())?;
 
         let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
@@ -286,6 +304,92 @@ mod tests {
         assert!(error.contains("Manifest.db-journal"), "{error}");
         assert!(error.contains("unfinished change"), "{error}");
         assert_eq!(snapshot(backup.path())?, before);
+        Ok(())
+    }
+
+    /// A journal can name a "super-journal" at any path, which `SQLite`
+    /// deletes after rolling the journal back. A crafted backup could use
+    /// this to delete any file you can delete, so the journal must never be
+    /// rolled back.
+    #[tokio::test]
+    async fn test_open_never_deletes_a_file_that_a_journal_names() -> anyhow::Result<()> {
+        const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let dir = TempDir::new()?;
+        let target = dir.child("notes.txt");
+        target.write_str("keep me")?;
+        let backup = dir.child("backup");
+        backup.create_dir_all()?;
+        let mut writer = connect_writer(&backup.path().join("Manifest.db")).await?;
+        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        // A journal with no pages that ends by naming `target`, followed by
+        // the name's length, its checksum and the magic number
+        let name = target.path().as_os_str().as_encoded_bytes();
+        let checksum = name
+            .iter()
+            .fold(0_u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+        let mut journal = JOURNAL_MAGIC.to_vec();
+        journal.resize(512, 0);
+        journal.extend_from_slice(name);
+        journal.extend_from_slice(&u32::try_from(name.len())?.to_be_bytes());
+        journal.extend_from_slice(&checksum.to_be_bytes());
+        journal.extend_from_slice(&JOURNAL_MAGIC);
+        backup.child("Manifest.db-journal").write_binary(&journal)?;
+
+        if let Ok(connection) = DatabaseConnection::open(&backup.path().join("Manifest.db")).await {
+            drop(read_marker(connection).await);
+        }
+
+        target.assert("keep me");
+        Ok(())
+    }
+
+    /// An empty database holds no backup's file list. `SQLite` would delete a
+    /// write-ahead log beside it when reading it, even read-only, so it is
+    /// refused before `SQLite` opens it.
+    #[tokio::test]
+    async fn test_open_refuses_an_empty_database_without_touching_its_log() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("Manifest.db").touch()?;
+        dir.child("Manifest.db-wal")
+            .write_binary(b"committed changes")?;
+        let before = snapshot(dir.path())?;
+
+        let result = DatabaseConnection::open(&dir.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("is empty"), "{error}");
+        assert_eq!(snapshot(dir.path())?, before);
+        Ok(())
+    }
+
+    /// `SQLite` looks for the journal of a linked database beside the file the
+    /// link leads to, so that is the journal the error names
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_open_names_the_journal_beside_a_linked_database() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let target = TempDir::new()?;
+        write_interrupted_change(target.path()).await?;
+        let backup = TempDir::new()?;
+        symlink(
+            target.path().join("Manifest.db"),
+            backup.path().join("Manifest.db"),
+        )?;
+
+        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
+        assert!(error.contains(&journal.display().to_string()), "{error}");
         Ok(())
     }
 

@@ -30,16 +30,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   for it. `list`, `search` and `extract` likewise report a backup directory or
   `Manifest.db` they cannot check, instead of saying it does not exist
   ([#130](https://github.com/akiomik/idig/pull/130)).
-- `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
-  backup no longer rolls back a journal beside it or applies a write-ahead log
-  to it. A backup whose `Manifest.db-journal` holds an unfinished change is
-  reported instead ([#140](https://github.com/akiomik/idig/pull/140)).
 
 ### Security
 
 - `extract` refuses paths from the backup's file list that contain `..`, which
   a crafted backup could use to write outside the output directory
   ([#120](https://github.com/akiomik/idig/pull/120)).
+- `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
+  backup no longer changes it. Before, SQLite rolled back a journal beside
+  `Manifest.db`, which in a crafted backup could delete any file you can
+  delete, and applied a write-ahead log to it. A backup whose
+  `Manifest.db-journal` may hold an unfinished change, or whose `Manifest.db`
+  is empty, is now reported instead
+  ([#140](https://github.com/akiomik/idig/pull/140)).
 
 ## [0.3.0] - 2026-12-13
 
