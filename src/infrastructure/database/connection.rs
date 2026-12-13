@@ -144,6 +144,7 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use predicates::path;
     use sea_orm::sqlx::{Connection as _, SqliteConnection, raw_sql};
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::process::Command;
@@ -307,41 +308,66 @@ mod tests {
         Ok(())
     }
 
-    /// A journal can name a "super-journal" at any path, which `SQLite`
-    /// deletes after rolling the journal back. A crafted backup could use
-    /// this to delete any file you can delete, so the journal must never be
-    /// rolled back.
-    #[tokio::test]
-    async fn test_open_never_deletes_a_file_that_a_journal_names() -> anyhow::Result<()> {
+    /// Writes a `Manifest.db` into `dir`, and a journal beside it that holds
+    /// no pages but names `super_journal` as its "super-journal"
+    async fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
+        use std::ffi::c_char;
         const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-        let dir = TempDir::new()?;
-        let target = dir.child("notes.txt");
-        target.write_str("keep me")?;
-        let backup = dir.child("backup");
-        backup.create_dir_all()?;
-        let mut writer = connect_writer(&backup.path().join("Manifest.db")).await?;
+        let mut writer = connect_writer(&dir.join("Manifest.db")).await?;
         raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
             .execute(&mut writer)
             .await?;
         writer.close().await?;
-        // A journal with no pages that ends by naming `target`, followed by
-        // the name's length, its checksum and the magic number
-        let name = target.path().as_os_str().as_encoded_bytes();
-        let checksum = name
-            .iter()
-            .fold(0_u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+        // The journal ends with the name, its length, its checksum and the
+        // magic number. SQLite sums the name as C `char`s, which are signed
+        // on some platforms.
+        let name = super_journal.as_os_str().as_encoded_bytes();
+        let checksum = name.iter().fold(0_u32, |sum, &byte| {
+            sum.wrapping_add(i32::from(c_char::from_ne_bytes([byte])).cast_unsigned())
+        });
         let mut journal = JOURNAL_MAGIC.to_vec();
         journal.resize(512, 0);
         journal.extend_from_slice(name);
         journal.extend_from_slice(&u32::try_from(name.len())?.to_be_bytes());
         journal.extend_from_slice(&checksum.to_be_bytes());
         journal.extend_from_slice(&JOURNAL_MAGIC);
-        backup.child("Manifest.db-journal").write_binary(&journal)?;
+        fs::write(dir.join("Manifest.db-journal"), journal)?;
+        Ok(())
+    }
 
-        if let Ok(connection) = DatabaseConnection::open(&backup.path().join("Manifest.db")).await {
-            drop(read_marker(connection).await);
-        }
+    /// A journal can name a "super-journal" at any path, which `SQLite`
+    /// deletes after rolling the journal back. A crafted backup could use
+    /// this to delete any file you can delete, so the journal must never be
+    /// rolled back.
+    #[tokio::test]
+    async fn test_open_never_deletes_a_file_that_a_journal_names() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        // First check that SQLite honours the journal in this environment:
+        // writing to the database rolls it back and deletes the file.
+        let control = dir.child("control.txt");
+        control.write_str("deleted")?;
+        let control_backup = dir.child("control");
+        control_backup.create_dir_all()?;
+        write_journal_naming(control_backup.path(), control.path()).await?;
+        let mut writer = connect_writer(&control_backup.path().join("Manifest.db")).await?;
+        raw_sql("SELECT count(*) FROM marker")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+        control.assert(path::missing());
+        let target = dir.child("notes.txt");
+        target.write_str("keep me")?;
+        let backup = dir.child("backup");
+        backup.create_dir_all()?;
+        write_journal_naming(backup.path(), target.path()).await?;
 
+        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("may hold an unfinished change"), "{error}");
         target.assert("keep me");
         Ok(())
     }
