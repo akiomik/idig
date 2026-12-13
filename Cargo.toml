@@ -25,7 +25,9 @@ libc = "0.2"
 # The stream reader and `Deserializer` let idig limit how far a crafted
 # property list expands (#170). They are behind this feature, which may break
 # in a minor version, so the version is pinned to 1.10.x as plist's docs ask.
-plist = { version = "~1.10.3", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
+# The limits rely on 1.10.5's binary reader, which checks that the lengths an
+# object declares fit in the file before it allocates for them.
+plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ring = "0.17"
 rpassword = "7"
 rustix = { version = "1.1", features = ["fs", "time"] }
