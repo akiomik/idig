@@ -30,6 +30,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   for it. `list`, `search` and `extract` likewise report a backup directory or
   `Manifest.db` they cannot check, instead of saying it does not exist
   ([#130](https://github.com/akiomik/idig/pull/130)).
+- `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
+  backup no longer rolls back a journal beside it or applies a write-ahead log
+  to it. A backup whose `Manifest.db-journal` holds an unfinished change is
+  reported instead ([#140](https://github.com/akiomik/idig/pull/140)).
 
 ### Security
 
