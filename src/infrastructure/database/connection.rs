@@ -1,7 +1,8 @@
-use sea_orm::{Database, DatabaseConnection as SeaOrmConnection, DbErr};
+use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs::{self, File};
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::path::{self, Path, PathBuf};
 
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -11,15 +12,34 @@ pub struct DatabaseConnection {
 }
 
 impl DatabaseConnection {
-    /// Creates a new database connection
+    /// Opens the `SQLite` database at `path`
+    ///
+    /// The path is passed as a file name rather than in a `sqlite://` URL, so
+    /// characters such as `?`, `#` and `%` in folder names need no escaping.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database connection fails
+    /// Returns an error if the path cannot be made absolute or the database
+    /// cannot be opened
     #[inline]
-    pub async fn new(database_url: &str) -> Result<Self, DbErr> {
-        let connection = Database::connect(database_url).await?;
-        Ok(Self { connection })
+    pub async fn open(path: &Path) -> Result<Self, DbErr> {
+        let file_name = plain_file_name(path).map_err(|error| {
+            DbErr::Conn(RuntimeErr::Internal(format!(
+                "Failed to resolve {}: {error}",
+                path.display()
+            )))
+        })?;
+        // Read-write, as before, so SQLite may still roll back a journal
+        // that lies beside the database. Opening it read-only is #132.
+        let options = SqliteConnectOptions::new().filename(file_name);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error)))?;
+        Ok(Self {
+            connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        })
     }
 
     /// Returns whether `path` is a regular file long enough to hold the
@@ -56,12 +76,73 @@ impl DatabaseConnection {
     }
 }
 
+/// Returns `path` in a form that `SQLite` always takes as a plain file name
+///
+/// sqlx opens databases with `SQLITE_OPEN_URI`, so `SQLite` reads a name that
+/// starts with `file:` as a URI, with a query after `?`. An absolute path
+/// never starts with `file:`.
+fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
+    path::absolute(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use sea_orm::sqlx::raw_sql;
     use std::process::Command;
+
+    #[tokio::test]
+    async fn test_open_accepts_any_file_name() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        let dir = TempDir::new()?;
+        let original = dir.child("original.db");
+        // Created through options too: a URL would break if `$TMPDIR` held `?`.
+        let setup = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(original.path())
+                    .create_if_missing(true),
+            )
+            .await?;
+        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
+            .execute(&setup)
+            .await?;
+        setup.close().await;
+
+        // Characters with a meaning in URLs, as in a backup folder's name
+        for name in ["iPhone?old", "iPhone%41", "iPhone#1", "iPhone 2"] {
+            let path = dir.child(name).child("Manifest.db");
+            dir.child(name).create_dir_all()?;
+            fs::copy(original.path(), path.path())?;
+
+            let connection = DatabaseConnection::open(path.path()).await?;
+            let row = connection
+                .get_connection()
+                .query_one(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM marker",
+                ))
+                .await?
+                .context("no row")?;
+
+            assert_eq!(row.try_get::<String>("", "name")?, "found", "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_plain_file_name_is_never_a_uri() -> anyhow::Result<()> {
+        // A relative path such as `-b 'file:backup.db?old'` would otherwise
+        // be read by SQLite as a URI naming `backup.db`.
+        let name = plain_file_name(Path::new("file:backup.db?old/Manifest.db"))?;
+
+        assert!(name.is_absolute());
+        assert!(name.ends_with("file:backup.db?old/Manifest.db"));
+        Ok(())
+    }
 
     #[test]
     fn test_has_non_sqlite_header() -> anyhow::Result<()> {
