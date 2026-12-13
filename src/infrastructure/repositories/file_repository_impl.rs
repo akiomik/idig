@@ -625,6 +625,25 @@ mod tests {
         Ok(search.await?.map_err(|error| format!("{error:#}")))
     }
 
+    /// SQL that sets up `Files` with `count` files, whose `relativePath`
+    /// `SQLite` computes with `path` each time it reads one
+    ///
+    /// `SQLite` computes such a column when it inserts a row too, so the
+    /// column is put in the schema after the rows are inserted, as a crafted
+    /// backup can have it.
+    fn files_with_path(count: u32, path: &str) -> String {
+        let path = path.replace('\'', "''");
+        format!(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, flags INTEGER, file BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT INTO Files SELECT printf('%040d', i), 'HomeDomain', 1, x'' FROM n;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = 'CREATE TABLE Files (fileID TEXT PRIMARY KEY, \
+             domain TEXT, relativePath TEXT GENERATED ALWAYS AS ({path}) VIRTUAL, \
+             flags INTEGER, file BLOB)' WHERE name = 'Files';"
+        )
+    }
+
     /// What the search reports when it gives up
     const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor \
                             time than a backup needs. A crafted backup can make it run until \
@@ -644,28 +663,30 @@ mod tests {
             second,
         )
         .await?;
-        // Each row computes a 10 MB path, which together takes far longer
-        // than a second, in few instructions.
+        // Each row computes its path with a call of `instr` that compares
+        // about 4 * 10^8 bytes, which takes about a hundredth of a second. The
+        // rows together take far longer than the limit, in few instructions.
+        // The values depend on the row, so that SQLite computes them for
+        // each, and are short, so that sorting them is quick.
         let slow = search_file(
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
-             relativePath TEXT GENERATED ALWAYS AS (printf('%.*c', 10000000, 'x')) VIRTUAL, \
-             flags INTEGER, file BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
-             INSERT INTO Files (fileID, domain, flags, file)
-             SELECT printf('%040d', i), 'HomeDomain', 1, x'' FROM n;",
+            &files_with_path(
+                10_000,
+                "instr(printf('%.*c', 40000, substr(fileID, 40, 1)), \
+                 printf('%.*c', 20000, substr(fileID, 40, 1)) || 'b')",
+            ),
             second,
         )
         .await?;
-        // A single row, so that SQLite never checks the limit itself. Its
-        // path is a single call of `instr` that compares about 10^11 bytes,
-        // which takes seconds; with longer values, it could take days.
+        // A single row, so that SQLite runs too few instructions to check the
+        // limit itself. Its path is a single call of `instr` that compares
+        // about 10^13 bytes, which takes minutes. So only the check while
+        // waiting can end this search before the safety net, wherever SQLite
+        // is when the limit passes.
         let single = search_file(
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
-             relativePath TEXT GENERATED ALWAYS AS \
-             (instr(printf('%.*c', 600000, 'a'), printf('%.*c', 300000, 'a') || 'b')) VIRTUAL, \
-             flags INTEGER, file BLOB);
-             INSERT INTO Files (fileID, domain, flags, file)
-             VALUES ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 1, x'');",
+            &files_with_path(
+                1,
+                "instr(printf('%.*c', 6000000, 'a'), printf('%.*c', 3000000, 'a') || 'b')",
+            ),
             second,
         )
         .await?;
