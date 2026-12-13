@@ -171,6 +171,10 @@ pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
         let mode = new.permissions().mode() & 0o7777;
         let narrowed = mode & earlier.permissions().mode();
         if earlier.is_file() && narrowed != mode {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`partial` is the file that this run created with `create_new`, and its permissions are only narrowed"
+            )]
             fs::set_permissions(partial, fs::Permissions::from_mode(narrowed))
                 .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
         }

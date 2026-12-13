@@ -271,6 +271,10 @@ async fn prepare_backup_dir(backup_dir: &Path) -> Result<()> {
         .await
         .with_context(|| format!("Failed to create {}", backup_dir.display()))?;
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. It was checked against Finder's directory before, and its permissions are only narrowed"
+    )]
     fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
         .await
         .with_context(|| format!("Failed to restrict access to {}", backup_dir.display()))?;
@@ -317,6 +321,10 @@ fn finalize_backup(
     if let Some(root) = protected_root {
         ensure_outside(&info_path, root)?;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Only partly guarded. A link at the path is checked against Finder's directory only, and only when the home directory is known, until #124 confines the device's changes (#112). The file is truncated in place, so written through a hard link (#134). Writing a new file and renaming it into place is left for after #124 (#180)"
+    )]
     plist::to_file_xml(&info_path, &info)
         .with_context(|| format!("Failed to write {}", info_path.display()))
 }

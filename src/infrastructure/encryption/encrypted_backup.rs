@@ -139,16 +139,10 @@ impl BackupFileSource for EncryptedBackup {
 
         let source = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
-        // Without following a link that replaced the file after the check
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`O_NOFOLLOW` refuses a link that replaced the file after the check"
-        )]
-        let input = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&source)
-            .with_context(|| format!("Failed to open {}", source.display()))?;
+        // Refuses a link or a named pipe that replaced the file after the
+        // check, without waiting on the pipe (#180)
+        let input = open_backup_file(&source)?
+            .with_context(|| format!("{} was removed while it was read", source.display()))?;
         let len = input.metadata()?.len();
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
