@@ -23,6 +23,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   when no file matches. Before, they wrote into an existing directory, and
   created a missing one with the usual permissions, which `extract` did only
   when a file matched ([#210](https://github.com/akiomik/idig/pull/210)).
+- **Breaking:** `extract` writes each file below a directory named after its
+  domain, at `<output>/<domain>/<path>`. Before, it wrote every file at
+  `<output>/<path>`, so files with the same path in two domains met, and only
+  the first was kept ([#216](https://github.com/akiomik/idig/pull/216)).
 - **Breaking:** `device pull` creates files with the permissions `0600`, less
   the umask, as `extract` does. Before, they got the usual permissions, such
   as `0644`. Neither command keeps an earlier copy's permission bits any more:
@@ -32,6 +36,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
+- `extract` no longer keeps a file from an app's container in place of a
+  system file with the same path. Files with the same path in two domains
+  met, and the domains of apps were extracted first, so an app could choose
+  its own file names to take the place of a system file, such as
+  `Library/SMS/sms.db` ([#216](https://github.com/akiomik/idig/pull/216)).
 - By default, `extract` and `device pull` no longer write into a directory
   that was there before them, so they no longer replace files that a link on
   the way to the output directory leads to. Someone who could write to a
