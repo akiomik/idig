@@ -180,7 +180,8 @@ pub(super) mod tests {
         let ciphertext = hex(NIST_CIPHERTEXT)?;
         let plaintext = hex(NIST_PLAINTEXT_WITH_ZERO_IV)?;
 
-        // One block, all four, and all four less the padding a size can drop
+        // One block, all four, and all four cut to 49 bytes, as a file's size
+        // can drop up to a block; only the length decides what is dropped
         for (ciphertext_len, plaintext_len) in [(16, 16), (64, 64), (64, 49)] {
             let decrypted = decrypt_all(
                 &nist_key()?,

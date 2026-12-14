@@ -411,8 +411,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A keybag as fixed bytes, laid out like a real one, with one class key:
-    /// that of protection class 3, which is `RFC_3394_KEK`
+    /// A keybag as fixed bytes, laid out like a real one, with two class
+    /// keys, both `RFC_3394_KEK` wrapped with the key derived from the
+    /// password: that of protection class 3, marked as wrapped with it
+    /// (`WRAP` 2), and that of class 1, marked as wrapped with the device's
+    /// key only (`WRAP` 1), which a password cannot unlock
     ///
     /// Its password is `PASSWORD`. The salts are 20 bytes, as iOS writes
     /// them, and the iteration counts are small to keep the test fast. The
@@ -446,15 +449,22 @@ pub(super) mod tests {
         }
         bytes.extend_from_slice(b"UUID\0\0\0\x10class3 uuid 16 b");
         bytes.extend_from_slice(b"CLAS\0\0\0\x04\0\0\0\x03");
-        bytes.extend_from_slice(b"WRAP\0\0\0\x04\0\0\0\x03");
+        bytes.extend_from_slice(b"WRAP\0\0\0\x04\0\0\0\x02");
+        bytes.extend_from_slice(b"KTYP\0\0\0\x04\0\0\0\0");
+        bytes.extend_from_slice(b"WPKY\0\0\0\x28");
+        bytes.extend(hex(wrapped_class_key)?);
+        bytes.extend_from_slice(b"UUID\0\0\0\x10class1 uuid 16 b");
+        bytes.extend_from_slice(b"CLAS\0\0\0\x04\0\0\0\x01");
+        bytes.extend_from_slice(b"WRAP\0\0\0\x04\0\0\0\x01");
         bytes.extend_from_slice(b"KTYP\0\0\0\x04\0\0\0\0");
         bytes.extend_from_slice(b"WPKY\0\0\0\x28");
         bytes.extend(hex(wrapped_class_key)?);
         Ok(bytes)
     }
 
-    /// Unlocking a fixed keybag gives the class key it was made with, and
-    /// a fixed class-prefixed key unwraps with it (#195)
+    /// Unlocking a fixed keybag gives the class key that the password
+    /// wraps, and not the one that only the device's key wraps, and a fixed
+    /// class-prefixed key unwraps with it (#195)
     ///
     /// The other tests build their keybags with `entry` and `password_key`,
     /// which mirror the parser and `unlock`.
@@ -463,6 +473,7 @@ pub(super) mod tests {
         // As in `ManifestKey` and each file's `EncryptionKey`: protection
         // class 3 as a little-endian number, then the wrapped key
         let class_prefixed = hex(&format!("03000000 {RFC_3394_WRAPPED}"))?;
+        let device_only = hex(&format!("01000000 {RFC_3394_WRAPPED}"))?;
 
         for first_step in [true, false] {
             let keybag = Keybag::parse(&fixed_keybag(first_step)?)?;
@@ -475,6 +486,14 @@ pub(super) mod tests {
                     .expose_secret()
                     .to_vec(),
                 hex(RFC_3394_KEY_DATA)?,
+                "first step: {first_step}"
+            );
+            assert!(
+                unlocked
+                    .unwrap_class_prefixed_key(&device_only)
+                    .is_err_and(
+                        |error| error.to_string() == "The backup has no key for protection class 1"
+                    ),
                 "first step: {first_step}"
             );
         }
