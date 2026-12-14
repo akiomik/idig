@@ -17,7 +17,7 @@
 use anyhow::{Context as _, Result, bail};
 #[cfg(target_os = "macos")]
 use rustix::fs::openat;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 #[cfg(not(target_os = "macos"))]
 use rustix::fs::{ResolveFlags, openat2};
 use rustix::io::Errno;
@@ -33,8 +33,9 @@ use crate::domain::value_objects::FileId;
 /// How `BackupDir` opens a file: for reading, without waiting for a writer
 /// to open a pipe, and without making a terminal the controlling one
 ///
-/// `O_NONBLOCK` stays set on the file that is returned. Reads of a regular
-/// file ignore it on the file systems that macOS comes with.
+/// `O_NONBLOCK` is cleared once the file is known to be a regular file, so
+/// that a file system that does not ignore it for those cannot fail a read
+/// with `EAGAIN`.
 const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOCTTY)
@@ -159,6 +160,10 @@ impl BackupDir {
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             bail!("{} is not a regular file", path.display());
         }
+        fcntl_getfl(&fd)
+            .and_then(|flags| fcntl_setfl(&fd, flags.difference(OFlags::NONBLOCK)))
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to open {}", path.display()))?;
         Ok(Some(File::from(fd)))
     }
 
@@ -565,6 +570,22 @@ pub mod tests {
                 "{message}"
             );
         }
+        Ok(())
+    }
+
+    /// A file is returned for reading as usual: `O_NONBLOCK`, which kept
+    /// opening a pipe from waiting, is cleared once it is known to be a
+    /// regular file
+    #[test]
+    fn test_returns_a_file_that_blocks_as_usual() -> Result<()> {
+        let backup = TempDir::new()?;
+        backup.child("Manifest.db").write_str("database")?;
+
+        let file = BackupDir::open(backup.path())?
+            .open_file("Manifest.db")?
+            .context("missing")?;
+
+        assert!(!fcntl_getfl(&file)?.contains(OFlags::NONBLOCK));
         Ok(())
     }
 
