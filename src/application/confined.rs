@@ -723,17 +723,19 @@ fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
 ///   everything on it as yours. It is not refused for that, as that would
 ///   refuse most of them.
 /// - The server of a network share can read whatever is written to it.
+/// - Root's volumes pass because root can read everything anyway. That
+///   says nothing of who can read the image, drive or share behind such a
+///   volume.
 ///
 /// A drive that someone else attached is refused too. `--into-existing`
 /// can still write there.
+///
+/// The check is made while the output directory is created, not later. A
+/// volume mounted below the output directory afterwards is not checked:
+/// mounting one there takes reaching into the output directory, which its
+/// permissions refuse to others on a volume that keeps them. Where they do
+/// not, as above, whoever can mount there can read the output anyway.
 #[derive(Debug)]
-#[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(
-        dead_code,
-        reason = "made only on macOS; Linux, where only tests run, reports no volume"
-    )
-)]
 struct Volume {
     /// The user who mounted it: root for the system's own volumes
     owner: u32,
@@ -1672,6 +1674,56 @@ mod tests {
         Ok(())
     }
 
+    /// A volume that someone else mounts, while the run goes on, where a
+    /// missing directory on the way is to be made is refused once that
+    /// directory is opened, and nothing is created on it (#212)
+    ///
+    /// `check` attaches the image when it is called with the directory
+    /// above, which comes before the missing one is made. The image is
+    /// attached by you, so someone else is a user ID one more than yours.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_refuses_a_volume_mounted_on_the_way() -> Result<()> {
+        let you = geteuid().as_raw();
+        // The image would be root's, which passes whoever asks
+        if you == 0 {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let way = temp.path().join("way");
+        let image = RefCell::new(None);
+        let attach_on_the_way = |dir: &Root| {
+            if dir.path() == temp.path() && image.borrow().is_none() {
+                image.replace(Some(DiskImage::attach_at(
+                    "APFS",
+                    way.clone(),
+                    TempDir::new()?,
+                )?));
+            }
+            Ok(())
+        };
+
+        let refused = Root::create_new_ambient_for(
+            you.saturating_add(1),
+            &way.join("out"),
+            attach_on_the_way,
+        );
+
+        assert_eq!(
+            message(refused),
+            Some(format!(
+                "{} is on a volume that someone else (user ID {you}) mounted at {}, who could \
+                 read whatever is written there; name an output directory on a volume that you \
+                 or the system mounted",
+                way.display(),
+                fs::canonicalize(&way)?.display()
+            ))
+        );
+        assert!(image.borrow().is_some(), "the image was attached");
+        assert!(!way.join("out").try_exists()?);
+        Ok(())
+    }
+
     /// A new output directory that is not empty once its inherited access
     /// control entries are removed is refused: someone else put something
     /// in it
@@ -2376,8 +2428,13 @@ mod tests {
     impl DiskImage {
         fn attach(fs: &str) -> Result<Self> {
             let temp = TempDir::new()?;
-            let image = temp.path().join("volume.dmg");
             let mount = temp.path().join("mount");
+            Self::attach_at(fs, mount, temp)
+        }
+
+        /// Attaches a new image at `mount`, keeping it in `temp`
+        fn attach_at(fs: &str, mount: PathBuf, temp: TempDir) -> Result<Self> {
+            let image = temp.path().join("volume.dmg");
             let created = Command::new("hdiutil")
                 .args([
                     "create", "-quiet", "-size", "16m", "-fs", fs, "-volname", "IDIGTEST",
