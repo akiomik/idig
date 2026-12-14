@@ -195,9 +195,10 @@ fn stored_name(id: &FileId) -> String {
 /// How `open_backup_file` opens a file: without following a link at it, and
 /// without waiting for a writer to open a pipe
 ///
-/// `O_NONBLOCK` stays set on the file that is returned. Reads of a regular
-/// file ignore it on the file systems that macOS comes with, and clearing it
-/// would need `fcntl`, which is unsafe to call.
+/// `O_NONBLOCK` stays set on the file that is returned, as it always has.
+/// Reads of a regular file ignore it on the file systems that macOS comes
+/// with. `BackupDir::open_file` clears it; this function goes in steps 3 and
+/// 4 of #198.
 const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Opens the backup's file at `path` for reading, such as its `Manifest.db`,
