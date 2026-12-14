@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
 ### Added
 
 - `search` and `extract` read encrypted backups. They ask for the backup
@@ -167,6 +169,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   any other that cannot be read, so `list`, for one, still shows the other
   backups
   ([#176](https://github.com/akiomik/idig/pull/176)).
+- In `extract` and `device pull`, a new file that replaces an earlier copy has
+  its permissions narrowed through the open file instead of by its path, and
+  a link or named pipe in place of the temporary file is refused. Someone who
+  can write to the output directory could otherwise swap in a link to one of
+  your files at that moment, and have that file's permissions changed,
+  possibly so that others can write to it
+  ([#184](https://github.com/akiomik/idig/pull/184)).
 - `device backup` replaces a file when the device copies an item onto it,
   instead of writing into it, so a hard link to it, for example in a
   snapshot of the backup made with `cp -al`, keeps what it held. A file
@@ -252,7 +261,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/akiomik/idig/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/akiomik/idig/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/akiomik/idig/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/akiomik/idig/compare/v0.1.0...v0.2.0
