@@ -87,25 +87,29 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
 Names from a backup or a device may have been crafted, so idig does not print
 every character in them as it is:
 
-- Characters that could control the terminal, or that print as nothing, are
-  shown as escapes: `\n`, `\r`, `\t`, or `\u{…}` with the code point, such as
-  `\u{200b}` for a zero width space. So are line and paragraph separators, and
-  the marks that change the direction of text.
+- Characters that could control the terminal, and those that Unicode says may
+  print as nothing (its default-ignorable characters), are shown as escapes:
+  `\n`, `\r`, `\t`, or `\u{…}` with the code point, such as `\u{200b}` for a
+  zero width space. So are line and paragraph separators, and the marks that
+  change the direction of text.
 - A backslash is shown as `\\`. So a name reads back to exactly one name: undo
   `\\`, `\n`, `\r`, `\t` and `\u{…}`.
-- Joiners and selectors that print as nothing are kept only where emoji and
+- Joiners and selectors, which are among them, are kept only where emoji and
   some scripts need them. A joiner is kept between two pictographs of an emoji
   sequence, or between two letters of Arabic, Syriac, the scripts of India and
   Sri Lanka, Myanmar or Khmer. A selector is kept after the pictograph,
   ideograph or Mongolian letter that it chooses a form of, as in `❤️.jpg`.
   Tag characters are kept only in the flags of England, Scotland and Wales.
 
-So no character that prints as nothing is kept at the start of a name or
-right after ASCII, and no joiner right before ASCII. A name can still hide one
+So no default-ignorable character is kept at the start of a name or right
+after ASCII, and no joiner right before ASCII. A name can still hide one
 inside an emoji sequence or a word in those scripts, or right after one of
-those characters, from a terminal that does not show it. And characters that
-look alike are shown as they are, such as U+00A0 and a space, or Cyrillic and
-Latin letters.
+those characters, from a terminal that does not show it. Some marks that are
+not default-ignorable may print as nothing too, such as the invisible stackers
+of Myanmar and Khmer; they are shown as they are
+([#226](https://github.com/akiomik/idig/issues/226)). And characters that look
+alike are shown as they are, such as U+00A0 and a space, or Cyrillic and Latin
+letters.
 
 `--domain-exact` and `--path-exact` match names as they are stored, not as they
 are shown.

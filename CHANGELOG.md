@@ -60,16 +60,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
-- Names from a backup or a device are shown with the characters that print
-  as nothing escaped too, such as U+200B, U+FEFF, the soft hyphen, the Hangul
-  fillers and tag characters, so that they cannot hide in a name, as in
-  `sms\u{200b}.db`, which looked like `sms.db`. Joiners and variation
-  selectors stay only where emoji and some scripts need them, never at the
-  start or right after ASCII, and tag characters only in the flags of
-  England, Scotland and Wales. So a name can still hide one inside an emoji
-  sequence or a word in those scripts; the README says where. Characters that look alike are shown as
-  they are ([#163](https://github.com/akiomik/idig/issues/163),
-  [#224](https://github.com/akiomik/idig/pull/224)).
+- Names from a backup or a device are shown with the characters that Unicode
+  says may print as nothing escaped too, its default-ignorable characters,
+  such as U+200B, U+FEFF, the soft hyphen, the Hangul fillers and tag
+  characters, so that they cannot hide in a name, as in `sms\u{200b}.db`,
+  which looked like `sms.db`. Joiners and variation selectors stay only where
+  emoji and some scripts need them, never at the start or right after ASCII,
+  and tag characters only in the flags of England, Scotland and Wales. So a
+  name can still hide one inside an emoji sequence or a word in those
+  scripts; the README says where. Invisible stackers and characters that look
+  alike are shown as they are
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224),
+  [#226](https://github.com/akiomik/idig/issues/226)).
 - `list`, `search` and `extract` open a backup's directory once, and read its
   files through it. macOS then refuses a symbolic link at any file, or at any
   directory on the way to it, in the same call that opens the file. Before,
