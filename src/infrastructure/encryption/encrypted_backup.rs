@@ -596,11 +596,7 @@ mod tests {
         let plain = Database::connect(format!("sqlite://{}?mode=rwc", plain_db.display())).await?;
         let schema = sea_orm::Schema::new(sea_orm::DatabaseBackend::Sqlite);
         plain
-            .execute(
-                plain
-                    .get_database_backend()
-                    .build(&schema.create_table_from_entity(Entity)),
-            )
+            .execute(&schema.create_table_from_entity(Entity))
             .await?;
         ActiveModel {
             file_id: Set(id.to_owned()),

@@ -1,8 +1,9 @@
 use anyhow::Result;
 use futures_util::StreamExt as _;
+use sea_orm::sea_query::ExprTrait as _;
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait as _, EntityTrait as _, FromQueryResult as _,
-    QueryFilter as _, QueryOrder as _, QueryResult, QueryTrait as _, StreamTrait as _,
+    ColumnTrait as _, EntityTrait as _, FromQueryResult as _, QueryFilter as _, QueryOrder as _,
+    QueryResult, QueryTrait as _, StreamTrait as _,
 };
 use std::pin::pin;
 
@@ -126,7 +127,7 @@ impl FileRepositoryImpl {
         // page, still fails the search: the rows after it would be missing.
         let connection = self.db.get_connection();
         let statement = db_query.build(connection.get_database_backend());
-        let mut rows = pin!(connection.stream(statement).await?);
+        let mut rows = pin!(connection.stream_raw(statement).await?);
         let mut listing = FileListing::default();
         while let Some(row) = rows.next().await {
             // SQLite interrupts a query that runs too long (#157).
@@ -168,7 +169,7 @@ mod tests {
     use crate::domain::queries::BasicQuery;
     use crate::infrastructure::database::entities::files::ActiveModel;
     use anyhow::Context as _;
-    use sea_orm::{ActiveModelTrait as _, Database, Set};
+    use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
     use std::time::Duration;
 
     async fn setup_test_db() -> Result<DatabaseConnection> {
@@ -178,7 +179,7 @@ mod tests {
         // Create table
         let schema = sea_orm::Schema::new(sea_orm::DatabaseBackend::Sqlite);
         let stmt = schema.create_table_from_entity(Entity);
-        db.execute(db.get_database_backend().build(&stmt)).await?;
+        db.execute(&stmt).await?;
 
         Ok(DatabaseConnection::new_from_connection(db))
     }
@@ -602,7 +603,9 @@ mod tests {
     /// takes.
     async fn search_file(sql: &str, limit: Duration) -> Result<Result<FileListing, String>> {
         use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-        use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+        use sea_orm::sqlx::{
+            AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql,
+        };
         use tokio::time::timeout;
         let dir = assert_fs::TempDir::new()?;
         let path = dir.path().join("Manifest.db");
@@ -612,7 +615,7 @@ mod tests {
                 .create_if_missing(true),
         )
         .await?;
-        writer.execute(raw_sql(sql)).await?;
+        writer.execute(raw_sql(AssertSqlSafe(sql))).await?;
         writer.close().await?;
         let db = DatabaseConnection::open_within(&path, limit).await?;
         let repo = FileRepositoryImpl::new(db);
@@ -693,6 +696,42 @@ mod tests {
 
         for result in [endless, slow, single] {
             assert_eq!(result.err().as_deref(), Some(TOO_LONG));
+        }
+        Ok(())
+    }
+
+    /// A table, column or type name that is not valid UTF-8 makes sqlx 0.9
+    /// panic in its worker, after which the query ends as if it had found no
+    /// rows. The search fails instead of finding nothing.
+    #[tokio::test]
+    async fn test_search_fails_on_names_that_are_not_utf8() -> Result<()> {
+        let schemas = [
+            // A column's type
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             INSERT INTO Files VALUES ('a', 'HomeDomain', 'notes', 1, x'');
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master
+             SET sql = replace(sql, 'relativePath TEXT', 'relativePath TEXT' || CAST(x'ff' AS TEXT))
+             WHERE name = 'Files';",
+            // The table behind a view
+            "CREATE TABLE tq (fileID TEXT, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB);
+             INSERT INTO tq VALUES ('a', 'HomeDomain', 'notes', 1, x'');
+             CREATE VIEW Files AS SELECT * FROM tq;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_master
+             SET sql = replace(sql, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
+                 name = replace(name, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
+                 tbl_name = replace(tbl_name, 'tq', 'tq' || CAST(x'ff' AS TEXT));",
+        ];
+        for schema in schemas {
+            let result = search_file(schema, Duration::from_secs(60)).await;
+
+            let error = result
+                .as_ref()
+                .err()
+                .map_or_default(|error| format!("{error:#}"));
+            assert!(error.contains("not valid UTF-8"), "{result:?}");
         }
         Ok(())
     }

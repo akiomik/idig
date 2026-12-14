@@ -1,13 +1,14 @@
 use crate::application::stored_files::open_backup_file;
 use futures_util::future::{Either, select};
 use rustix::time::{ClockId, clock_gettime};
-use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sea_orm::sqlx::{Error, query};
+use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sea_orm::sqlx::{Error, query, query_as, query_scalar};
 use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{self, Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::interval;
 
@@ -159,8 +160,9 @@ impl DatabaseConnection {
         // Read-only, so that reading a backup never changes it: SQLite would
         // otherwise roll back a journal beside the database, or apply a
         // write-ahead log to it (#132). Rolling back a journal can also
-        // delete any file the journal names as its "super-journal", so a
-        // crafted backup could delete your files. For a database in write-ahead log
+        // delete the file the journal names as its "super-journal": any file
+        // before SQLite 3.54, and since then one named and filled like a
+        // super-journal. For a database in write-ahead log
         // mode, SQLite still adds a `-shm` file and an empty log if they are
         // missing, rebuilds a stale `-shm` file, and gives an empty log the
         // database's permissions. None of these hold anything from the
@@ -190,18 +192,18 @@ impl DatabaseConnection {
             })
             .connect_with(options)
             .await
-            .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error)))?;
+            .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(Arc::new(error))))?;
         // SQLite reads the file only when a query runs. Read the schema now,
         // so that a database it cannot read is reported here. Reading it
         // also loads the statistics in tables such as `sqlite_stat1`, which
         // a crafted backup can make compute values that take days (#157).
-        until_deadline(
+        read_within(
             deadline,
+            &file_name,
             query("SELECT count(*) FROM sqlite_master").execute(&pool),
         )
-        .await
-        .ok_or_else(|| DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned())))?
-        .map_err(|error| read_error(&file_name, error))?;
+        .await?;
+        check_names(&pool, &file_name, deadline).await?;
         Ok(Self {
             connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             deadline: Some(deadline),
@@ -271,6 +273,72 @@ fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
     path::absolute(path)
 }
 
+/// Waits for `read` of the database at `file_name` until `deadline`, and
+/// explains its error
+async fn read_within<T>(
+    deadline: Duration,
+    file_name: &Path,
+    read: impl Future<Output = Result<T, Error>>,
+) -> Result<T, DbErr> {
+    until_deadline(deadline, read)
+        .await
+        .ok_or_else(|| DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned())))?
+        .map_err(|error| read_error(file_name, error))
+}
+
+/// A row of `sqlite_master`, as bytes
+type SchemaRow = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Refuses the database at `file_name` if its schema holds a name that is
+/// not valid UTF-8
+///
+/// sqlx 0.9 panics in its worker on such a table, column or type name, and
+/// the query then ends as if it had found no rows. The names all come from
+/// the schema, read here through expressions, for which sqlx looks up no
+/// names. A database in UTF-16 would need its names converted before they
+/// could be checked, so it is refused too. `SQLite` uses UTF-8 unless asked
+/// otherwise.
+async fn check_names(pool: &SqlitePool, file_name: &Path, deadline: Duration) -> Result<(), DbErr> {
+    let refuse = |problem: &str| {
+        DbErr::Conn(RuntimeErr::Internal(format!(
+            "{} {problem}",
+            file_name.display()
+        )))
+    };
+    let encoding: Vec<u8> = read_within(
+        deadline,
+        file_name,
+        query_scalar("PRAGMA encoding").fetch_one(pool),
+    )
+    .await?;
+    if encoding != b"UTF-8" {
+        return Err(refuse(
+            "is encoded in UTF-16. idig reads only databases in UTF-8, which SQLite \
+             uses unless asked otherwise.",
+        ));
+    }
+    // Each column on its own: bytes that are not valid UTF-8 at the end of
+    // one could be at the start of the next.
+    let rows: Vec<SchemaRow> = read_within(
+        deadline,
+        file_name,
+        query_as("SELECT CAST(name AS BLOB), CAST(tbl_name AS BLOB), CAST(sql AS BLOB) FROM sqlite_master")
+            .fetch_all(pool),
+    )
+    .await?;
+    if rows
+        .iter()
+        .flat_map(|(name, table, sql)| [name, table, sql])
+        .flatten()
+        .any(|text| str::from_utf8(text).is_err())
+    {
+        return Err(refuse(
+            "holds a table, column or type name that is not valid UTF-8",
+        ));
+    }
+    Ok(())
+}
+
 /// Explains `error` from the first read of the database at `file_name`
 ///
 /// A read-only connection fails with `SQLITE_READONLY_ROLLBACK` when a
@@ -300,7 +368,7 @@ fn read_error(file_name: &Path, error: Error) -> DbErr {
     {
         return DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned()));
     }
-    DbErr::Conn(RuntimeErr::SqlxError(error))
+    DbErr::Conn(RuntimeErr::SqlxError(Arc::new(error)))
 }
 
 /// Explains `error`, from reading a row, if the time limit interrupted the
@@ -308,7 +376,10 @@ fn read_error(file_name: &Path, error: Error) -> DbErr {
 #[must_use]
 #[inline]
 pub fn explain_read_error(error: DbErr) -> anyhow::Error {
-    let DbErr::Query(RuntimeErr::SqlxError(Error::Database(database_error))) = &error else {
+    let DbErr::Query(RuntimeErr::SqlxError(sqlx_error)) = &error else {
+        return error.into();
+    };
+    let Error::Database(database_error) = sqlx_error.as_ref() else {
         return error.into();
     };
     if database_error.code().as_deref() == Some(SQLITE_INTERRUPT) {
@@ -356,7 +427,7 @@ mod tests {
             let connection = DatabaseConnection::open(path.path()).await?;
             let row = connection
                 .get_connection()
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DbBackend::Sqlite,
                     "SELECT name FROM marker",
                 ))
@@ -456,7 +527,7 @@ mod tests {
         use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
         let row = connection
             .get_connection()
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT name FROM marker",
             ))
@@ -504,8 +575,16 @@ mod tests {
         Ok(())
     }
 
+    /// The end of a name that `SQLite` 3.54 and later take for a
+    /// "super-journal": `-mj` and 9 hex digits, the 7th of them a 9
+    const SUPER_JOURNAL_SUFFIX: &str = "-mj000000900";
+
     /// Writes a `Manifest.db` into `dir`, and a journal beside it that holds
     /// no pages but names `super_journal` as its "super-journal"
+    ///
+    /// `super_journal` lists the journal, as `SQLite` 3.54 and later require
+    /// before they delete it. They also require its name to end in
+    /// `SUPER_JOURNAL_SUFFIX`.
     async fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
         use std::ffi::c_char;
         const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -528,40 +607,68 @@ mod tests {
         journal.extend_from_slice(&checksum.to_be_bytes());
         journal.extend_from_slice(&JOURNAL_MAGIC);
         fs::write(dir.join("Manifest.db-journal"), journal)?;
+        // SQLite compares the name with the journal's, after following
+        // links, as `/var` is on macOS.
+        let mut listed = fs::canonicalize(dir)?
+            .join("Manifest.db-journal")
+            .into_os_string()
+            .into_encoded_bytes();
+        listed.push(0);
+        fs::write(super_journal, listed)?;
         Ok(())
     }
 
-    /// A journal can name a "super-journal" at any path, which `SQLite`
-    /// deletes after rolling the journal back. A crafted backup could use
-    /// this to delete any file you can delete, so the journal must never be
-    /// rolled back.
+    /// A journal can name a "super-journal", which `SQLite` deletes after
+    /// rolling the journal back. Before 3.54, a crafted backup could use this
+    /// to delete any file you can delete. 3.54 deletes only a file named like
+    /// a super-journal that lists the journal, but the journal must still
+    /// never be rolled back.
     #[tokio::test]
     async fn test_open_never_deletes_a_file_that_a_journal_names() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         // First check that SQLite honours the journal in this environment:
         // writing to the database rolls it back and deletes the file.
-        let control = dir.child("control.txt");
-        control.write_str("deleted")?;
+        let control = dir.child(format!("control{SUPER_JOURNAL_SUFFIX}"));
         let control_backup = dir.child("control");
         control_backup.create_dir_all()?;
         write_journal_naming(control_backup.path(), control.path()).await?;
+        control.assert(path::exists());
         let mut writer = connect_writer(&control_backup.path().join("Manifest.db")).await?;
         raw_sql("SELECT count(*) FROM marker")
             .execute(&mut writer)
             .await?;
         writer.close().await?;
         control.assert(path::missing());
-        let target = dir.child("notes.txt");
-        target.write_str("keep me")?;
+        let target = dir.child(format!("notes{SUPER_JOURNAL_SUFFIX}"));
         let backup = dir.child("backup");
         backup.create_dir_all()?;
         write_journal_naming(backup.path(), target.path()).await?;
+        let before = fs::read(target.path())?;
 
         let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
 
         let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("may hold an unfinished change"), "{error}");
-        target.assert("keep me");
+        assert_eq!(fs::read(target.path())?, before);
+        Ok(())
+    }
+
+    /// A database in UTF-16 is refused, as its names would need converting
+    /// before they could be checked for sqlx
+    #[tokio::test]
+    async fn test_open_refuses_a_database_in_utf16() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        let mut writer = connect_writer(&path).await?;
+        raw_sql("PRAGMA encoding = 'UTF-16le'; CREATE TABLE Files (fileID TEXT);")
+            .execute(&mut writer)
+            .await?;
+        writer.close().await?;
+
+        let result = DatabaseConnection::open(&path).await;
+
+        let error = result.err().map_or_default(|error| error.to_string());
+        assert!(error.contains("is encoded in UTF-16"), "{error}");
         Ok(())
     }
 
@@ -885,7 +992,7 @@ mod tests {
             Duration::from_secs(10),
             connection
                 .get_connection()
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DbBackend::Sqlite,
                     "SELECT count(*) FROM Files",
                 )),

@@ -16,7 +16,7 @@
 use anyhow::{Result, ensure};
 use assert_fs::TempDir;
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-use sea_orm::sqlx::{Connection as _, Executor as _, SqliteConnection, raw_sql};
+use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -41,7 +41,7 @@ async fn create_backup(dir: &Path) -> Result<()> {
          flags INTEGER, file BLOB);
          INSERT INTO Files VALUES ('{FILE_ID}', 'HomeDomain', 'notes.txt', 1, x'');"
     );
-    db.execute(raw_sql(&sql)).await?;
+    db.execute(raw_sql(AssertSqlSafe(sql))).await?;
     db.close().await?;
     Ok(())
 }
