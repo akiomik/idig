@@ -60,6 +60,10 @@ const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// # Errors
 /// Returns an error if a symbolic link or something other than a regular
 /// file is at `path`, or if it cannot be opened
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the backup moves onto `Root` in step 2 of #198"
+)]
 pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
     #[expect(
         clippy::disallowed_methods,
@@ -202,6 +206,10 @@ fn is_real_dir(path: &Path) -> Result<bool> {
 ///
 /// # Errors
 /// Returns an error if `path` is a symbolic link or cannot be checked
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the backup moves onto `Root` in step 2 of #198"
+)]
 fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => bail!(

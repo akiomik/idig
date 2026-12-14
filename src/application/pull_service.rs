@@ -57,7 +57,13 @@ impl PullService {
             .await
             .with_context(|| format!("Failed to access {root} on the device"))?;
 
-        fs::create_dir_all(output_dir).with_context(|| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the output directory is your choice, so links on the way to it are \
+                      followed; below it, `Root` follows none"
+        )]
+        let created = fs::create_dir_all(output_dir);
+        created.with_context(|| {
             format!(
                 "Failed to create output directory: {}",
                 output_dir.display()

@@ -247,6 +247,10 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let manifest_path = backup_path.join("Manifest.db");
     // A link there is not followed, so a broken one is not missing: opening
     // the database refuses it (#145).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reading the backup moves onto `Root` in step 2 of #198"
+    )]
     match fs::symlink_metadata(&manifest_path) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

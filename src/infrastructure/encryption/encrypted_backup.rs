@@ -282,6 +282,10 @@ impl Registry {
 }
 
 /// Removes a database and the journal files `SQLite` may have left next to it
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the decrypted copy of Manifest.db is kept by path in the temporary directory until step 4 of #198 changes how it is read"
+)]
 fn remove_database_files(path: &Path) {
     // Best effort: most of these files usually do not exist.
     for suffix in DATABASE_FILE_SUFFIXES {

@@ -45,6 +45,10 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
         if path == destination {
             continue;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`device backup` writes by path until step 3 of #198 moves it onto `Root`"
+        )]
         let checked = fs::symlink_metadata(&path);
         match checked {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
@@ -66,6 +70,10 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
 /// removed is added to the error rather than left behind silently. One being
 /// written when idig is stopped is still left behind (#139).
 pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`device backup` writes by path until step 3 of #198 moves it onto `AtomicFile`"
+    )]
     let removed = fs::remove_file(partial);
     match removed {
         Ok(()) => error,
@@ -219,6 +227,11 @@ impl SourceDir {
         let mut current = existing.to_path_buf();
         for component in missing.into_iter().rev() {
             current.push(component);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the output directory is your choice, so links on the way to it are \
+                          followed; each directory is checked as it is created"
+            )]
             let created = fs::create_dir(&current);
             match created {
                 Ok(()) => {}
