@@ -51,7 +51,9 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
 
    idig creates the output directory itself, with the permissions `0700` and
    without the access control entries that the directory above it passes on,
-   and refuses one that already exists. So nothing that was there before is
+   and refuses one that already exists. On a volume that keeps no
+   permissions, such as a FAT or exFAT drive, anyone who can reach the volume
+   can read it. So nothing that was there before is
    replaced, and nothing that someone else put there is followed. Extracted
    files are created with the permissions `0600`, less your umask, whatever
    the backup stored. To share a file, change its permissions afterwards.

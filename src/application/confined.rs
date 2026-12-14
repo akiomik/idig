@@ -23,7 +23,7 @@
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fchmod, fstat, mkdirat, openat, renameat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, chmodat, fstat, mkdirat, openat, renameat,
     statat, unlinkat,
 };
 use rustix::io::Errno;
@@ -325,10 +325,10 @@ impl Root {
     /// directory, so no earlier file can be replaced, and nothing that
     /// someone else put there is followed. The access control entries that
     /// the output directory inherited from the directory above are removed
-    /// before anything is created in it, and it gets the permission bits
-    /// `0700`, whatever the umask. So nothing created in it inherits any
-    /// entries, and only its permission bits decide who else can reach in
-    /// (#203).
+    /// before anything is created in it, and it is given the permission
+    /// bits `0700`, whatever the umask. So nothing created in it inherits
+    /// any entries, and only its permission bits decide who else can reach
+    /// in (#203), on a volume that keeps them (#212).
     ///
     /// Until they are removed, those entries may let others in for an
     /// instant, and someone who can write to the directory above can put
@@ -464,8 +464,10 @@ impl Root {
                 self.path.display()
             ));
         }
+        // Through `.`, as `fchmod` refuses a descriptor that is open only
+        // for searching on Linux, where tests run too
         if Mode::from_raw_mode(stat.st_mode) != NEW_OUTPUT_MODE {
-            fchmod(&self.fd, NEW_OUTPUT_MODE)
+            chmodat(&self.fd, ".", NEW_OUTPUT_MODE, AtFlags::empty())
                 .map_err(io::Error::from)
                 .with_context(context)?;
         }
