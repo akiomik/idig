@@ -28,10 +28,11 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
-use std::fs::File;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 
 /// How many temporary names `AtomicFile::create` tries before giving up
@@ -234,18 +235,103 @@ impl Root {
     /// # Errors
     /// Returns an error if `path` is not a directory or cannot be opened
     pub fn open_ambient(path: &Path) -> Result<Self> {
-        let at = if path.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            path
-        };
-        let fd = open_dir(CWD, at, OFlags::empty())
+        let fd = open_dir(CWD, or_current(path), OFlags::empty())
             .map_err(io::Error::from)
             .with_context(|| format!("Failed to open {}", path.display()))?;
         Ok(Self {
             fd,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Opens the directory at `path`, creating it and the directories on the
+    /// way to it that are missing
+    ///
+    /// The part of `path` that exists is opened as with
+    /// [`Root::open_ambient`], following links, as it is your choice. Each
+    /// missing directory is then created through the one above it, and
+    /// opened without following a link. So a directory on the way that is
+    /// swapped for a link once it is opened, or a link swapped in for a
+    /// directory just created, cannot make anything be created elsewhere
+    /// (#200). `..` is resolved as the system would. `check` is called with
+    /// each directory before anything is created in it, and with the last.
+    ///
+    /// Known gap: a link that someone who can write to a directory on the
+    /// way puts there before it is opened, or before a missing directory is
+    /// created at its name, is followed, as before (#200).
+    ///
+    /// # Errors
+    /// Returns an error if something other than a directory is at `path`, a
+    /// directory cannot be created, opened or checked, or `check` fails
+    pub fn create_ambient(path: &Path, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
+        let mut existing = path;
+        let mut missing = Vec::new();
+        // Something whose attributes cannot be read, for example because an
+        // access control list denies it, is there, and is opened below.
+        while fs::metadata(or_current(existing))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let (Some(parent), Some(last)) = (existing.parent(), existing.components().next_back())
+            else {
+                break;
+            };
+            missing.push(last);
+            existing = parent;
+        }
+        if missing.is_empty()
+            && fs::metadata(or_current(existing)).is_ok_and(|metadata| !metadata.is_dir())
+        {
+            anyhow::bail!(
+                "Failed to create output directory: {}: something other than a directory is \
+                 there",
+                path.display()
+            );
+        }
+        let mut current = Self::open_ambient(existing)?;
+        check(&current)?;
+        for component in missing.into_iter().rev() {
+            current = match component {
+                Component::Normal(name) => current.create_ambient_dir(name, path)?,
+                // `..`, which the system resolves from where the directory
+                // really is
+                other => current.open_ambient_dir(other.as_os_str())?,
+            };
+            check(&current)?;
+        }
+        Ok(Self {
+            fd: current.fd,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Creates the directory `name` in this one, on the way to the output
+    /// directory `output`, and opens it
+    fn create_ambient_dir(&self, name: &OsStr, output: &Path) -> Result<Self> {
+        match mkdirat(&self.fd, name, DIR_MODE) {
+            Ok(()) => self.open_new_dir(name),
+            // Created in the meantime, as by another run into the same
+            // output, so opened as it would have been had it been there
+            Err(Errno::EXIST) => self.open_ambient_dir(name),
+            Err(error) => Err(io::Error::from(error)).with_context(|| {
+                format!("Failed to create output directory: {}", output.display())
+            }),
+        }
+    }
+
+    /// Opens the directory `name` in this one, following a link
+    fn open_ambient_dir(&self, name: &OsStr) -> Result<Self> {
+        let path = self.path.join(name);
+        let fd = open_dir(&self.fd, name, OFlags::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", path.display()))?;
+        Ok(Self { fd, path })
+    }
+
+    /// Opens the directory `name` that this run has just created in this
+    /// one, without following a link: a link there now was swapped in by
+    /// someone else
+    fn open_new_dir(&self, name: &OsStr) -> Result<Self> {
+        self.opened_subdir(name, open_dir(&self.fd, name, OFlags::NOFOLLOW))
     }
 
     /// The path that this directory was opened at, for messages
@@ -370,13 +456,20 @@ impl Root {
             }
             result => result,
         };
+        self.opened_subdir(OsStr::new(name.as_str()), opened)
+    }
+
+    /// Returns the directory `name` in this one, which `opened` opened
+    /// without following a link, or the error for what is there instead
+    fn opened_subdir(&self, name: &OsStr, opened: Result<OwnedFd, Errno>) -> Result<Self> {
+        let path = self.path.join(name);
         match opened {
             Ok(fd) => Ok(Self { fd, path }),
             // `NOFOLLOW` refuses a link with `ELOOP`. Linux checks
             // `DIRECTORY` first, and refuses a link with `ENOTDIR`.
             Err(Errno::LOOP) => Err(refuse_link(&path)),
             Err(Errno::NOTDIR) => {
-                let file_type = statat(&self.fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                let file_type = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
                     .map(|stat| FileType::from_raw_mode(stat.st_mode));
                 if file_type == Ok(FileType::Symlink) {
                     Err(refuse_link(&path))
@@ -392,6 +485,15 @@ impl Root {
     /// Opens the directory `name` in this one without following a link
     fn open_subdir(&self, name: &Name) -> Result<OwnedFd, Errno> {
         open_dir(&self.fd, name.as_str(), OFlags::NOFOLLOW)
+    }
+}
+
+/// Returns `path`, or `.` if it is empty, as the parent of a relative name is
+fn or_current(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
     }
 }
 
@@ -652,6 +754,7 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
+    use std::cell::RefCell;
     use std::fs;
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -921,6 +1024,93 @@ mod tests {
             Some(format!(
                 "Failed to create a temporary file next to {}: Permission denied (os error 13)",
                 read_only.join("file").display()
+            ))
+        );
+        Ok(())
+    }
+
+    /// The directories missing on the way to an output directory are created
+    /// through the one above each, which was checked. So a directory on the
+    /// way that is swapped for a link once it is checked does not make them
+    /// be created where the link leads (#200).
+    #[test]
+    fn test_create_ambient_creates_through_what_it_checked() -> Result<()> {
+        let temp = TempDir::new()?;
+        let relay = temp.path().join("relay");
+        let moved = temp.path().join("moved");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir(&relay)?;
+        fs::create_dir(&elsewhere)?;
+        let checked = RefCell::new(Vec::new());
+
+        let root = Root::create_ambient(&relay.join("new/sub"), |dir| {
+            checked.borrow_mut().push(dir.path().to_path_buf());
+            if dir.path() == relay {
+                fs::rename(&relay, &moved)?;
+                symlink(&elsewhere, &relay)?;
+            }
+            Ok(())
+        })?;
+
+        assert!(moved.join("new/sub").is_dir());
+        assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
+        assert_eq!(root.path(), relay.join("new/sub"));
+        let created = Root::open_ambient(&moved.join("new/sub"))?;
+        assert_eq!(root.identity()?, created.identity()?);
+        assert_eq!(
+            checked.into_inner(),
+            [relay.clone(), relay.join("new"), relay.join("new/sub")]
+        );
+        Ok(())
+    }
+
+    /// The part of the path that exists is opened as given, following
+    /// links, as the output directory is your choice. So is `..` in the part
+    /// that is created, as the system would, and `.` is passed over.
+    #[test]
+    fn test_create_ambient_follows_the_path_as_given() -> Result<()> {
+        let temp = TempDir::new()?;
+        let real = temp.path().join("real");
+        fs::create_dir(&real)?;
+        symlink(&real, temp.path().join("link"))?;
+
+        let root = Root::create_ambient(&temp.path().join("link/a/./../b"), |_| Ok(()))?;
+
+        assert!(real.join("a").is_dir());
+        assert!(real.join("b").is_dir());
+        assert_eq!(root.path(), temp.path().join("link/a/./../b"));
+        assert_eq!(
+            root.identity()?,
+            Root::open_ambient(&real.join("b"))?.identity()?
+        );
+        let existing = Root::create_ambient(&temp.path().join("link"), |_| Ok(()))?;
+        assert_eq!(existing.identity()?, Root::open_ambient(&real)?.identity()?);
+        Ok(())
+    }
+
+    /// A directory that this run has just created, and that is a link by
+    /// the time it is opened, was swapped by someone else, and is refused
+    /// rather than followed (#200)
+    #[test]
+    fn test_open_new_dir_refuses_what_replaced_it() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        fs::create_dir(temp.path().join("elsewhere"))?;
+        symlink(temp.path().join("elsewhere"), temp.path().join("link"))?;
+        fs::write(temp.path().join("file"), "")?;
+
+        assert_eq!(
+            message(root.open_new_dir(OsStr::new("link"))),
+            Some(format!(
+                "Refusing to follow a symbolic link in the output directory: {}",
+                temp.path().join("link").display()
+            ))
+        );
+        assert_eq!(
+            message(root.open_new_dir(OsStr::new("file"))),
+            Some(format!(
+                "Not a directory: {}",
+                temp.path().join("file").display()
             ))
         );
         Ok(())

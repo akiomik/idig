@@ -6,7 +6,6 @@ use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
 use rustix::fs::Mode;
-use std::fs;
 use std::path::Path;
 
 /// The permission bits of a pulled file, less any that the umask removes, as
@@ -60,19 +59,7 @@ impl PullService {
             .await
             .with_context(|| format!("Failed to access {root} on the device"))?;
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the output directory is your choice, so links on the way to it are \
-                      followed, which #200 is to narrow; below it, `Root` follows none"
-        )]
-        let created = fs::create_dir_all(output_dir);
-        created.with_context(|| {
-            format!(
-                "Failed to create output directory: {}",
-                output_dir.display()
-            )
-        })?;
-        let output = Root::open_ambient(output_dir)?;
+        let output = Root::create_ambient(output_dir, |_| Ok(()))?;
 
         let mut result = PullResult::default();
         let mut written = WrittenFiles::default();
@@ -285,6 +272,7 @@ mod tests {
     use predicates::path;
     use pretty_assertions::assert_eq;
     use std::collections::{BTreeMap, HashSet};
+    use std::fs;
     use std::io::ErrorKind;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
