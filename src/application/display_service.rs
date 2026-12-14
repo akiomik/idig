@@ -59,9 +59,11 @@ pub struct Results<W>(W);
 
 /// Text that idig writes to stderr, which only this module makes
 ///
-/// Outside it, only idig's own fixed text can be made into one. So a name
-/// from a backup or a device reaches stderr only as this module shows it,
-/// with `escape_text` (#163).
+/// Outside it, only text that lives as long as idig can be made into one,
+/// which is idig's own fixed text: clippy refuses `Box::leak`,
+/// `String::leak` and `Vec::leak`, which could make such text of a name, and
+/// only unsafe code could otherwise. So a name from a backup or a device
+/// reaches stderr only as this module shows it, with `escape_text` (#163).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message(Cow<'static, str>);
 
@@ -130,8 +132,8 @@ pub fn print_line(message: &Message) {
 /// Such a name may have been crafted. Printed as they are, control
 /// characters in it could send escape sequences to the terminal, or add
 /// lines to a table to forge rows (#147). Characters that print as nothing,
-/// or that change the direction of text, could make it read as another name
-/// (#163). So these are shown as escapes:
+/// or that change the direction of text, could hide in it, so that it reads
+/// as another name (#163). So these are shown as escapes:
 /// - C0 and C1 controls and DEL, as `\n`, `\r`, `\t` or `\u{1b}`;
 /// - line and paragraph separators, U+FFF9–U+FFFB, and the default-ignorable
 ///   code points of Unicode, such as U+200B, U+FEFF and the marks,
@@ -139,44 +141,52 @@ pub fn print_line(message: &Message) {
 ///   as `\u{200b}`;
 /// - a backslash, as `\\`, so that every escape reads back to one text.
 ///
-/// Joiners and variation selectors, which emoji and scripts such as Persian
-/// need, are kept after a character shown that is not ASCII. At the start,
-/// after ASCII or after an escape, they are escaped, so that `sms\u{200d}.db`
-/// does not show as `sms.db`. Tag characters are kept only in an emoji tag
-/// sequence, as in the flag of England.
+/// Some default-ignorable characters are kept where text needs them, and
+/// only there, so that they are never next to ASCII nor at the start:
+/// - a zero width joiner between two pictographs, in an emoji sequence;
+/// - a zero width joiner or non-joiner between two letters of one script
+///   that uses them: Arabic, Syriac, the scripts of India and Sri Lanka,
+///   Myanmar and Khmer;
+/// - an emoji or text presentation selector after a pictograph;
+/// - a standardized or ideographic variation selector after an ideograph,
+///   and a Mongolian one after a Mongolian letter;
+/// - tag characters in the flags of England, Scotland and Wales, the three
+///   tag sequences that Unicode recommends. A terminal that does not know a
+///   tag sequence shows only the black flag.
 ///
-/// Everything else is shown as it is, so that ordinary names stay readable.
-/// So a name in a script other than Latin can still hide a joiner or a
-/// selector after a letter: telling every use of them apart would need far
-/// more of Unicode's data. And letters that are read from right to left can
-/// change places with the text beside them, in a terminal that lays such
-/// text out; the README says so.
+/// So within an emoji sequence, or a word in one of those scripts, a name
+/// can still hide a joiner or a selector from a terminal that does not show
+/// it. Everything else is shown as it is, so that ordinary names stay
+/// readable. Characters that look like others, such as U+00A0 and a space,
+/// or Cyrillic and Latin letters, are not told apart. And letters that are
+/// read from right to left can change places with the text beside them, in
+/// a terminal that lays such text out; the README says so.
 #[must_use]
 fn escape_text(text: &str) -> Cow<'_, str> {
     let mut escaped: Option<String> = None;
-    // Whether the last character shown, or the end of the last escape, is
-    // ASCII. At the start, nothing that a joiner could join is shown.
-    let mut after_ascii = true;
-    // The tag characters still to come in an emoji tag sequence
+    // The last character shown, as a joiner or selector after it sees it.
+    // At the start, nothing that one could join or select is shown.
+    let mut before = Before::Nothing;
+    // The tag characters still to come in a flag that Unicode recommends
     let mut tags = 0_usize;
     for (index, character) in text.char_indices() {
+        let rest = text
+            .get(index.saturating_add(character.len_utf8())..)
+            .unwrap_or_default();
         let keep = if tags > 0 {
             tags = tags.saturating_sub(1);
             true
         } else {
-            !needs_escape(character, after_ascii)
+            !needs_escape(character, before, rest.chars().next())
         };
-        if character == BLACK_FLAG {
-            tags = tag_sequence_len(
-                text.get(index.saturating_add(character.len_utf8())..)
-                    .unwrap_or_default(),
-            );
-        }
         if keep {
+            if character == BLACK_FLAG {
+                tags = recommended_tag_sequence_len(rest);
+            }
             if let Some(shown) = &mut escaped {
                 shown.push(character);
             }
-            after_ascii = character.is_ascii();
+            before = Before::shown(character);
             continue;
         }
         let shown = escaped.get_or_insert_with(|| {
@@ -191,7 +201,7 @@ fn escape_text(text: &str) -> Cow<'_, str> {
             '\\' => shown.push_str("\\\\"),
             _ => shown.extend(character.escape_unicode()),
         }
-        after_ascii = true;
+        before = Before::Nothing;
     }
     escaped.map_or(Cow::Borrowed(text), Cow::Owned)
 }
@@ -205,37 +215,151 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", escape_text(text).replace('"', "\\u{22}"))
 }
 
+/// The last character that `escape_text` showed, as a joiner or a selector
+/// after it sees it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// Nothing that a joiner or a selector is kept after: the start, an
+    /// escape, ASCII, a joiner or a selector, or any other character not
+    /// below
+    Nothing,
+    /// A pictograph, which a presentation selector can follow, and a joiner
+    /// can join to another
+    Pictograph,
+    /// A pictograph with its presentation selector, which a joiner can join
+    /// to another
+    Presented,
+    /// An ideograph, which a variation selector can follow
+    Ideograph,
+    /// A Mongolian letter, which a Mongolian variation selector can follow
+    Mongolian,
+    /// A character of a script that joins its letters, which a joiner or
+    /// non-joiner can join to or keep apart from another of the same script,
+    /// named by the first code point of its block
+    Joining(u32),
+}
+
+impl Before {
+    /// Returns what a joiner or a selector sees once `character` is shown
+    fn shown(character: char) -> Self {
+        // Other joiners and selectors, and tag characters, are in none of the
+        // ranges below, so nothing is kept after them.
+        match character {
+            '\u{fe0e}' | '\u{fe0f}' => Self::Presented,
+            _ if is_pictograph(character) => Self::Pictograph,
+            _ if is_ideograph(character) => Self::Ideograph,
+            '\u{1820}'..='\u{18aa}' => Self::Mongolian,
+            _ => joining_block(character).map_or(Self::Nothing, Self::Joining),
+        }
+    }
+}
+
+/// Returns whether `character` is in the blocks of pictographs and symbols
+/// that emoji come from
+///
+/// This covers every pictograph that Unicode joins into an emoji sequence,
+/// or gives an emoji form, and also symbols that are none. A joiner or a
+/// selector between such symbols is kept too, but cannot make a name look
+/// like one in letters.
+const fn is_pictograph(character: char) -> bool {
+    matches!(
+        character,
+        '\u{a9}'
+            | '\u{ae}'
+            | '\u{203c}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2190}'..='\u{21ff}'
+            | '\u{2300}'..='\u{23ff}'
+            | '\u{24c2}'
+            | '\u{25a0}'..='\u{27bf}'
+            | '\u{2900}'..='\u{297f}'
+            | '\u{2b00}'..='\u{2bff}'
+            | '\u{3030}'
+            | '\u{303d}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
+}
+
+/// Returns whether `character` is a CJK ideograph, which a variation
+/// selector can select a form of
+const fn is_ideograph(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}'
+    )
+}
+
+/// Returns the first code point of the block of `character`, if it is in a
+/// script whose letters a joiner or a non-joiner joins or keeps apart:
+/// Arabic, with its supplements and presentation forms, Syriac, the scripts
+/// of India and Sri Lanka from Devanagari to Sinhala, a block each, Myanmar
+/// and Khmer
+fn joining_block(character: char) -> Option<u32> {
+    match character {
+        '\u{600}'..='\u{6ff}'
+        | '\u{750}'..='\u{77f}'
+        | '\u{870}'..='\u{8ff}'
+        | '\u{fb50}'..='\u{fdff}'
+        | '\u{fe70}'..='\u{fefe}' => Some(0x600),
+        '\u{700}'..='\u{74f}' => Some(0x700),
+        '\u{900}'..='\u{dff}' => Some(u32::from(character) & !0x7f),
+        '\u{1000}'..='\u{109f}' => Some(0x1000),
+        '\u{1780}'..='\u{17ff}' => Some(0x1780),
+        _ => None,
+    }
+}
+
 /// U+1F3F4, the black flag that starts an emoji tag sequence
 const BLACK_FLAG: char = '\u{1f3f4}';
 
-/// Returns how many characters the emoji tag sequence at the start of
-/// `rest` has, or 0 if there is none: tag characters from U+E0020 to
-/// U+E007E, ended by U+E007F
-fn tag_sequence_len(rest: &str) -> usize {
-    let mut len = 0_usize;
-    for character in rest.chars() {
-        match character {
-            '\u{e0020}'..='\u{e007e}' => len = len.saturating_add(1),
-            '\u{e007f}' if len > 0 => return len.saturating_add(1),
-            _ => return 0,
-        }
-    }
-    0
+/// The tag sequences that Unicode recommends after the black flag, each the
+/// code of a subdivision in tag letters, and the cancel tag
+const RECOMMENDED_FLAGS: [&str; 3] = [
+    // England, `gbeng`
+    "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    // Scotland, `gbsct`
+    "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    // Wales, `gbwls`
+    "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
+/// Returns how many tag characters the flag at the start of `rest` has, after
+/// the black flag, if it is one that Unicode recommends, or 0
+fn recommended_tag_sequence_len(rest: &str) -> usize {
+    RECOMMENDED_FLAGS
+        .iter()
+        .find(|flag| rest.starts_with(**flag))
+        .map_or(0, |flag| flag.chars().count())
 }
 
-/// Returns whether `escape_text` escapes `character`, where `after_ascii`
-/// says whether what is shown before it ends in ASCII
-const fn needs_escape(character: char, after_ascii: bool) -> bool {
+/// Returns whether `escape_text` escapes `character`, which comes after what
+/// `before` says and before `next`
+fn needs_escape(character: char, before: Before, next: Option<char>) -> bool {
+    let joins_script =
+        || matches!(before, Before::Joining(block) if next.and_then(joining_block) == Some(block));
     match character {
         '\\' => true,
-        // Zero width non-joiner and joiner, and the variation selectors:
-        // Mongolian, standard and ideographic
-        '\u{200c}'
-        | '\u{200d}'
-        | '\u{180b}'..='\u{180d}'
-        | '\u{180f}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{e0100}'..='\u{e01ef}' => after_ascii,
+        // Zero width joiner, in an emoji sequence or a word
+        '\u{200d}' => {
+            let joins_pictographs = matches!(before, Before::Pictograph | Before::Presented)
+                && next.is_some_and(is_pictograph);
+            !joins_pictographs && !joins_script()
+        }
+        // Zero width non-joiner
+        '\u{200c}' => !joins_script(),
+        // Text and emoji presentation selectors
+        '\u{fe0e}' | '\u{fe0f}' => before != Before::Pictograph,
+        // Standardized and ideographic variation selectors
+        '\u{fe00}'..='\u{fe0d}' | '\u{e0100}'..='\u{e01ef}' => before != Before::Ideograph,
+        // Mongolian free variation selectors
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => before != Before::Mongolian,
         _ => {
             character.is_control()
                 || is_default_ignorable(character)
@@ -821,6 +945,7 @@ mod tests {
         BackupDevice, ConnectionType, Domain, ExtractError, FileFlags, FileId, PullError,
         RelativePath,
     };
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn create_test_file(id: &str, domain: &str, path: &str) -> Result<File> {
@@ -1305,10 +1430,45 @@ mod tests {
             ("1\u{fe0f}\u{20e3}", "1\\u{fe0f}\u{20e3}"),
             ("a\u{e0100}", "a\\u{e0100}"),
             ("\u{200b}\u{200d}", "\\u{200b}\\u{200d}"),
-            // Tag characters outside an emoji tag sequence
+            // Joiners that join nothing that needs them: after a letter of a
+            // script that does not use them, before ASCII or at the end,
+            // between two scripts, or twice
+            ("é\u{200d}x", "é\\u{200d}x"),
+            ("é\u{200d}é", "é\\u{200d}é"),
+            ("日\u{200c}本", "日\\u{200c}本"),
+            ("👨\u{200d}", "👨\\u{200d}"),
+            ("👨\u{200d}a", "👨\\u{200d}a"),
+            ("👨\u{200d}\u{200d}👩", "👨\\u{200d}\\u{200d}👩"),
+            ("ب\u{200c}", "ب\\u{200c}"),
+            ("ب\u{200c}a", "ب\\u{200c}a"),
+            ("ب\u{200c}क", "ب\\u{200c}क"),
+            ("क\u{200c}ক", "क\\u{200c}ক"),
+            ("ܐ\u{200c}ب", "ܐ\\u{200c}ب"),
+            ("ب\u{200d}👩", "ب\\u{200d}👩"),
+            // Selectors after a character they do not select a form of, or
+            // twice
+            ("é\u{fe0f}", "é\\u{fe0f}"),
+            ("é\u{fe00}", "é\\u{fe00}"),
+            ("👍\u{fe0f}\u{fe0f}", "👍\u{fe0f}\\u{fe0f}"),
+            ("あ\u{e0100}", "あ\\u{e0100}"),
+            ("葛\u{e0100}\u{e0101}", "葛\u{e0100}\\u{e0101}"),
+            ("é\u{180b}", "é\\u{180b}"),
+            ("葛\u{fe0f}", "葛\\u{fe0f}"),
+            // Tag characters outside the three flags that Unicode recommends:
+            // a terminal that does not know a tag sequence shows only the
+            // black flag
             ("a\u{e0067}\u{e007f}", "a\\u{e0067}\\u{e007f}"),
             ("🏴\u{e0067}\u{e0062}", "🏴\\u{e0067}\\u{e0062}"),
             ("🏴\u{e007f}", "🏴\\u{e007f}"),
+            ("🏴\u{e0020}\u{e007f}", "🏴\\u{e0020}\\u{e007f}"),
+            (
+                "🏴\u{e0075}\u{e0073}\u{e0063}\u{e0061}\u{e007f}",
+                "🏴\\u{e0075}\\u{e0073}\\u{e0063}\\u{e0061}\\u{e007f}",
+            ),
+            (
+                "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}",
+                "🏴\\u{e0067}\\u{e0062}\\u{e0065}\\u{e006e}\\u{e0067}",
+            ),
         ];
         for (text, shown) in cases {
             assert_eq!(escape_text(text), shown, "{text:?}");
@@ -1319,18 +1479,28 @@ mod tests {
     #[test]
     fn test_escape_keeps_what_names_need() {
         for text in [
-            // A family, a thumb with its emoji form, and a rainbow flag
+            // A family, a thumb with its emoji form, a rainbow flag, a
+            // couple with a heart, and a technologist with a skin tone
             "👨\u{200d}👩\u{200d}👧",
             "👍\u{fe0f}",
             "🏳\u{fe0f}\u{200d}🌈",
-            // Persian and Devanagari
+            "👩\u{200d}❤\u{fe0f}\u{200d}👨",
+            "🧑\u{1f3fd}\u{200d}💻",
+            "❤\u{fe0f}",
+            // Persian, Devanagari, Syriac, Myanmar and Khmer
             "می\u{200c}خواهم",
             "क्\u{200d}ष",
-            // An ideographic and a Mongolian variation
+            "ܐ\u{200c}ܒ",
+            "က\u{200c}ခ",
+            "ក\u{200c}ខ",
+            // Ideographic, standard and Mongolian variations
             "葛\u{e0100}",
+            "神\u{fe00}",
             "ᠠ\u{180b}",
-            // The flag of England
+            // The flags of England, Scotland and Wales
             "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "🏴\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
             // Spaces that show as spaces
             "a\u{3000}b\u{a0}c",
         ] {
@@ -1368,6 +1538,70 @@ mod tests {
         }
         text.push_str(rest);
         text
+    }
+
+    /// Every text of up to three characters from a set chosen to meet each
+    /// rule of `escape_text` reads back from how it is shown, is shown
+    /// differently from every other, and keeps a character that prints as
+    /// nothing only after a character that is not ASCII, and a joiner only
+    /// before one too (#163)
+    #[test]
+    fn test_escape_short_texts() {
+        let characters = [
+            'a',
+            'é',
+            '\\',
+            'n',
+            'u',
+            '{',
+            '}',
+            '\n',
+            '\u{1b}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{180b}',
+            '👨',
+            'ب',
+            '葛',
+            'ᠠ',
+            '🏴',
+            '\u{e0067}',
+            '\u{e007f}',
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..3 {
+            last = last
+                .iter()
+                .flat_map(|text| {
+                    characters
+                        .iter()
+                        .map(move |&character| format!("{text}{character}"))
+                })
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        let mut shown_texts = HashSet::new();
+        for text in &texts {
+            let shown = escape_text(text);
+            assert_eq!(unescape(&shown), *text, "{text:?}");
+            assert!(shown_texts.insert(shown.clone().into_owned()), "{text:?}");
+            let shown: Vec<char> = shown.chars().collect();
+            for (index, &character) in shown.iter().enumerate() {
+                if is_default_ignorable(character) {
+                    let before = index.checked_sub(1).and_then(|before| shown.get(before));
+                    assert!(before.is_some_and(|before| !before.is_ascii()), "{text:?}");
+                }
+                if matches!(character, '\u{200c}' | '\u{200d}') {
+                    let after = shown.get(index.saturating_add(1));
+                    assert!(after.is_some_and(|after| !after.is_ascii()), "{text:?}");
+                }
+            }
+        }
+        assert_eq!(texts.len(), 1 + 22 + 22 * 22 + 22 * 22 * 22);
     }
 
     /// Every escape reads back to the one text it came from (#163)
