@@ -11,6 +11,10 @@ A tool for extracting files from iPhone backups.
 * macOS 12.3 or later. idig asks macOS not to follow a symbolic link anywhere
   in a path below a backup, which older versions cannot do, so it checks this
   when it starts and stops on an older version.
+* In a terminal that lays out text read from right to left, such letters at
+  the end of one cell of a table and the start of the next can change places
+  across the border between them. Escaping them would make names in those
+  scripts unreadable.
 
 ## Installation
 
@@ -77,6 +81,38 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
    any directory on the way to it. Someone who can could put a link there and
    make files go elsewhere. New files also get the access control entries
    that the existing directory passes on, which can let others read them.
+
+### How Names Are Shown
+
+Names from a backup or a device may have been crafted, so idig does not print
+every character in them as it is:
+
+- Characters that could control the terminal, and those that Unicode says may
+  print as nothing (its default-ignorable characters), are shown as escapes:
+  `\n`, `\r`, `\t`, or `\u{…}` with the code point, such as `\u{200b}` for a
+  zero width space. So are line and paragraph separators, and the marks that
+  change the direction of text.
+- A backslash is shown as `\\`. So a name reads back to exactly one name: undo
+  `\\`, `\n`, `\r`, `\t` and `\u{…}`.
+- Joiners and selectors, which are among them, are kept only where emoji and
+  some scripts need them. A joiner is kept between two pictographs of an emoji
+  sequence, or between two letters of Arabic, Syriac, the scripts of India and
+  Sri Lanka, Myanmar or Khmer. A selector is kept after the pictograph,
+  ideograph or Mongolian letter that it chooses a form of, as in `❤️.jpg`.
+  Tag characters are kept only in the flags of England, Scotland and Wales.
+
+So no default-ignorable character is kept at the start of a name or right
+after ASCII, and no joiner right before ASCII. A name can still hide one
+inside an emoji sequence or a word in those scripts, or right after one of
+those characters, from a terminal that does not show it. Some marks that are
+not default-ignorable may print as nothing too, such as the invisible stackers
+of Myanmar and Khmer; they are shown as they are
+([#226](https://github.com/akiomik/idig/issues/226)). And characters that look
+alike are shown as they are, such as U+00A0 and a space, or Cyrillic and Latin
+letters.
+
+`--domain-exact` and `--path-exact` match names as they are stored, not as they
+are shown.
 
 ### Encrypted Backups
 

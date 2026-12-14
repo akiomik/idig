@@ -11,7 +11,7 @@
 
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
-use idig::application::display_service::{print_message, stdout};
+use idig::application::display_service::{Message, print_line, print_message, stdout};
 #[cfg(target_os = "macos")]
 use idig::application::system::ensure_supported;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
@@ -53,7 +53,7 @@ async fn main() -> process::ExitCode {
             // An error can quote names from a backup or a device (#147). As
             // when Rust prints an error returned from `main`, a failure to
             // write it is ignored, so that the exit code stays 1.
-            print_message(&format_args!("{}\n", display_service.format_error(&error)));
+            print_line(&display_service.format_error(&error));
             process::ExitCode::FAILURE
         }
     }
@@ -219,18 +219,14 @@ async fn run_device_command(
             let device_backup = DeviceBackup::new();
             let device = device_backup.device_details(&provider).await?;
 
-            print_message(&format_args!(
-                "{}\n",
-                display_service.format_backup_start(&device, &output)
-            ));
+            print_line(&display_service.format_backup_start(&device, &output));
 
             let summary = device_backup
                 .run(&provider, device, &output, |update| {
-                    let line = display_service.format_backup_progress(&update);
-                    print_message(&format_args!("\r{line:<60}"));
+                    print_message(&display_service.format_backup_progress(&update));
                 })
                 .await;
-            print_message(&"\n");
+            print_message(&Message::LINE_BREAK);
             // A failed backup is reported as such, even where stdout could
             // not be reached either.
             let summary = summary?;
@@ -301,7 +297,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
         remove_decrypted_manifests_on_signal()?;
-        print_message(&"Unlocking the encrypted backup. This takes a few seconds.\n");
+        print_message(&Message::UNLOCKING);
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
         let db = DatabaseConnection::open(manifest.path()).await?;
@@ -334,7 +330,7 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
             if received.recv().await.is_some() {
                 remove_decrypted_manifests();
                 // A failure to write must not end this task before it exits.
-                print_message(&"\n");
+                print_message(&Message::LINE_BREAK);
                 process::exit(status);
             }
         });

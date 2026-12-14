@@ -38,6 +38,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   otherwise. Before, the release binaries ran on macOS 10.12 and later on
   Intel, and on macOS 11 and later on Apple silicon
   ([#217](https://github.com/akiomik/idig/pull/217)).
+- **Breaking:** names from a backup or a device, and error messages, show a
+  backslash as `\\`, so that every escape reads back to one name. Before, a
+  name holding the text `\n` showed as one holding a newline. The warnings
+  about rows of Manifest.db that `search` and `extract` skip show the file ID
+  and path as other names are shown, with a double quote in them as `\u{22}`
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224)).
 
 ### Fixed
 
@@ -53,6 +60,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
+- Names from a backup or a device are shown with the characters that Unicode
+  says may print as nothing escaped too, its default-ignorable characters,
+  such as U+200B, U+FEFF, the soft hyphen, the Hangul fillers and tag
+  characters, so that they cannot hide in a name, as in `sms\u{200b}.db`,
+  which looked like `sms.db`. Joiners and variation selectors stay only where
+  emoji and some scripts need them, never at the start or right after ASCII,
+  and tag characters only in the flags of England, Scotland and Wales. So a
+  name can still hide one inside an emoji sequence or a word in those
+  scripts; the README says where. Invisible stackers and characters that look
+  alike are shown as they are
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224),
+  [#226](https://github.com/akiomik/idig/issues/226)).
 - `list`, `search` and `extract` open a backup's directory once, and read its
   files through it. macOS then refuses a symbolic link at any file, or at any
   directory on the way to it, in the same call that opens the file. Before,

@@ -38,14 +38,62 @@ use tabled::{Table, Tabled, settings::Style};
 /// Returns a failure to duplicate descriptor 1, such as EMFILE when idig
 /// has too many files open
 #[inline]
-pub fn stdout() -> io::Result<LineWriter<fs::File>> {
+pub fn stdout() -> io::Result<Results<LineWriter<fs::File>>> {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place that reaches stdout, to duplicate it"
     )]
     let stdout = io::stdout();
     let duplicate = stdout.as_fd().try_clone_to_owned()?;
-    Ok(LineWriter::new(fs::File::from(duplicate)))
+    Ok(Results(LineWriter::new(fs::File::from(duplicate))))
+}
+
+/// Where a command writes its results: stdout, from `stdout()`, outside
+/// tests
+///
+/// Only this module can write to it, through the `display_` functions of
+/// `DisplayService`, which show names from a backup or a device with
+/// `escape_text`. So such a name reaches stdout only escaped (#163).
+#[derive(Debug)]
+pub struct Results<W>(W);
+
+/// Text that idig writes to stderr, which only this module makes
+///
+/// Outside it, none can be made: the fixed messages are constants here, and
+/// the others come from the `format_` functions. So a name from a backup or
+/// a device reaches stderr only as this module shows it, with `escape_text`
+/// (#163). A constructor that took a `&'static str` would not keep this, as
+/// safe code can make one of any text, by leaking it or keeping it in a
+/// static.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message(Cow<'static, str>);
+
+impl Message {
+    /// A line break, which ends the line that the progress of a backup is
+    /// redrawn on, or the line that a signal stops idig in
+    pub const LINE_BREAK: Self = Self::fixed("\n");
+
+    /// What idig says before it unlocks an encrypted backup, which takes a
+    /// few seconds
+    pub const UNLOCKING: Self =
+        Self::fixed("Unlocking the encrypted backup. This takes a few seconds.\n");
+
+    /// Returns idig's own fixed `text` as a message
+    const fn fixed(text: &'static str) -> Self {
+        Self(Cow::Borrowed(text))
+    }
+
+    /// Returns text that this module made as a message
+    const fn shown(text: String) -> Self {
+        Self(Cow::Owned(text))
+    }
+}
+
+impl Display for Message {
+    #[inline]
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
 }
 
 /// Writes `text` and a newline to `out`, which is `stdout()` outside tests
@@ -65,77 +113,330 @@ fn write_line(out: &mut impl io::Write, text: &impl Display) -> io::Result<()> {
     }
 }
 
-/// Writes `text` to stderr, ignoring a failure
+/// Writes `message` to stderr, ignoring a failure
 ///
 /// What idig writes to stderr are messages about the command, not its
 /// results, so a failure to write them, such as a reader that has gone, does
 /// not stop it (#164). `println!` and `eprintln!` would panic instead.
 #[inline]
-pub fn print_message(text: &impl Display) {
+pub fn print_message(message: &Message) {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place that writes to stderr"
     )]
     let mut stderr = io::stderr();
-    let _ = write!(stderr, "{text}");
+    let _ = write!(stderr, "{message}");
 }
 
-/// Returns `text` with the characters that could control a terminal, or
-/// change how the text around them is laid out, escaped
-///
-/// Names from a backup or a device may have been crafted. Printed as they
-/// are, control characters in them could send escape sequences to the
-/// terminal, or add lines to a table to forge rows (#147). C0 and C1 controls
-/// and DEL are shown as escapes such as `\u{1b}`, or as `\n`, `\r` and `\t`.
-/// So are line and paragraph separators, and the format characters that
-/// change the direction of text, which could make a name read as another.
-/// Everything else, including a backslash, is shown as it is, so that
-/// ordinary names stay readable. Other invisible characters, such as U+200B,
-/// are left for #163.
-#[must_use]
+/// Writes `message` and a newline to stderr, ignoring a failure, as
+/// `print_message` does
 #[inline]
-pub fn escape_controls(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(needs_escape) {
-        return Cow::Borrowed(text);
-    }
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
+pub fn print_line(message: &Message) {
+    print_message(&Message::shown(format!("{message}\n")));
+}
+
+/// Returns `text` as idig shows a name from a backup or a device
+///
+/// Such a name may have been crafted. Printed as they are, control
+/// characters in it could send escape sequences to the terminal, or add
+/// lines to a table to forge rows (#147). Characters that print as nothing,
+/// or that change the direction of text, could hide in it, so that it reads
+/// as another name (#163). So these are shown as escapes:
+/// - C0 and C1 controls and DEL, as `\n`, `\r`, `\t` or `\u{1b}`;
+/// - line and paragraph separators, U+FFF9–U+FFFB, and the default-ignorable
+///   code points of Unicode, such as U+200B, U+FEFF and the marks,
+///   embeddings, overrides and isolates that change the direction of text,
+///   as `\u{200b}`;
+/// - a backslash, as `\\`, so that every escape reads back to one text.
+///
+/// Some default-ignorable characters are kept where text needs them, and
+/// only there, so that none is kept at the start or right after ASCII, and
+/// no joiner right before ASCII or at the end:
+/// - a zero width joiner between two pictographs, in an emoji sequence;
+/// - a zero width joiner or non-joiner between two letters, or viramas, of
+///   one script that uses them: Arabic, Syriac, the scripts of India and Sri
+///   Lanka, Myanmar and Khmer;
+/// - an emoji or text presentation selector after a pictograph;
+/// - a standardized or ideographic variation selector after an ideograph,
+///   and a Mongolian one after a Mongolian letter;
+/// - tag characters in the flags of England, Scotland and Wales, the three
+///   tag sequences that Unicode recommends. A terminal that does not know a
+///   tag sequence shows only the black flag.
+///
+/// So within an emoji sequence, or a word in one of those scripts, or right
+/// after one of those characters, a name can still hide a joiner or a
+/// selector from a terminal that does not show it. Everything else is shown as it is, so that ordinary names stay
+/// readable. Characters that look like others, such as U+00A0 and a space,
+/// or Cyrillic and Latin letters, are not told apart. And letters that are
+/// read from right to left can change places with the text beside them, in
+/// a terminal that lays such text out; the README says so.
+#[must_use]
+fn escape_text(text: &str) -> Cow<'_, str> {
+    let mut escaped: Option<String> = None;
+    // The last character shown, as a joiner or selector after it sees it.
+    // At the start, nothing that one could join or select is shown.
+    let mut before = Before::Nothing;
+    // The tag characters still to come in a flag that Unicode recommends
+    let mut tags = 0_usize;
+    for (index, character) in text.char_indices() {
+        let rest = text
+            .get(index.saturating_add(character.len_utf8())..)
+            .unwrap_or_default();
+        let keep = if tags > 0 {
+            tags = tags.saturating_sub(1);
+            true
+        } else {
+            !needs_escape(character, before, rest.chars().next())
+        };
+        if keep {
+            if character == BLACK_FLAG {
+                tags = recommended_tag_sequence_len(rest);
+            }
+            if let Some(shown) = &mut escaped {
+                shown.push(character);
+            }
+            before = Before::shown(character);
+            continue;
+        }
+        let shown = escaped.get_or_insert_with(|| {
+            let mut shown = String::with_capacity(text.len().saturating_add(8));
+            shown.push_str(text.get(..index).unwrap_or_default());
+            shown
+        });
         match character {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            _ if needs_escape(character) => escaped.extend(character.escape_unicode()),
-            _ => escaped.push(character),
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            '\\' => shown.push_str("\\\\"),
+            _ => shown.extend(character.escape_unicode()),
+        }
+        before = Before::Nothing;
+    }
+    escaped.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// Returns `text` shown with `escape_text`, in double quotes
+///
+/// A quote in `text` is shown as `\u{22}`, so that it does not end the
+/// quotes, and the name between them still reads back to one text. Quotes
+/// show where a name that is empty, or ends in a space, begins and ends.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", escape_text(text).replace('"', "\\u{22}"))
+}
+
+/// The last character that `escape_text` showed, as a joiner or a selector
+/// after it sees it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// Nothing that a joiner or a selector is kept after: the start, an
+    /// escape, ASCII, a joiner or a selector, or any other character not
+    /// below
+    Nothing,
+    /// A pictograph, which a presentation selector can follow, and a joiner
+    /// can join to another
+    Pictograph,
+    /// A pictograph with its presentation selector, which a joiner can join
+    /// to another
+    Presented,
+    /// An ideograph, which a variation selector can follow
+    Ideograph,
+    /// A Mongolian letter, which a Mongolian variation selector can follow
+    Mongolian,
+    /// A character of a script that joins its letters, which a joiner or
+    /// non-joiner can join to or keep apart from another of the same script,
+    /// named by the first code point of its block
+    Joining(u32),
+}
+
+impl Before {
+    /// Returns what a joiner or a selector sees once `character` is shown
+    fn shown(character: char) -> Self {
+        // Other joiners and selectors, and tag characters, are in none of the
+        // ranges below, so nothing is kept after them.
+        match character {
+            '\u{fe0e}' | '\u{fe0f}' => Self::Presented,
+            _ if is_pictograph(character) => Self::Pictograph,
+            _ if is_ideograph(character) => Self::Ideograph,
+            '\u{1820}'..='\u{18aa}' => Self::Mongolian,
+            _ => joining_block(character).map_or(Self::Nothing, Self::Joining),
         }
     }
-    Cow::Owned(escaped)
 }
 
-/// Returns whether `escape_controls` escapes `character`
-const fn needs_escape(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            // Arabic letter mark, left-to-right and right-to-left marks
-            '\u{061c}' | '\u{200e}' | '\u{200f}'
-            // Line and paragraph separators, then embeddings and overrides
-            | '\u{2028}'..='\u{202e}'
-            // Isolates
-            | '\u{2066}'..='\u{2069}'
-        )
+/// Returns whether `character` is in the blocks of pictographs and symbols
+/// that emoji come from
+///
+/// This covers every pictograph that Unicode joins into an emoji sequence,
+/// or gives an emoji form, and also symbols that are none. A joiner or a
+/// selector between such symbols is kept too, but cannot make a name look
+/// like one in letters.
+const fn is_pictograph(character: char) -> bool {
+    matches!(
+        character,
+        '\u{a9}'
+            | '\u{ae}'
+            | '\u{203c}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2190}'..='\u{21ff}'
+            | '\u{2300}'..='\u{23ff}'
+            | '\u{24c2}'
+            | '\u{25a0}'..='\u{27bf}'
+            | '\u{2900}'..='\u{297f}'
+            | '\u{2b00}'..='\u{2bff}'
+            | '\u{3030}'
+            | '\u{303d}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
 }
 
-/// Returns the path `path` as `escape_controls` shows it
+/// Returns whether `character` is a CJK ideograph, which a variation
+/// selector can select a form of
+const fn is_ideograph(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}'
+    )
+}
+
+/// Returns the first code point of the block of `character`, if it is a
+/// letter, or a virama, of a script whose letters a joiner or a non-joiner
+/// joins or keeps apart: Arabic, with its supplements and presentation
+/// forms, Syriac, the scripts of India and Sri Lanka from Devanagari to
+/// Sinhala, a block each, Myanmar and Khmer
+///
+/// Letters are what Rust calls alphabetic, which takes in the vowel signs.
+/// Digits and punctuation are not letters, so a joiner is not kept next to
+/// them.
+fn joining_block(character: char) -> Option<u32> {
+    if !character.is_alphabetic() && !VIRAMAS.contains(&character) {
+        return None;
+    }
+    match character {
+        '\u{600}'..='\u{6ff}'
+        | '\u{750}'..='\u{77f}'
+        | '\u{870}'..='\u{8ff}'
+        | '\u{fb50}'..='\u{fdff}'
+        | '\u{fe70}'..='\u{fefe}' => Some(0x600),
+        '\u{700}'..='\u{74f}' => Some(0x700),
+        '\u{900}'..='\u{dff}' => Some(u32::from(character) & !0x7f),
+        '\u{1000}'..='\u{109f}' => Some(0x1000),
+        '\u{1780}'..='\u{17ff}' => Some(0x1780),
+        _ => None,
+    }
+}
+
+/// The viramas of the scripts that `joining_block` names, which a joiner or
+/// a non-joiner follows to choose how two consonants join, and which Rust
+/// does not call alphabetic: from Devanagari to Malayalam, Sinhala's
+/// al-lakuna, Myanmar's virama and asat, and Khmer's coeng
+const VIRAMAS: [char; 13] = [
+    '\u{94d}', '\u{9cd}', '\u{a4d}', '\u{acd}', '\u{b4d}', '\u{bcd}', '\u{c4d}', '\u{ccd}',
+    '\u{d4d}', '\u{dca}', '\u{1039}', '\u{103a}', '\u{17d2}',
+];
+
+/// U+1F3F4, the black flag that starts an emoji tag sequence
+const BLACK_FLAG: char = '\u{1f3f4}';
+
+/// The tag sequences that Unicode recommends after the black flag, each the
+/// code of a subdivision in tag letters, and the cancel tag
+const RECOMMENDED_FLAGS: [&str; 3] = [
+    // England, `gbeng`
+    "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    // Scotland, `gbsct`
+    "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    // Wales, `gbwls`
+    "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
+/// Returns how many tag characters the flag at the start of `rest` has, after
+/// the black flag, if it is one that Unicode recommends, or 0
+fn recommended_tag_sequence_len(rest: &str) -> usize {
+    RECOMMENDED_FLAGS
+        .iter()
+        .find(|flag| rest.starts_with(**flag))
+        .map_or(0, |flag| flag.chars().count())
+}
+
+/// Returns whether `escape_text` escapes `character`, which comes after what
+/// `before` says and before `next`
+fn needs_escape(character: char, before: Before, next: Option<char>) -> bool {
+    // `next` is shown as it is wherever a joiner is kept before it: no
+    // pictograph nor letter that a joiner joins is escaped, as a test checks.
+    let joins_script =
+        || matches!(before, Before::Joining(block) if next.and_then(joining_block) == Some(block));
+    match character {
+        '\\' => true,
+        // Zero width joiner, in an emoji sequence or a word
+        '\u{200d}' => {
+            let joins_pictographs = matches!(before, Before::Pictograph | Before::Presented)
+                && next.is_some_and(is_pictograph);
+            !joins_pictographs && !joins_script()
+        }
+        // Zero width non-joiner
+        '\u{200c}' => !joins_script(),
+        // Text and emoji presentation selectors
+        '\u{fe0e}' | '\u{fe0f}' => before != Before::Pictograph,
+        // Standardized and ideographic variation selectors
+        '\u{fe00}'..='\u{fe0d}' | '\u{e0100}'..='\u{e01ef}' => before != Before::Ideograph,
+        // Mongolian free variation selectors
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => before != Before::Mongolian,
+        _ => {
+            character.is_control()
+                || is_default_ignorable(character)
+                // Line and paragraph separators, and the interlinear
+                // annotation characters
+                || matches!(character, '\u{2028}' | '\u{2029}' | '\u{fff9}'..='\u{fffb}')
+        }
+    }
+}
+
+/// Returns whether `character` is a default-ignorable code point of Unicode
+/// 16.0, one that a terminal shows as nothing if it does not know what to do
+/// with it (`Default_Ignorable_Code_Point` in `DerivedCoreProperties.txt`)
+///
+/// This includes the code points that Unicode has kept unassigned for such
+/// characters.
+const fn is_default_ignorable(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Returns the path `path` as `escape_text` shows it
 fn escape_path(path: &Path) -> String {
-    escape_controls(&path.to_string_lossy()).into_owned()
+    escape_text(&path.to_string_lossy()).into_owned()
 }
 
-/// Text from a backup or a device in a table, shown with `escape_controls`
+/// Text from a backup or a device in a table, shown with `escape_text`
 struct Shown(String);
 
 impl Shown {
     fn new(text: &str) -> Self {
-        Self(escape_controls(text).into_owned())
+        Self(escape_text(text).into_owned())
     }
 }
 
@@ -340,24 +641,24 @@ impl DisplayService {
 
     /// Formats warnings for rows of the file list that hold no valid file
     ///
-    /// The file ID and path are shown as stored, with quotes, and with
-    /// control characters escaped, since they come from a backup that may
-    /// have been crafted. The error can quote them too.
+    /// The file ID and path are shown in quotes, with `quoted`, since they
+    /// come from a backup that may have been crafted. The error can quote
+    /// them too.
     #[must_use]
     #[inline]
-    pub fn format_file_load_failures(&self, failures: &[FileLoadFailure]) -> String {
+    pub fn format_file_load_failures(&self, failures: &[FileLoadFailure]) -> Message {
         let mut output = String::new();
         for failure in failures {
             output.push_str("Warning: skipped a row of Manifest.db");
             if let Some(path) = &failure.relative_path {
-                let _ = write!(output, " for {path:?}");
+                let _ = write!(output, " for {}", quoted(path));
             }
             if let Some(id) = &failure.file_id {
-                let _ = write!(output, " with file ID {id:?}");
+                let _ = write!(output, " with file ID {}", quoted(id));
             }
-            let _ = writeln!(output, ": {}", escape_controls(&failure.error));
+            let _ = writeln!(output, ": {}", escape_text(&failure.error));
         }
-        output
+        Message::shown(output)
     }
 
     /// Writes search results to `out`, which is stdout outside tests
@@ -369,10 +670,10 @@ impl DisplayService {
     #[inline]
     pub fn display_search_results(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         results: Vec<File>,
     ) -> io::Result<()> {
-        write_line(out, &search_results(results))
+        write_line(&mut out.0, &search_results(results))
     }
 
     /// Writes extract results to `out`, which is stdout outside tests
@@ -384,10 +685,10 @@ impl DisplayService {
     #[inline]
     pub fn display_extract_results(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         result: &ExtractResult,
     ) -> io::Result<()> {
-        write_line(out, &extract_results(result))
+        write_line(&mut out.0, &extract_results(result))
     }
 
     /// Writes the backups in `listing` to `out`, which is stdout outside tests,
@@ -400,7 +701,7 @@ impl DisplayService {
     #[inline]
     pub fn display_metadata_listing(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         listing: &MetadataListing,
     ) -> io::Result<()> {
         self.display_metadata_list(out, &listing.backups)?;
@@ -413,18 +714,20 @@ impl DisplayService {
     /// Formats warnings for backups whose metadata could not be loaded
     #[must_use]
     #[inline]
-    pub fn format_metadata_load_failures(&self, failures: &[MetadataLoadFailure]) -> String {
-        failures
-            .iter()
-            .map(|failure| {
-                format!(
-                    "Warning: could not read the backup in {}: {}\n",
-                    escape_path(&failure.path),
-                    escape_controls(&failure.error)
-                )
-            })
-            .collect::<Vec<_>>()
-            .concat()
+    pub fn format_metadata_load_failures(&self, failures: &[MetadataLoadFailure]) -> Message {
+        Message::shown(
+            failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "Warning: could not read the backup in {}: {}\n",
+                        escape_path(&failure.path),
+                        escape_text(&failure.error)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .concat(),
+        )
     }
 
     /// Writes a list of metadata as a table (without directory paths) to `out`,
@@ -437,10 +740,10 @@ impl DisplayService {
     #[inline]
     pub fn display_metadata_list(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         metadata_list: &[Metadata],
     ) -> io::Result<()> {
-        write_line(out, &self.format_metadata_list(metadata_list))
+        write_line(&mut out.0, &self.format_metadata_list(metadata_list))
     }
 
     /// Formats a list of metadata as a table (without directory paths)
@@ -488,10 +791,10 @@ impl DisplayService {
     #[inline]
     pub fn display_device_list(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         devices: &[Device],
     ) -> io::Result<()> {
-        write_line(out, &self.format_device_list(devices))
+        write_line(&mut out.0, &self.format_device_list(devices))
     }
 
     /// Format connected devices as a string
@@ -525,10 +828,10 @@ impl DisplayService {
     #[inline]
     pub fn display_pull_results(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         result: &PullResult,
     ) -> io::Result<()> {
-        write_line(out, &pull_results(result))
+        write_line(&mut out.0, &pull_results(result))
     }
 
     /// Format pull results as a string
@@ -541,30 +844,30 @@ impl DisplayService {
     /// Formats the lines shown before a backup of `device` to `output` starts
     #[must_use]
     #[inline]
-    pub fn format_backup_start(&self, device: &BackupDevice, output: &Path) -> String {
-        format!(
+    pub fn format_backup_start(&self, device: &BackupDevice, output: &Path) -> Message {
+        Message::shown(format!(
             "Backing up {} ({}) to {}\nKeep the device connected until the backup finishes.",
-            escape_controls(&device.name),
-            escape_controls(&device.udid),
+            escape_text(&device.name),
+            escape_text(&device.udid),
             escape_path(output)
-        )
+        ))
     }
 
     /// Formats an error that ended idig, as anyhow shows it, with each
-    /// message shown with `escape_controls`, since errors can quote names
+    /// message shown with `escape_text`, since errors can quote names
     /// from a backup or a device
     #[must_use]
     #[inline]
-    pub fn format_error(&self, error: &anyhow::Error) -> String {
-        let mut output = format!("Error: {}", escape_controls(&error.to_string()));
+    pub fn format_error(&self, error: &anyhow::Error) -> Message {
+        let mut output = format!("Error: {}", escape_text(&error.to_string()));
         let causes: Vec<String> = error.chain().skip(1).map(ToString::to_string).collect();
         if !causes.is_empty() {
             output.push_str("\n\nCaused by:");
             for (index, cause) in causes.iter().enumerate() {
                 if causes.len() == 1 {
-                    let _ = write!(output, "\n    {}", escape_controls(cause));
+                    let _ = write!(output, "\n    {}", escape_text(cause));
                 } else {
-                    let _ = write!(output, "\n{index:>5}: {}", escape_controls(cause));
+                    let _ = write!(output, "\n{index:>5}: {}", escape_text(cause));
                 }
             }
         }
@@ -578,18 +881,22 @@ impl DisplayService {
                 .unwrap_or(&backtrace);
             let _ = write!(output, "\n\nStack backtrace:\n{}", frames.trim_end());
         }
-        output
+        Message::shown(output)
     }
 
-    /// Format a backup progress line, meant to be redrawn in place on stderr
+    /// Format a backup progress line, to be redrawn in place on stderr
+    ///
+    /// It starts with a carriage return, and is padded to 60 characters, so
+    /// that it covers the line before it.
     #[must_use]
     #[inline]
-    pub fn format_backup_progress(&self, update: &BackupProgressUpdate) -> String {
+    pub fn format_backup_progress(&self, update: &BackupProgressUpdate) -> Message {
         let transferred = format_bytes(update.bytes_transferred);
-        update.percent.map_or_else(
+        let line = update.percent.map_or_else(
             || format!("Backing up: {transferred} transferred"),
             |percent| format!("Backing up: {percent:5.1}% ({transferred} transferred)"),
-        )
+        );
+        Message::shown(format!("\r{line:<60}"))
     }
 
     /// Writes the result of a successful backup to `out`, which is stdout
@@ -602,10 +909,10 @@ impl DisplayService {
     #[inline]
     pub fn display_backup_summary(
         &self,
-        out: &mut impl io::Write,
+        out: &mut Results<impl io::Write>,
         summary: &BackupSummary,
     ) -> io::Result<()> {
-        write_line(out, &self.format_backup_summary(summary))
+        write_line(&mut out.0, &self.format_backup_summary(summary))
     }
 
     /// Format the result of a successful backup as a string
@@ -614,8 +921,8 @@ impl DisplayService {
     pub fn format_backup_summary(&self, summary: &BackupSummary) -> String {
         let mut output = format!(
             "Backup completed: {} ({})\n  {}",
-            escape_controls(&summary.device.name),
-            escape_controls(&summary.device.udid),
+            escape_text(&summary.device.name),
+            escape_text(&summary.device.udid),
             escape_path(&summary.backup_dir)
         );
         if summary.device.will_encrypt {
@@ -665,6 +972,7 @@ mod tests {
         BackupDevice, ConnectionType, Domain, ExtractError, FileFlags, FileId, PullError,
         RelativePath,
     };
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn create_test_file(id: &str, domain: &str, path: &str) -> Result<File> {
@@ -844,17 +1152,24 @@ mod tests {
     fn test_format_backup_progress() {
         let service = DisplayService::new();
 
-        let known = service.format_backup_progress(&BackupProgressUpdate {
-            percent: Some(42.25),
-            bytes_transferred: 1536,
-        });
-        let unknown = service.format_backup_progress(&BackupProgressUpdate {
-            percent: None,
-            bytes_transferred: 10,
-        });
+        let known = service
+            .format_backup_progress(&BackupProgressUpdate {
+                percent: Some(42.25),
+                bytes_transferred: 1536,
+            })
+            .to_string();
+        let unknown = service
+            .format_backup_progress(&BackupProgressUpdate {
+                percent: None,
+                bytes_transferred: 10,
+            })
+            .to_string();
 
-        assert_eq!(known, "Backing up:  42.2% (1.5 KiB transferred)");
-        assert_eq!(unknown, "Backing up: 10 B transferred");
+        assert_eq!(
+            known,
+            format!("\r{:<60}", "Backing up:  42.2% (1.5 KiB transferred)")
+        );
+        assert_eq!(unknown, format!("\r{:<60}", "Backing up: 10 B transferred"));
     }
 
     #[test]
@@ -907,19 +1222,21 @@ mod tests {
         let service = DisplayService::new();
         let failures = vec![
             FileLoadFailure::new(
-                Some("not a file ID".to_owned()),
-                Some("/notes\u{1b}[2J.txt".to_owned()),
+                Some("not a \"file\" ID".to_owned()),
+                Some("/notes\u{1b}[2J\u{3164}.txt".to_owned()),
                 "Invalid FileId".to_owned(),
             ),
             FileLoadFailure::new(None, None, "unexpected null".to_owned()),
         ];
 
-        let output = service.format_file_load_failures(&failures);
+        let output = service.format_file_load_failures(&failures).to_string();
 
+        // As other names are shown, with a quote shown so that it does not
+        // end the quotes around the name (#163)
         assert_eq!(
             output,
-            "Warning: skipped a row of Manifest.db for \"/notes\\u{1b}[2J.txt\" with file ID \
-             \"not a file ID\": Invalid FileId\n\
+            "Warning: skipped a row of Manifest.db for \"/notes\\u{1b}[2J\\u{3164}.txt\" with \
+             file ID \"not a \\u{22}file\\u{22} ID\": Invalid FileId\n\
              Warning: skipped a row of Manifest.db: unexpected null\n"
         );
     }
@@ -1065,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_load_failures_escape_controls() {
+    fn test_format_load_failures_escape_text() {
         let service = DisplayService::new();
         let files = vec![FileLoadFailure::new(
             None,
@@ -1077,8 +1394,8 @@ mod tests {
             format!("Failed to parse {CRAFTED}"),
         )];
 
-        let file_output = service.format_file_load_failures(&files);
-        let backup_output = service.format_metadata_load_failures(&backups);
+        let file_output = service.format_file_load_failures(&files).to_string();
+        let backup_output = service.format_metadata_load_failures(&backups).to_string();
 
         assert_eq!(
             file_output,
@@ -1093,21 +1410,280 @@ mod tests {
     }
 
     #[test]
-    fn test_escape_controls() {
-        let ordinary = "Library/日本語 🍎 a\\b\u{200d}.txt";
+    fn test_escape_text() {
+        let ordinary = "Library/日本語 🍎\u{3000}\u{a0}.txt";
         let c0_and_c1 = "a\u{0}b\u{7}\t\r\n\u{1b}[2J\u{7f}\u{85}\u{9b}";
         let layout = "\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}";
 
-        assert!(matches!(escape_controls(ordinary), Cow::Borrowed(text) if text == ordinary));
+        assert!(matches!(escape_text(ordinary), Cow::Borrowed(text) if text == ordinary));
         assert_eq!(
-            escape_controls(c0_and_c1),
+            escape_text(c0_and_c1),
             "a\\u{0}b\\u{7}\\t\\r\\n\\u{1b}[2J\\u{7f}\\u{85}\\u{9b}"
         );
         assert_eq!(
-            escape_controls(layout),
+            escape_text(layout),
             "\\u{61c}\\u{200e}\\u{200f}\\u{2028}\\u{2029}\\u{202a}\\u{202e}\\u{2066}\\u{2069}"
         );
-        assert_eq!(escape_controls(CRAFTED), SHOWN);
+        assert_eq!(escape_text(CRAFTED), SHOWN);
+    }
+
+    /// Characters that print as nothing are escaped, so that a name cannot
+    /// look like another, and so is a backslash, so that every escape reads
+    /// back to one name (#163)
+    #[test]
+    fn test_escape_invisible_characters_and_backslashes() {
+        let cases = [
+            ("sms\u{200b}.db", "sms\\u{200b}.db"),
+            ("a\\b", "a\\\\b"),
+            ("\\n", "\\\\n"),
+            // Default-ignorable code points, also unassigned ones, and the
+            // interlinear annotation characters
+            (
+                "\u{ad}\u{34f}\u{115f}\u{1160}\u{17b4}\u{180e}\u{2060}\u{2064}\u{2065}",
+                "\\u{ad}\\u{34f}\\u{115f}\\u{1160}\\u{17b4}\\u{180e}\\u{2060}\\u{2064}\\u{2065}",
+            ),
+            (
+                "\u{206a}\u{206f}\u{3164}\u{feff}\u{ffa0}\u{fff0}\u{fff9}\u{fffb}",
+                "\\u{206a}\\u{206f}\\u{3164}\\u{feff}\\u{ffa0}\\u{fff0}\\u{fff9}\\u{fffb}",
+            ),
+            (
+                "\u{1bca0}\u{1d173}\u{e0000}\u{e0001}\u{e0fff}",
+                "\\u{1bca0}\\u{1d173}\\u{e0000}\\u{e0001}\\u{e0fff}",
+            ),
+            // Joiners and selectors at the start, after ASCII, or after an
+            // escape, which ends in ASCII
+            ("sms\u{200d}.db", "sms\\u{200d}.db"),
+            ("\u{200c}a", "\\u{200c}a"),
+            ("1\u{fe0f}\u{20e3}", "1\\u{fe0f}\u{20e3}"),
+            ("a\u{e0100}", "a\\u{e0100}"),
+            ("\u{200b}\u{200d}", "\\u{200b}\\u{200d}"),
+            // Joiners that join nothing that needs them: after a letter of a
+            // script that does not use them, before ASCII or at the end,
+            // between two scripts, or twice
+            ("é\u{200d}x", "é\\u{200d}x"),
+            ("é\u{200d}é", "é\\u{200d}é"),
+            ("日\u{200c}本", "日\\u{200c}本"),
+            ("👨\u{200d}", "👨\\u{200d}"),
+            ("👨\u{200d}a", "👨\\u{200d}a"),
+            ("👨\u{200d}\u{200d}👩", "👨\\u{200d}\\u{200d}👩"),
+            ("ب\u{200c}", "ب\\u{200c}"),
+            ("ب\u{200c}a", "ب\\u{200c}a"),
+            ("ب\u{200c}क", "ب\\u{200c}क"),
+            ("क\u{200c}ক", "क\\u{200c}ক"),
+            ("ܐ\u{200c}ب", "ܐ\\u{200c}ب"),
+            // Joiners next to a character that is escaped, or that is not a
+            // letter: digits and punctuation of a joining script
+            ("ب\u{200c}\u{61c}", "ب\\u{200c}\\u{61c}"),
+            ("ក\u{200c}\u{17b4}", "ក\\u{200c}\\u{17b4}"),
+            ("١\u{200c}٢", "١\\u{200c}٢"),
+            ("ب\u{200c}،", "ب\\u{200c}،"),
+            ("क\u{200d}१", "क\\u{200d}१"),
+            ("ب\u{200d}👩", "ب\\u{200d}👩"),
+            // Selectors after a character they do not select a form of, or
+            // twice
+            ("é\u{fe0f}", "é\\u{fe0f}"),
+            ("é\u{fe00}", "é\\u{fe00}"),
+            ("👍\u{fe0f}\u{fe0f}", "👍\u{fe0f}\\u{fe0f}"),
+            ("あ\u{e0100}", "あ\\u{e0100}"),
+            ("葛\u{e0100}\u{e0101}", "葛\u{e0100}\\u{e0101}"),
+            ("é\u{180b}", "é\\u{180b}"),
+            ("葛\u{fe0f}", "葛\\u{fe0f}"),
+            // Tag characters outside the three flags that Unicode recommends:
+            // a terminal that does not know a tag sequence shows only the
+            // black flag
+            ("a\u{e0067}\u{e007f}", "a\\u{e0067}\\u{e007f}"),
+            ("🏴\u{e0067}\u{e0062}", "🏴\\u{e0067}\\u{e0062}"),
+            ("🏴\u{e007f}", "🏴\\u{e007f}"),
+            ("🏴\u{e0020}\u{e007f}", "🏴\\u{e0020}\\u{e007f}"),
+            (
+                "🏴\u{e0075}\u{e0073}\u{e0063}\u{e0061}\u{e007f}",
+                "🏴\\u{e0075}\\u{e0073}\\u{e0063}\\u{e0061}\\u{e007f}",
+            ),
+            (
+                "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}",
+                "🏴\\u{e0067}\\u{e0062}\\u{e0065}\\u{e006e}\\u{e0067}",
+            ),
+        ];
+        for (text, shown) in cases {
+            assert_eq!(escape_text(text), shown, "{text:?}");
+        }
+    }
+
+    /// Characters that emoji and some scripts need are kept (#163)
+    #[test]
+    fn test_escape_keeps_what_names_need() {
+        for text in [
+            // A family, a thumb with its emoji form, a rainbow flag, a
+            // couple with a heart, and a technologist with a skin tone
+            "👨\u{200d}👩\u{200d}👧",
+            "👍\u{fe0f}",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "👩\u{200d}❤\u{fe0f}\u{200d}👨",
+            "🧑\u{1f3fd}\u{200d}💻",
+            "❤\u{fe0f}",
+            // A selector belongs to the character before it, whatever follows
+            "❤\u{fe0f}.jpg",
+            // Persian, Devanagari, Syriac, Myanmar and Khmer
+            "می\u{200c}خواهم",
+            "क्\u{200d}ष",
+            "র\u{200d}্য",
+            "ܐ\u{200c}ܒ",
+            "က\u{200c}ခ",
+            "ក\u{200c}ខ",
+            // Ideographic, standard and Mongolian variations
+            "葛\u{e0100}",
+            "神\u{fe00}",
+            "ᠠ\u{180b}",
+            // The flags of England, Scotland and Wales
+            "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "🏴\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+            // Spaces that show as spaces
+            "a\u{3000}b\u{a0}c",
+        ] {
+            assert!(
+                matches!(escape_text(text), Cow::Borrowed(shown) if shown == text),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Reads back text that `escape_text` showed
+    fn unescape(shown: &str) -> String {
+        let mut text = String::new();
+        let mut rest = shown;
+        while let Some(index) = rest.find('\\') {
+            text.push_str(&rest[..index]);
+            let escape = &rest[index..];
+            let (character, len) = match escape.as_bytes().get(1) {
+                Some(b'\\') => ('\\', 2),
+                Some(b'n') => ('\n', 2),
+                Some(b'r') => ('\r', 2),
+                Some(b't') => ('\t', 2),
+                Some(b'u') => {
+                    let end = escape.find('}').unwrap_or_default();
+                    let code = u32::from_str_radix(&escape[3..end], 16).unwrap_or_default();
+                    (
+                        char::from_u32(code).unwrap_or_default(),
+                        end.saturating_add(1),
+                    )
+                }
+                _ => panic!("not an escape: {escape:?}"),
+            };
+            text.push(character);
+            rest = &escape[len..];
+        }
+        text.push_str(rest);
+        text
+    }
+
+    /// Every text of up to three characters from a set chosen to meet each
+    /// rule of `escape_text` reads back from how it is shown, is shown
+    /// differently from every other, and keeps a character that prints as
+    /// nothing only after a character that is not ASCII, and a joiner only
+    /// before one too (#163)
+    #[test]
+    fn test_escape_short_texts() {
+        let characters = [
+            'a',
+            'é',
+            '\\',
+            'n',
+            'u',
+            '{',
+            '}',
+            '\n',
+            '\u{1b}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{180b}',
+            '👨',
+            'ب',
+            '葛',
+            'ᠠ',
+            '🏴',
+            '\u{e0067}',
+            '\u{e007f}',
+            '\u{61c}',
+            '١',
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..3 {
+            last = last
+                .iter()
+                .flat_map(|text| {
+                    characters
+                        .iter()
+                        .map(move |&character| format!("{text}{character}"))
+                })
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        let mut shown_texts = HashSet::new();
+        for text in &texts {
+            let shown = escape_text(text);
+            assert_eq!(unescape(&shown), *text, "{text:?}");
+            assert!(shown_texts.insert(shown.clone().into_owned()), "{text:?}");
+            let shown: Vec<char> = shown.chars().collect();
+            for (index, &character) in shown.iter().enumerate() {
+                if is_default_ignorable(character) {
+                    let before = index.checked_sub(1).and_then(|before| shown.get(before));
+                    assert!(before.is_some_and(|before| !before.is_ascii()), "{text:?}");
+                }
+                if matches!(character, '\u{200c}' | '\u{200d}') {
+                    let after = shown.get(index.saturating_add(1));
+                    assert!(after.is_some_and(|after| !after.is_ascii()), "{text:?}");
+                }
+            }
+        }
+        assert_eq!(texts.len(), 1 + 24 + 24 * 24 + 24 * 24 * 24);
+    }
+
+    /// No character that a joiner joins, nor any that a joiner or a selector
+    /// is kept after, is escaped, so a kept one is never next to an escape
+    /// (#163)
+    #[test]
+    fn test_joined_characters_are_shown() {
+        for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            if matches!(
+                Before::shown(character),
+                Before::Pictograph | Before::Ideograph | Before::Mongolian | Before::Joining(_)
+            ) {
+                assert!(
+                    !needs_escape(character, Before::Nothing, None),
+                    "{character:?}"
+                );
+            }
+        }
+    }
+
+    /// Every escape reads back to the one text it came from (#163)
+    #[test]
+    fn test_escape_can_be_read_back() {
+        let texts = [
+            CRAFTED,
+            "a\\b",
+            "\\n",
+            "\n",
+            "\\u{1b}",
+            "\u{1b}",
+            "sms\u{200b}.db\\",
+            "\\u{200b}",
+            "1\u{fe0f}\u{20e3}",
+            "🏴\u{e0067}\u{e0062}",
+        ];
+        for text in texts {
+            assert_eq!(unescape(&escape_text(text)), text, "{text:?}");
+        }
+        for (index, text) in texts.iter().enumerate() {
+            for other in &texts[index + 1..] {
+                assert_ne!(escape_text(text), escape_text(other), "{text:?}");
+            }
+        }
     }
 
     /// An error that ends idig is shown as Rust shows an error returned from
@@ -1131,18 +1707,21 @@ mod tests {
         };
 
         assert_eq!(
-            without_backtrace(service.format_error(&single)),
+            without_backtrace(service.format_error(&single).to_string()),
             format!("Error: Failed to open {SHOWN}")
         );
         assert_eq!(
-            without_backtrace(service.format_error(&one_cause)),
+            without_backtrace(service.format_error(&one_cause).to_string()),
             format!("Error: Failed to search\n\nCaused by:\n    Failed to read {SHOWN}")
         );
         assert_eq!(
-            without_backtrace(service.format_error(&causes)),
+            without_backtrace(service.format_error(&causes).to_string()),
             format!("Error: top {SHOWN}\n\nCaused by:\n    0: middle\n    1: root")
         );
-        assert_eq!(service.format_error(&plain), format!("Error: {plain:?}"));
+        assert_eq!(
+            service.format_error(&plain).to_string(),
+            format!("Error: {plain:?}")
+        );
     }
 
     #[test]
@@ -1157,7 +1736,9 @@ mod tests {
             will_encrypt: false,
         };
 
-        let output = service.format_backup_start(&device, &PathBuf::from("/backups"));
+        let output = service
+            .format_backup_start(&device, &PathBuf::from("/backups"))
+            .to_string();
 
         assert_eq!(
             output,
@@ -1205,7 +1786,7 @@ mod tests {
             MetadataLoadFailure::new(PathBuf::from("/backups/other"), "Bad date".to_owned()),
         ];
 
-        let output = service.format_metadata_load_failures(&failures);
+        let output = service.format_metadata_load_failures(&failures).to_string();
 
         assert_eq!(
             output,
@@ -1242,10 +1823,10 @@ mod tests {
     }
 
     /// What `display` writes
-    fn written(display: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Result<String> {
-        let mut out = Vec::new();
+    fn written(display: impl FnOnce(&mut Results<Vec<u8>>) -> io::Result<()>) -> Result<String> {
+        let mut out = Results(Vec::new());
         display(&mut out)?;
-        Ok(String::from_utf8(out)?)
+        Ok(String::from_utf8(out.0)?)
     }
 
     /// Each display function writes what the matching format function
