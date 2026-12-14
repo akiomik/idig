@@ -178,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@v2.90.15
         with:
           tool: cargo-audit@0.23.0
       # Run directly rather than as `cargo audit`, which would first install
