@@ -29,8 +29,9 @@ pub enum Output<'path> {
     /// before: the default (#200)
     ///
     /// It gets the permission bits `0700` and no access control entries,
-    /// which keep it open only to you on a volume that keeps permissions,
-    /// but not on others, such as FAT or exFAT (#212).
+    /// and is refused on a volume that someone else mounted (#212). That
+    /// keeps it open only to you on a volume that keeps permissions, but not
+    /// on others, such as FAT or exFAT.
     New(&'path Path),
     /// A directory that may exist already, as with `--into-existing`
     ///
