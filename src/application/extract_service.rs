@@ -6,6 +6,7 @@ use super::stored_files::BackupDir;
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
+use crate::domain::value_objects::FileKind;
 use anyhow::{Context as _, Result};
 use std::fs;
 use std::io;
@@ -152,10 +153,17 @@ impl ExtractService {
         // link never has any (a link's target is in Manifest.db), so its data
         // is not looked for, which could fail. A domain's root is such a
         // directory, with an empty path that `RelPath::parse_file` would
-        // refuse.
+        // refuse. Flags that name no kind, or several, are reported, so that
+        // a crafted row cannot pass for a directory (#178).
         let flags = file.flags();
-        if flags.is_directory() || flags.is_symbolic_link() {
-            return Ok(false);
+        match flags.kind() {
+            Some(FileKind::RegularFile) => {}
+            Some(FileKind::Directory | FileKind::SymbolicLink) => return Ok(false),
+            None => anyhow::bail!(
+                "The backup lists this entry with the flags {}, which name no kind of file, \
+                 or several",
+                flags.bits()
+            ),
         }
         let Some(data) = source.open_data(file)? else {
             ensure_empty(repository, file)?;
@@ -1459,6 +1467,54 @@ mod tests {
             let result = result?;
             assert_eq!(result.errors, Vec::new(), "{flags:?}");
             assert_eq!(result.skipped_count, 2, "{flags:?}");
+        }
+        Ok(())
+    }
+
+    /// An entry whose flags name no kind of file, or several, as only a
+    /// crafted backup's do, is reported rather than taken for a directory
+    /// and skipped, even with data missing that its metadata records (#178)
+    #[tokio::test]
+    async fn test_extract_service_reports_entries_of_no_kind_or_several() -> Result<()> {
+        for flags in [
+            FileFlags::empty(),
+            FileFlags::REGULAR_FILE | FileFlags::DIRECTORY,
+            FileFlags::REGULAR_FILE | FileFlags::SYMBOLIC_LINK,
+            FileFlags::DIRECTORY | FileFlags::SYMBOLIC_LINK,
+            FileFlags::HIDDEN,
+        ] {
+            let entry = File::new(
+                FileId::new("da39a3ee5e6b4b0d3255bfef95601890afd80709")?,
+                Domain::new("HomeDomain".to_owned())?,
+                RelativePath::new("Library/entry".to_owned())?,
+                flags.clone(),
+                Vec::new(),
+            );
+            let repo = MockFileRepository::new(vec![entry]).with_size(RecordedSize::Length(5));
+            let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+            let temp_backup = TempDir::new()?;
+            let temp_output = TempDir::new()?;
+
+            let result = ExtractService::new()
+                .extract(
+                    &repo,
+                    &BackupDir::open(temp_backup.path())?,
+                    Output::Existing(temp_output.path()),
+                    params,
+                )
+                .await?;
+
+            assert_eq!(result.skipped_count, 0, "{flags:?}");
+            let messages: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+            assert_eq!(
+                messages,
+                vec![format!(
+                    "The backup lists this entry with the flags {}, which name no kind of \
+                     file, or several",
+                    flags.bits()
+                )],
+                "{flags:?}"
+            );
         }
         Ok(())
     }

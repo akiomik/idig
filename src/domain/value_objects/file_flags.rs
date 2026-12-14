@@ -22,7 +22,42 @@ bitflags! {
     }
 }
 
+/// The kind of file that a row of a backup's file list holds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileKind {
+    /// A file, whose data the backup holds unless it is empty
+    RegularFile,
+    /// A directory, which has no data in a backup
+    Directory,
+    /// A symbolic link, which has no data in a backup: its target is in the
+    /// row's metadata
+    SymbolicLink,
+}
+
 impl FileFlags {
+    /// Returns the kind of file that these flags name, or `None` if they
+    /// name none, or several
+    ///
+    /// A real backup names exactly one, as 1, 2 or 4. Any other set can only
+    /// come from a damaged or crafted backup, which could otherwise have a
+    /// row taken for a directory and skipped where its data is missing
+    /// (#178).
+    #[must_use]
+    #[inline]
+    pub const fn kind(&self) -> Option<FileKind> {
+        match (
+            self.is_regular_file(),
+            self.is_directory(),
+            self.is_symbolic_link(),
+        ) {
+            (true, false, false) => Some(FileKind::RegularFile),
+            (false, true, false) => Some(FileKind::Directory),
+            (false, false, true) => Some(FileKind::SymbolicLink),
+            _ => None,
+        }
+    }
+
     // Convenience methods for checking specific file types
     /// Checks if this is a regular file
     #[must_use]
@@ -124,6 +159,29 @@ mod tests {
 
         flags.remove(FileFlags::REGULAR_FILE);
         assert!(!flags.contains(FileFlags::REGULAR_FILE));
+    }
+
+    /// The kind is known only from flags that name exactly one
+    #[test]
+    fn test_kind() {
+        let cases = [
+            (FileFlags::REGULAR_FILE, Some(FileKind::RegularFile)),
+            (FileFlags::DIRECTORY, Some(FileKind::Directory)),
+            (FileFlags::SYMBOLIC_LINK, Some(FileKind::SymbolicLink)),
+            (
+                FileFlags::REGULAR_FILE | FileFlags::HIDDEN,
+                Some(FileKind::RegularFile),
+            ),
+            (FileFlags::empty(), None),
+            (FileFlags::HIDDEN, None),
+            (FileFlags::REGULAR_FILE | FileFlags::DIRECTORY, None),
+            (FileFlags::REGULAR_FILE | FileFlags::SYMBOLIC_LINK, None),
+            (FileFlags::DIRECTORY | FileFlags::SYMBOLIC_LINK, None),
+            (FileFlags::all(), None),
+        ];
+        for (flags, kind) in cases {
+            assert_eq!(flags.kind(), kind, "{flags:?}");
+        }
     }
 
     #[test]
