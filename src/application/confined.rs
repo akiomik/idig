@@ -75,13 +75,19 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
 /// The permission bits of every file that `AtomicFile` writes, less those
 /// the umask removes: readable and writable only by you
 ///
-/// Files come from a backup or a device and are often private, so no one
-/// else may read them, whatever the backup stored (#146) or an earlier copy
-/// allowed. Before 0.5.0, a new copy kept no more bits than the earlier copy
-/// it replaced (#137, #199, #202), which still let others read it where the
-/// earlier copy was made private only by an access control list (#203). A
-/// private file needs no such matching. The cost is that a file you shared
-/// by its permissions must be shared again after it is replaced.
+/// Files come from a backup or a device and are often private, so their
+/// bits let no one else read them, whatever the backup stored (#146) or an
+/// earlier copy allowed. Before 0.5.0, a new copy kept no more bits than the
+/// earlier copy it replaced (#137, #199, #202). That still let others read
+/// it where the earlier copy was made private only by an access control list
+/// (#203). A file with these bits needs no such matching. The cost is that a
+/// file you shared by its permissions must be shared again after it is
+/// replaced.
+///
+/// Only the bits are set here. A new file also gets the access control
+/// entries that its directory passes on to new files, which can still let
+/// others read it. An output directory that passes on none is planned in
+/// #200.
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// The permission bits of a new directory, less those the umask removes
@@ -726,16 +732,17 @@ mod tests {
         file.commit()
     }
 
-    /// The permission bits of a file created with `FILE_MODE` under the
-    /// current umask, from a file created the same way by the standard
-    /// library, so that tests hold under any umask
+    /// The permission bits of a file created with `0600` under the current
+    /// umask, from a file created that way by the standard library, so that
+    /// tests hold under any umask. It does not use `FILE_MODE`, so that a
+    /// wider `FILE_MODE` fails the tests.
     fn private_mode(dir: &Path) -> Result<u32> {
         use std::os::unix::fs::OpenOptionsExt as _;
         let reference = dir.join("reference");
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(FILE_MODE.bits().into())
+            .mode(0o600)
             .open(&reference)?;
         let mode = mode_of(&reference)?;
         fs::remove_file(&reference)?;

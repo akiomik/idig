@@ -649,6 +649,40 @@ mod tests {
         Ok(())
     }
 
+    /// An earlier copy that an access control list, not its permission
+    /// bits, made private is replaced by a copy whose bits let only you read
+    /// it. Before, the new copy got the earlier copy's `0644`, and the list
+    /// was not carried over, so others could read it (#203).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_replaces_a_copy_made_private_by_an_access_control_list() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents");
+        let output = TempDir::new()?;
+        let earlier = output.child("Media/movie.mov");
+        earlier.write_str("old contents")?;
+        fs::set_permissions(earlier.path(), fs::Permissions::from_mode(0o644))?;
+        // Its attributes stay readable, so its bits could be matched.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny read"])
+            .arg(earlier.path())
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        earlier.assert("new contents");
+        let mode = fs::metadata(earlier.path())?.permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_pull_leaves_existing_temporary_names_alone() -> Result<()> {
         let mut file_system = MockFileSystem::new()
