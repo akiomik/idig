@@ -94,7 +94,7 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// The permission bits of a new output directory, whatever the umask: open
-/// only to you (#200)
+/// only to you, on a volume that keeps them (#200, #212)
 const NEW_OUTPUT_MODE: Mode = Mode::RWXU;
 
 /// The permission bits of a new directory, less those the umask removes

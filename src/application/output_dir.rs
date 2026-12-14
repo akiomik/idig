@@ -29,8 +29,12 @@ use std::process;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Output<'path> {
-    /// A new directory that idig creates, open only to you, with nothing in
-    /// it that was there before: the default (#200)
+    /// A new directory that idig creates, with nothing in it that was there
+    /// before: the default (#200)
+    ///
+    /// It gets the permission bits `0700` and no access control entries,
+    /// which keep it open only to you on a volume that keeps permissions,
+    /// but not on others, such as FAT or exFAT (#212).
     New(&'path Path),
     /// A directory that may exist already, as with `--into-existing`
     ///
