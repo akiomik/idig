@@ -32,8 +32,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that you had made private while it was being written, and keep reading it
   afterwards. Someone who can rename files in the output directory can still
   move the earlier copy away first. An access control list on the earlier
-  copy is not carried over
-  ([#203](https://github.com/akiomik/idig/issues/203))
+  copy is not carried over, which
+  [#203](https://github.com/akiomik/idig/issues/203) tracks
   ([#202](https://github.com/akiomik/idig/pull/202)).
 - `extract` and `device pull` open each directory below the output directory
   through the one above it, refusing a symbolic link, and create, check,
