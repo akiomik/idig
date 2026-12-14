@@ -95,6 +95,7 @@ pub fn decrypt(
 pub(super) mod tests {
     use super::*;
     use aes::cipher::BlockEncryptMut as _;
+    use ring::digest::{SHA256, digest};
     use secrecy::SecretBox;
     use std::iter;
 
@@ -114,6 +115,22 @@ pub(super) mod tests {
         data
     }
 
+    /// Decodes hexadecimal digits, ignoring whitespace
+    pub fn hex(text: &str) -> Result<Vec<u8>> {
+        let digits: Vec<u8> = text
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        let (pairs, rest) = digits.as_chunks::<2>();
+        if !rest.is_empty() {
+            bail!("An odd number of hexadecimal digits");
+        }
+        pairs
+            .iter()
+            .map(|pair| Ok(u8::from_str_radix(str::from_utf8(pair)?, 16)?))
+            .collect()
+    }
+
     fn decrypt_all(key: &[u8; 32], ciphertext: &[u8], plaintext_len: u64) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         decrypt(
@@ -124,6 +141,94 @@ pub(super) mod tests {
             plaintext_len,
         )?;
         Ok(output)
+    }
+
+    /// The key of the CBC-AES256 vectors in NIST SP 800-38A, F.2.5 and F.2.6
+    const NIST_KEY: &str = "603deb1015ca71be2b73aef0857d7781 1f352c073b6108d72d9810a30914dff4";
+
+    /// The ciphertext of those vectors, four blocks
+    const NIST_CIPHERTEXT: &str = "f58c4c04d6e5f1ba779eabfb5f7bfbd6 9cfc4e967edb808d679f777bc6702c7d \
+                                   39f23369a9d9bacfa530e26304231461 b2eb05e2c39be9fcda6c19078c6a9d1b";
+
+    /// The plaintext of those vectors, as decrypting with a zero IV gives it
+    ///
+    /// The vectors use the IV `000102…0f`, and a backup a zero IV. So the
+    /// first block is the vectors' plaintext combined with their IV by XOR, and
+    /// the others are as given. From `openssl enc -d -aes-256-cbc -nopad`
+    /// with `-iv 0`.
+    const NIST_PLAINTEXT_WITH_ZERO_IV: &str = "6bc0bce12a459991e134741a7f9e1925 \
+                                               ae2d8a571e03ac9c9eb76fac45af8e51 \
+                                               30c81c46a35ce411e5fbc1191a0a52ef \
+                                               f69f2445df4f9b17ad2b417be66c3710";
+
+    fn nist_key() -> Result<[u8; 32]> {
+        hex(NIST_KEY)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("The key is not 32 bytes long"))
+    }
+
+    /// Decrypting gives the plaintext of a published vector (#195)
+    ///
+    /// The other tests decrypt what `encrypt` made, with the same block loop
+    /// as `decrypt`, so a mistake made in both would pass them.
+    #[test]
+    fn test_decrypts_fixed_ciphertext() -> Result<()> {
+        let ciphertext = hex(NIST_CIPHERTEXT)?;
+        let plaintext = hex(NIST_PLAINTEXT_WITH_ZERO_IV)?;
+
+        // One block, all four, and all four less the padding a size can drop
+        for (ciphertext_len, plaintext_len) in [(16, 16), (64, 64), (64, 49)] {
+            let decrypted = decrypt_all(
+                &nist_key()?,
+                &ciphertext[..ciphertext_len],
+                u64::try_from(plaintext_len)?,
+            )?;
+
+            assert_eq!(
+                decrypted,
+                plaintext[..plaintext_len],
+                "{ciphertext_len} bytes kept to {plaintext_len}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The length of the input of `test_decrypts_fixed_data_across_reads`
+    const LONG_LEN: usize = 2_097_200;
+
+    /// The SHA-256 of what `test_decrypts_fixed_data_across_reads` decrypts
+    ///
+    /// From OpenSSL:
+    ///
+    /// ```sh
+    /// python3 -c 'import sys; sys.stdout.buffer.write(bytes(i % 251 for i in range(2097200)))' |
+    ///   openssl enc -d -aes-256-cbc -nopad -iv 0 \
+    ///     -K 603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4 |
+    ///   head -c 2097195 | shasum -a 256
+    /// ```
+    const LONG_SHA256: &str = "872828596e828204c3f6785c1b432711745da10bf1bdd5b446dbdf7bce03464c";
+
+    /// Decrypting data longer than one read gives what OpenSSL gives, so the
+    /// CBC state carries across reads (#195)
+    ///
+    /// Any whole blocks decrypt to something, so the input is a fixed
+    /// pattern rather than a ciphertext.
+    #[test]
+    fn test_decrypts_fixed_data_across_reads() -> Result<()> {
+        assert!(
+            LONG_LEN > CHUNK_LEN.saturating_mul(2),
+            "two reads and a part"
+        );
+        let ciphertext: Vec<u8> = (0..=250_u8).cycle().take(LONG_LEN).collect();
+
+        let decrypted = decrypt_all(
+            &nist_key()?,
+            &ciphertext,
+            u64::try_from(LONG_LEN.saturating_sub(5))?,
+        )?;
+
+        assert_eq!(digest(&SHA256, &decrypted).as_ref(), hex(LONG_SHA256)?);
+        Ok(())
     }
 
     #[test]
