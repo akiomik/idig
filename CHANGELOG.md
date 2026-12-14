@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `extract` and `device pull` write files to FAT and exFAT volumes again,
+  such as many USB drives and SD cards. Since 0.4.1, every file that held
+  data failed there with "is no longer the file that was written", and its
+  temporary file was left behind
+  ([#208](https://github.com/akiomik/idig/pull/208)).
+
 ## [0.4.1] - 2026-12-14
 
 ### Fixed
