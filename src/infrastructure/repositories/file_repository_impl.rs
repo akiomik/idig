@@ -7,7 +7,7 @@ use sea_orm::{
 };
 use std::pin::pin;
 
-use crate::domain::entities::{FileListing, FileLoadFailure};
+use crate::domain::entities::{File, FileListing, FileLoadFailure};
 use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
 use crate::infrastructure::database::{
@@ -15,6 +15,7 @@ use crate::infrastructure::database::{
     connection::explain_read_error,
     entities::files::{Column, Entity, Model},
 };
+use crate::infrastructure::plist::file_archive::FileArchive;
 
 /// Implementation of `FileRepository` using `SeaORM`
 pub struct FileRepositoryImpl {
@@ -99,6 +100,13 @@ impl FileRepository for FileRepositoryImpl {
     async fn search(&self, query: FileQuery) -> Result<FileListing> {
         // A crafted backup can make the query run until it is stopped (#157).
         self.db.within_limit(self.read_files(query)).await
+    }
+
+    /// Reads `Size` from the file's `file` column, a keyed archive in
+    /// encrypted and unencrypted backups alike
+    #[inline]
+    fn recorded_size(&self, file: &File) -> Result<Option<u64>> {
+        FileArchive::parse(file.metadata())?.size()
     }
 }
 
