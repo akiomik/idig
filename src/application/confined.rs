@@ -523,7 +523,6 @@ pub struct AtomicFile<'dir> {
     name: Name,
     temp: Name,
     file: File,
-    identity: FileIdentity,
     /// Whether it was committed or discarded, so that dropping it leaves it
     finished: bool,
 }
@@ -559,20 +558,11 @@ impl<'dir> AtomicFile<'dir> {
                     });
                 }
             };
-            // Without its identity, the file could not be told from
-            // something that replaced it, so it is left rather than removed.
-            let stat = fstat(&fd).map_err(io::Error::from).with_context(|| {
-                format!(
-                    "Failed to check the new file {}, which is left there",
-                    dir.path_of(&temp).display()
-                )
-            })?;
             return Ok(Self {
                 dir,
                 name: name.clone(),
                 temp,
                 file: File::from(fd),
-                identity: FileIdentity::from_stat(&stat),
                 finished: false,
             });
         }
@@ -637,11 +627,34 @@ impl<'dir> AtomicFile<'dir> {
         self.finish_discarding(error)
     }
 
+    /// The identity of the new file, read through the descriptor that wrote
+    /// it
+    ///
+    /// It is read each time it is compared with what is at the temporary
+    /// name, not once when the file is created. FAT and exFAT give a new
+    /// file a placeholder inode number until data is written to it, and its
+    /// first cluster after that, so an identity read at creation never
+    /// matches a file that holds data there (#207). Read through the
+    /// descriptor, which always leads to the file this run created, just
+    /// before what is at the temporary name, both are read for the file as
+    /// it is then.
+    fn identity(&self) -> io::Result<FileIdentity> {
+        fstat(&self.file)
+            .map(|stat| FileIdentity::from_stat(&stat))
+            .map_err(io::Error::from)
+    }
+
     /// Fails if the temporary name is known to lead to something else than
-    /// the new file
+    /// the new file, or the new file cannot be identified
     fn ensure_unreplaced(&self) -> Result<()> {
+        let written = self.identity().with_context(|| {
+            format!(
+                "Failed to check the new file {}",
+                self.dir.path_of(&self.temp).display()
+            )
+        })?;
         match self.dir.stat_of(&self.temp) {
-            Ok(Some(stat)) if FileIdentity::from_stat(&stat) == self.identity => Ok(()),
+            Ok(Some(stat)) if FileIdentity::from_stat(&stat) == written => Ok(()),
             // Cannot be checked, so moved as before
             Err(_) => Ok(()),
             Ok(_) => Err(anyhow::anyhow!(
@@ -669,13 +682,24 @@ impl<'dir> AtomicFile<'dir> {
         let path = self.dir.path_of(&self.temp);
         match self.dir.stat_of(&self.temp) {
             Ok(None) => return Ok(()),
-            Ok(Some(stat)) if FileIdentity::from_stat(&stat) != self.identity => {
-                return Err(format!(
-                    "the temporary file {} was replaced by something else, which is left there",
-                    path.display()
-                ));
-            }
-            Ok(Some(_)) | Err(_) => {}
+            // Without its identity, the new file could not be told from
+            // something that replaced it, so what is there is left.
+            Ok(Some(stat)) => match self.identity() {
+                Ok(written) if FileIdentity::from_stat(&stat) == written => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "the temporary file {} was replaced by something else, which is left there",
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "the temporary file {} could not be checked, and is left there: {error}",
+                        path.display()
+                    ));
+                }
+            },
+            Err(_) => {}
         }
         match unlinkat(&self.dir.fd, self.temp.as_str(), AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
@@ -713,6 +737,8 @@ mod tests {
     use std::fs;
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+    #[cfg(target_os = "macos")]
+    use std::process::Command;
 
     fn name(text: &str) -> Name {
         Name(text.to_owned())
@@ -1565,6 +1591,94 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&replaced)?, "someone else's");
         assert!(!temp.path().join("x").exists());
+        Ok(())
+    }
+
+    /// A disk image with the file system `fs`, such as `MS-DOS` or `ExFAT`,
+    /// attached at a temporary mount point, and detached when dropped
+    #[cfg(target_os = "macos")]
+    struct DiskImage {
+        mount: PathBuf,
+        _temp: TempDir,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl DiskImage {
+        fn attach(fs: &str) -> Result<Self> {
+            let temp = TempDir::new()?;
+            let image = temp.path().join("volume.dmg");
+            let mount = temp.path().join("mount");
+            let created = Command::new("hdiutil")
+                .args([
+                    "create", "-quiet", "-size", "16m", "-fs", fs, "-volname", "IDIGTEST",
+                ])
+                .arg(&image)
+                .status()?;
+            anyhow::ensure!(created.success(), "hdiutil create failed for {fs}");
+            let attached = Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image)
+                .status()?;
+            anyhow::ensure!(attached.success(), "hdiutil attach failed for {fs}");
+            Ok(Self { mount, _temp: temp })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for DiskImage {
+        fn drop(&mut self) {
+            let detached = Command::new("hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.mount)
+                .status();
+            if !detached.is_ok_and(|status| status.success()) {
+                eprintln!("{}: hdiutil detach failed", self.mount.display());
+            }
+        }
+    }
+
+    /// On FAT and exFAT, a new file's inode number changes once data is
+    /// written to it, so a new file is still recognized when it is moved
+    /// into place or removed (#207)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_atomic_file_where_inode_numbers_change_once_written() -> Result<()> {
+        for fs in ["MS-DOS", "ExFAT"] {
+            let volume = DiskImage::attach(fs)?;
+            // Not the volume itself, where macOS may add files of its own
+            let dir = volume.mount.join("out");
+            fs::create_dir(&dir)?;
+            let root = Root::open_ambient(&dir)?;
+
+            let mut committed = AtomicFile::create(&root, &name("committed"))?;
+            committed.file().write_all(b"new")?;
+            committed.commit()?;
+            assert_eq!(fs::read_to_string(dir.join("committed"))?, "new", "{fs}");
+            AtomicFile::create(&root, &name("empty"))?.commit()?;
+            assert_eq!(fs::read_to_string(dir.join("empty"))?, "", "{fs}");
+
+            let mut discarded = AtomicFile::create(&root, &name("discarded"))?;
+            discarded.file().write_all(b"part")?;
+            let discarded_path = discarded.temp_path();
+            let error = discarded.discard(anyhow::anyhow!("failed"));
+            assert_eq!(format!("{error:#}"), "failed", "{fs}");
+            assert!(!discarded_path.exists(), "{fs}");
+
+            let mut dropped = AtomicFile::create(&root, &name("dropped"))?;
+            dropped.file().write_all(b"part")?;
+            let dropped_path = dropped.temp_path();
+            drop(dropped);
+            assert!(!dropped_path.exists(), "{fs}");
+
+            // Nor is anything that macOS keeps beside a temporary file left
+            let mut names = fs::read_dir(&dir)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>>>()?;
+            names.retain(|name| !name.starts_with("._") || name.contains("idig-partial"));
+            names.sort();
+            assert_eq!(names, ["committed", "empty"], "{fs}");
+        }
         Ok(())
     }
 
