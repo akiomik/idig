@@ -1,12 +1,14 @@
 //! An encrypted backup unlocked with its password
 
 use anyhow::{Context as _, Result, bail};
-use plist::Value;
+use plist::Data;
 use secrecy::SecretString;
+use serde::Deserialize;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter};
 use std::mem;
+use std::os::fd::{AsFd as _, BorrowedFd};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::cipher::{check_lengths, decrypt};
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
-use crate::application::stored_files::{open_backup_file, stored_file};
+use crate::application::stored_files::BackupDir;
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
 use crate::infrastructure::plist::bounded;
@@ -41,17 +43,30 @@ pub fn remove_decrypted_manifests() {
     DECRYPTED_MANIFESTS.remove_all();
 }
 
+/// The parts of an encrypted backup's `Manifest.plist` that unlocking it
+/// needs
+///
+/// The rest of the list, such as the apps on the device, is skipped rather
+/// than kept (#175).
+#[derive(Deserialize)]
+struct ManifestKeys {
+    #[serde(rename = "BackupKeyBag")]
+    keybag: Option<Data>,
+    #[serde(rename = "ManifestKey")]
+    manifest_key: Option<Data>,
+}
+
 /// An encrypted backup whose keys have been unlocked with the password
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct EncryptedBackup {
-    backup_dir: PathBuf,
+    backup: BackupDir,
     keybag: UnlockedKeybag,
     manifest_key: Vec<u8>,
 }
 
 impl EncryptedBackup {
-    /// Unlocks the backup in `backup_dir` with `password`
+    /// Unlocks `backup` with `password`
     ///
     /// This takes a few seconds, as intended by the backup's key derivation.
     ///
@@ -59,30 +74,26 @@ impl EncryptedBackup {
     /// Returns an error if Manifest.plist is missing, a symbolic link, cannot
     /// be read or lacks the keys, or the password is wrong
     #[inline]
-    pub fn unlock(backup_dir: &Path, password: &SecretString) -> Result<Self> {
-        let manifest_path = backup_dir.join("Manifest.plist");
-        let file = open_backup_file(&manifest_path)?
+    pub fn unlock(backup: BackupDir, password: &SecretString) -> Result<Self> {
+        let manifest_path = backup.path().join("Manifest.plist");
+        let file = backup
+            .open_file("Manifest.plist")?
             .with_context(|| format!("{} does not exist", manifest_path.display()))?;
-        let manifest: Value = bounded::from_reader(BufReader::new(file))
+        let manifest: ManifestKeys = bounded::from_file(file)
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
-        let manifest = manifest
-            .as_dictionary()
-            .context("Manifest.plist is not a dictionary")?;
         let keybag = manifest
-            .get("BackupKeyBag")
-            .and_then(Value::as_data)
+            .keybag
             .context("Manifest.plist has no BackupKeyBag")?;
         let manifest_key = manifest
-            .get("ManifestKey")
-            .and_then(Value::as_data)
+            .manifest_key
             .context("Manifest.plist has no ManifestKey")?
-            .to_vec();
+            .into();
 
-        let keybag = Keybag::parse(keybag)
+        let keybag = Keybag::parse(keybag.as_ref())
             .context("Failed to read the backup's keybag")?
             .unlock(password)?;
         Ok(Self {
-            backup_dir: backup_dir.to_path_buf(),
+            backup,
             keybag,
             manifest_key,
         })
@@ -100,9 +111,12 @@ impl EncryptedBackup {
             .keybag
             .unwrap_class_prefixed_key(&self.manifest_key)
             .context("Failed to unwrap the key of Manifest.db")?;
-        let source = self.backup_dir.join("Manifest.db");
-        let input = open_backup_file(&source)?
-            .with_context(|| format!("{} does not exist", source.display()))?;
+        let input = self.backup.open_file("Manifest.db")?.with_context(|| {
+            format!(
+                "{} does not exist",
+                self.backup.path().join("Manifest.db").display()
+            )
+        })?;
         let len = input.metadata()?.len();
 
         let (manifest, output) = DecryptedManifest::create()?;
@@ -120,29 +134,24 @@ impl EncryptedBackup {
 
 impl BackupFileSource for EncryptedBackup {
     #[inline]
-    fn backup_dir(&self) -> &Path {
-        &self.backup_dir
+    fn backup_dir(&self) -> (BorrowedFd<'_>, &Path) {
+        (self.backup.as_fd(), self.backup.path())
     }
 
     #[inline]
-    fn has_data(&self, file: &BackupFile) -> Result<bool> {
-        Ok(stored_file(&self.backup_dir, file.id())?.is_some())
+    fn open_data(&self, file: &BackupFile) -> Result<Option<File>> {
+        self.backup.stored_file(file.id())
     }
 
     #[inline]
-    fn write_file(&self, file: &BackupFile, destination: &mut File) -> Result<()> {
+    fn write_file(&self, file: &BackupFile, input: File, destination: &mut File) -> Result<()> {
         let file_key = FileKey::from_archive(file.metadata())?
             .context("The backup has no key for this file")?;
         let key = self
             .keybag
             .unwrap_class_prefixed_key(&file_key.wrapped_key)?;
 
-        let source = stored_file(&self.backup_dir, file.id())?
-            .context("The backup holds no data for this file")?;
-        // Refuses a link or a named pipe that replaced the file after the
-        // check, without waiting on the pipe (#180)
-        let input = open_backup_file(&source)?
-            .with_context(|| format!("{} is no longer there", source.display()))?;
+        let source = self.backup.path_of(file.id());
         let len = input.metadata()?.len();
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
@@ -303,11 +312,34 @@ mod tests {
     use super::*;
     use crate::application::Output;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
-    use plist::Dictionary;
+    use plist::{Dictionary, Value};
     use std::fs::{read, read_to_string, write};
     const MANIFEST_CLASS: u32 = 3;
     const FILE_CLASS: u32 = 4;
     const FILE_KEY: [u8; 32] = [22; 32];
+
+    /// Unlocks the backup in `dir` with `password`
+    fn unlock(dir: &Path, password: &str) -> Result<EncryptedBackup> {
+        EncryptedBackup::unlock(BackupDir::open(dir)?, &secret(password))
+    }
+
+    /// Returns whether `backup` holds data for `file`
+    fn has_data(backup: &EncryptedBackup, file: &BackupFile) -> Result<bool> {
+        Ok(backup.open_data(file)?.is_some())
+    }
+
+    /// Writes `file` into `destination` as `extract` does: opens its data,
+    /// then decrypts what it opened
+    fn extract_one(
+        backup: &EncryptedBackup,
+        file: &BackupFile,
+        destination: &mut File,
+    ) -> Result<()> {
+        let data = backup
+            .open_data(file)?
+            .context("The backup holds no data for this file")?;
+        backup.write_file(file, data, destination)
+    }
 
     /// The `file` column for a file with `contents` in the test backup
     fn file_metadata(contents: &[u8]) -> Result<Vec<u8>> {
@@ -373,14 +405,14 @@ mod tests {
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &manifest_db, id, b"secret contents")?;
 
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let backup = unlock(temp.path(), PASSWORD)?;
         let manifest = backup.decrypt_manifest()?;
         let file = backup_file(id, metadata)?;
         let destination = temp.path().join("out.txt");
-        backup.write_file(&file, &mut new_file(&destination)?)?;
+        extract_one(&backup, &file, &mut new_file(&destination)?)?;
 
         assert_eq!(read(manifest.path())?, manifest_db);
-        assert!(backup.has_data(&file)?);
+        assert!(has_data(&backup, &file)?);
         assert_eq!(read_to_string(&destination)?, "secret contents");
         Ok(())
     }
@@ -394,15 +426,15 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &[0; 1024], id, b"x")?;
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let backup = unlock(temp.path(), PASSWORD)?;
         let file = backup_file(id, metadata.clone())?;
         let missing = backup_file("b1b2c3d4e5f60718293a4b5c6d7e8f9012345678", metadata)?;
         let prefix = temp.path().join("a1");
 
-        let missing_data = backup.has_data(&missing)?;
+        let missing_data = has_data(&backup, &missing)?;
         // Without search permission, the file in it cannot be checked.
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o600))?;
-        let unreadable = backup.has_data(&file);
+        let unreadable = has_data(&backup, &file);
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
 
         assert!(!missing_data);
@@ -431,12 +463,12 @@ mod tests {
             let elsewhere = temp.path().join("elsewhere");
             fs::rename(&link, &elsewhere)?;
             symlink(&elsewhere, &link)?;
-            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let backup = unlock(&backup_dir, PASSWORD)?;
             let file = backup_file(id, metadata)?;
             let destination = temp.path().join("out.txt");
 
-            let checked = backup.has_data(&file);
-            let written = backup.write_file(&file, &mut new_file(&destination)?);
+            let checked = has_data(&backup, &file);
+            let written = extract_one(&backup, &file, &mut new_file(&destination)?);
 
             for result in [checked.map(|_| ()), written] {
                 let message = result.err().map_or_default(|e| format!("{e:#}"));
@@ -464,8 +496,7 @@ mod tests {
             fs::rename(backup_dir.join(name), &elsewhere)?;
             symlink(&elsewhere, backup_dir.join(name))?;
 
-            let result = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))
-                .and_then(|backup| backup.decrypt_manifest());
+            let result = unlock(&backup_dir, PASSWORD).and_then(|backup| backup.decrypt_manifest());
 
             let message = result.err().map_or_default(|e| format!("{e:#}"));
             assert!(message.contains("is a symbolic link"), "{name}: {message}");
@@ -485,10 +516,14 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let backup = unlock(temp.path(), PASSWORD)?;
         let file = backup_file(id, metadata)?;
         let stored = temp.path().join(&id[..2]).join(id);
-        backup.write_file(&file, &mut new_file(&temp.path().join("intact.txt"))?)?;
+        extract_one(
+            &backup,
+            &file,
+            &mut new_file(&temp.path().join("intact.txt"))?,
+        )?;
 
         for len in [0, 15, 32] {
             fs::OpenOptions::new()
@@ -497,7 +532,7 @@ mod tests {
                 .set_len(len)?;
             let destination = temp.path().join(format!("out-{len}.txt"));
 
-            let result = backup.write_file(&file, &mut new_file(&destination)?);
+            let result = extract_one(&backup, &file, &mut new_file(&destination)?);
 
             assert!(
                 result.is_err_and(|error| format!("{error:#}").contains("The encrypted data")),
@@ -515,7 +550,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         write_backup(temp.path(), &[0; 1024], id, b"x")?;
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let backup = unlock(temp.path(), PASSWORD)?;
 
         let manifest = backup.decrypt_manifest()?;
         let path = manifest.path().to_path_buf();
@@ -591,7 +626,7 @@ mod tests {
                     backup_dir.display()
                 );
             }
-            let backup = EncryptedBackup::unlock(&backup_dir, &secret(PASSWORD))?;
+            let backup = unlock(&backup_dir, PASSWORD)?;
             let manifest = backup.decrypt_manifest()?;
             let db = DatabaseConnection::open(manifest.path()).await?;
             let repository = FileRepositoryImpl::new(db);
@@ -701,9 +736,7 @@ mod tests {
             b"x",
         )?;
 
-        let error = EncryptedBackup::unlock(temp.path(), &secret("wrong"))
-            .err()
-            .context("unlocked")?;
+        let error = unlock(temp.path(), "wrong").err().context("unlocked")?;
 
         assert_eq!(error.to_string(), "The backup password is incorrect");
         Ok(())
@@ -716,7 +749,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         write(temp.path().join("Manifest.plist"), expanding(20)?)?;
 
-        let error = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD)).err();
+        let error = unlock(temp.path(), PASSWORD).err();
 
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
@@ -727,14 +760,10 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         write_backup(temp.path(), &[0; 1024], id, b"x")?;
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
+        let backup = unlock(temp.path(), PASSWORD)?;
         let file = backup_file(id, archive(None, 1)?)?;
 
-        assert!(
-            backup
-                .write_file(&file, &mut new_file(&temp.path().join("out"))?)
-                .is_err()
-        );
+        assert!(extract_one(&backup, &file, &mut new_file(&temp.path().join("out"))?).is_err());
         Ok(())
     }
 }

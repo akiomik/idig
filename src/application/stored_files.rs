@@ -8,36 +8,176 @@
 //! the backup's own files, such as `Manifest.db`, which would have another
 //! backup's file list or keys read instead (#145). The backup directory
 //! itself may be a link, for example to an external drive.
+//!
+//! A [`BackupDir`] is the backup's directory, opened once. Its files are
+//! opened through it, and the kernel refuses a link anywhere below it in the
+//! same call that opens the file, so no check comes before the open that
+//! could be outdated by then (#198).
 
 use anyhow::{Context as _, Result, bail};
-use std::fs::{self, File, Metadata, OpenOptions};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use rustix::io::Errno;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use super::confined::open_dir;
 use crate::domain::value_objects::FileId;
 
-/// Returns the path of the data that the backup in `backup_dir` holds for
-/// the file `id`, or `None` if it holds none
+/// How `BackupDir` opens a file: for reading, without waiting for a writer
+/// to open a pipe, and without making a terminal the controlling one
 ///
-/// # Errors
-/// Returns an error if the data, or the directory holding it, is a symbolic
-/// link or not what Finder stores there, or if it cannot be checked, for
-/// example because permission is denied
-pub fn stored_file(backup_dir: &Path, id: &FileId) -> Result<Option<PathBuf>> {
+/// `O_NONBLOCK` stays set on the file that is returned. Reads of a regular
+/// file ignore it on the file systems that macOS comes with.
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::NOCTTY)
+    .union(OFlags::CLOEXEC);
+
+/// Opens the file at `path` below the directory `dir` with `READ_FLAGS`,
+/// failing with `ELOOP` if any part of `path` is a symbolic link
+///
+/// macOS enforces `O_NOFOLLOW_ANY` since macOS 11, and idig checks when it
+/// starts that it does (see `system::ensure_supported`). Linux, where only
+/// the tests run, does the same with `RESOLVE_NO_SYMLINKS`. One function for
+/// every system, so that cargo-mutants, which CI runs on macOS, mutates the
+/// code that is built there.
+fn open_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno> {
+    #[cfg(target_os = "macos")]
+    let opened = openat(
+        dir,
+        path,
+        READ_FLAGS.union(OFlags::NOFOLLOW_ANY),
+        Mode::empty(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let opened = rustix::fs::openat2(
+        dir,
+        path,
+        READ_FLAGS,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    );
+    opened
+}
+
+/// A backup's directory, open, from which its files are read
+///
+/// It is opened once, following links in the path you named. Everything
+/// below it is reached through its descriptor, without following a link.
+#[derive(Debug)]
+pub struct BackupDir {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl AsFd for BackupDir {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl BackupDir {
+    /// Opens the backup's directory at `path`, following links in it
+    ///
+    /// # Errors
+    /// Returns an error if nothing is at `path`, it is not a directory, or
+    /// it cannot be opened
+    #[inline]
+    pub fn open(path: &Path) -> Result<Self> {
+        let fd = open_dir(CWD, path, OFlags::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to open the backup directory {}", path.display()))?;
+        Ok(Self {
+            fd,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The path you named for the backup, to name it in messages
+    #[must_use]
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The path of the data that the backup holds for the file `id`, to name
+    /// it in messages
+    #[must_use]
+    #[inline]
+    pub fn path_of(&self, id: &FileId) -> PathBuf {
+        self.path.join(stored_name(id))
+    }
+
+    /// Opens the backup's file at `name`, such as `Manifest.db`, for
+    /// reading, or returns `None` if nothing is there
+    ///
+    /// `name` is one that idig chose, not one from the backup. Finder stores
+    /// only regular files there, in real directories, so a symbolic link at
+    /// `name` or at a directory on the way is refused rather than followed,
+    /// and so is anything else at `name`. The file is checked through the
+    /// opened descriptor, which works even where reading its attributes by
+    /// its path is denied, and is what is then read.
+    ///
+    /// # Errors
+    /// Returns an error if a symbolic link or something other than a regular
+    /// file is at `name`, a link or something other than a directory is on
+    /// the way, or it cannot be opened
+    #[inline]
+    pub fn open_file(&self, name: &str) -> Result<Option<File>> {
+        let path = self.path.join(name);
+        let fd = match open_without_links(self.fd.as_fd(), name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => bail!(
+                "{} is a symbolic link, or is reached through one, which a backup made by \
+                 Finder never holds",
+                path.display()
+            ),
+            Err(Errno::NOTDIR) => bail!(
+                "{} is not a directory",
+                path.parent().unwrap_or(&self.path).display()
+            ),
+            Err(error) => {
+                return Err(io::Error::from(error))
+                    .with_context(|| format!("Failed to open {}", path.display()));
+            }
+        };
+        let stat = fstat(&fd)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", path.display()))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            bail!("{} is not a regular file", path.display());
+        }
+        Ok(Some(File::from(fd)))
+    }
+
+    /// Opens the data that the backup holds for the file `id`, or returns
+    /// `None` if it holds none
+    ///
+    /// Opening `XX/fileID` needs only search permission on `XX`, so a
+    /// directory that denies reading its attributes, for example through an
+    /// inherited access control list, is read, while a link there is
+    /// refused by the kernel (#149).
+    ///
+    /// # Errors
+    /// Returns an error if the data, or the directory holding it, is a
+    /// symbolic link or not what Finder stores there, or if it cannot be
+    /// opened, for example because permission is denied
+    #[inline]
+    pub fn stored_file(&self, id: &FileId) -> Result<Option<File>> {
+        self.open_file(&stored_name(id))
+    }
+}
+
+/// Where a backup stores the data of the file `id`: `XX/fileID`, where `XX`
+/// is the first two characters of the file ID
+fn stored_name(id: &FileId) -> String {
     let id = id.to_string();
-    let dir = backup_dir.join(id.get(..2).unwrap_or_default());
-    if !is_real_dir(&dir)? {
-        return Ok(None);
-    }
-    let path = dir.join(&id);
-    let Some(file_metadata) = metadata(&path)? else {
-        return Ok(None);
-    };
-    if !file_metadata.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    Ok(Some(path))
+    format!("{}/{id}", id.get(..2).unwrap_or_default())
 }
 
 /// How `open_backup_file` opens a file: without following a link at it, and
@@ -57,12 +197,18 @@ const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// the opened descriptor, which works even where reading its attributes by
 /// its path is denied.
 ///
+/// Use [`BackupDir::open_file`], which refuses links on the way too. This
+/// is left for what still works with paths: `device backup`, until step 3
+/// of #198 moves it onto a directory's descriptor, and the check before
+/// SQLite opens `Manifest.db` by its path, until step 4 gives SQLite a
+/// private copy.
+///
 /// # Errors
 /// Returns an error if a symbolic link or something other than a regular
 /// file is at `path`, or if it cannot be opened
 #[expect(
     clippy::disallowed_methods,
-    reason = "reading the backup moves onto `Root` in step 2 of #198"
+    reason = "`device backup` moves onto a directory's descriptor in step 3 of #198, and SQLite's `Manifest.db` onto a private copy in step 4"
 )]
 pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
     #[expect(
@@ -104,8 +250,11 @@ pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
 /// only by you, as for a file decrypted from an encrypted backup
 const COPY_MODE: u32 = 0o600;
 
-/// Copies the data of the backup's file at `path`, which `stored_file`
-/// returned, to a new file at `destination` that only you can read and write
+/// Copies the data of the backup's file at `path` to a new file at
+/// `destination` that only you can read and write
+///
+/// `device backup` copies the files of the earlier backup with this, until
+/// step 3 of #198 moves it onto a directory's descriptor.
 ///
 /// Only the data is copied, as for an encrypted backup's files. A crafted
 /// backup could store a file that anyone may write, and `fs::copy` would
@@ -140,86 +289,15 @@ pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies the data of the backup's file at `path`, which `stored_file`
-/// returned, into `destination`, a new file that the caller created
+/// Opens the backup's file at `path`, which was found there before
 ///
-/// Only the data is copied, as with [`copy_stored_file`].
-///
-/// # Errors
-/// Returns an error if `path` is no longer a regular file, or copying fails
-pub fn copy_stored_file_to(path: &Path, destination: &mut File) -> Result<()> {
-    let mut source = reopen_stored_file(path)?;
-    io::copy(&mut source, destination)
-        .with_context(|| format!("Failed to copy {}", path.display()))?;
-    Ok(())
-}
-
-/// Opens the backup's file at `path`, which `stored_file` returned, again
-///
-/// `stored_file` checked what is at `path`, but it may have been replaced
-/// since.
+/// What was found at `path` may have been replaced since.
 ///
 /// # Errors
 /// Returns an error if `path` is no longer a regular file, or cannot be
 /// opened
 fn reopen_stored_file(path: &Path) -> Result<File> {
     open_backup_file(path)?.with_context(|| format!("{} is no longer there", path.display()))
-}
-
-/// Returns whether something that is not a symbolic link is at `path`, to
-/// look up files in
-///
-/// Reading a directory's attributes can be denied, for example by an
-/// inherited access control list, while its files can still be read. Such a
-/// directory is still read: `readlink` tells that it is not a link, which
-/// macOS answers even when reading the attributes is denied. Its type is
-/// then unknown, so `true` is returned for anything that is not a link; a
-/// file or pipe fails the lookup of a file in it with "Not a directory",
-/// before anything is opened. A link whose attributes are denied is still
-/// refused, with the error that reading them gave. Some file systems, such
-/// as SMB, also answer `EINVAL` for a link they cannot read, which a lookup
-/// through it then fails on too; a check that does not rely on `EINVAL` is
-/// #149.
-///
-/// # Errors
-/// Returns an error if `path` is a symbolic link, or is known not to be a
-/// directory, or cannot be checked
-fn is_real_dir(path: &Path) -> Result<bool> {
-    match metadata(path) {
-        Ok(Some(metadata)) if metadata.is_dir() => Ok(true),
-        Ok(Some(_)) => bail!("{} is not a directory", path.display()),
-        Ok(None) => Ok(false),
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|cause| cause.kind() == ErrorKind::PermissionDenied)
-                && fs::read_link(path)
-                    .is_err_and(|link_error| link_error.kind() == ErrorKind::InvalidInput) =>
-        {
-            Ok(true)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Reads the metadata of `path` itself, or `None` if nothing is there
-///
-/// # Errors
-/// Returns an error if `path` is a symbolic link or cannot be checked
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reading the backup moves onto `Root` in step 2 of #198"
-)]
-fn metadata(path: &Path) -> Result<Option<Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_symlink() => bail!(
-            "{} is a symbolic link, which a backup made by Finder never holds",
-            path.display()
-        ),
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Failed to check {}", path.display())),
-    }
 }
 
 #[cfg(test)]
@@ -246,8 +324,18 @@ pub mod tests {
 
     const ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
-    fn find(backup_dir: &Path) -> Result<Option<PathBuf>> {
-        stored_file(backup_dir, &FileId::new(ID)?)
+    /// Reads what `stored_file` opens for the file `ID` in `backup_dir`
+    fn find(backup_dir: &Path) -> Result<Option<String>> {
+        read_all(BackupDir::open(backup_dir)?.stored_file(&FileId::new(ID)?)?)
+    }
+
+    fn read_all(file: Option<File>) -> Result<Option<String>> {
+        let Some(mut file) = file else {
+            return Ok(None);
+        };
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        Ok(Some(contents))
     }
 
     fn error_of<T>(result: Result<T>) -> String {
@@ -259,10 +347,7 @@ pub mod tests {
         let backup = TempDir::new()?;
         backup.child("da").child(ID).write_str("data")?;
 
-        assert_eq!(
-            find(backup.path())?,
-            Some(backup.path().join("da").join(ID))
-        );
+        assert_eq!(find(backup.path())?, Some("data".to_owned()));
         Ok(())
     }
 
@@ -275,13 +360,14 @@ pub mod tests {
         let link = temp.child("link");
         symlink(backup.path(), link.path())?;
 
-        assert_eq!(find(link.path())?, Some(link.path().join("da").join(ID)));
+        assert_eq!(find(link.path())?, Some("data".to_owned()));
         Ok(())
     }
 
     /// A directory that holds data may deny reading its attributes, for
     /// example through an inherited access control list, while its files can
-    /// still be read. It is read as it was before links were checked for.
+    /// still be read. It is read as it was before links were checked for:
+    /// opening a file in it needs only search permission (#149).
     #[cfg(target_os = "macos")]
     #[test]
     fn test_reads_a_directory_whose_attributes_are_denied() -> Result<()> {
@@ -296,15 +382,13 @@ pub mod tests {
         assert!(denied.success());
 
         let found = find(backup.path());
-        let missing = stored_file(
-            backup.path(),
-            &FileId::new("da4b9237bacccdf19c0760cab7aec4a8359010b0")?,
-        );
+        let missing = BackupDir::open(backup.path())?
+            .stored_file(&FileId::new("da4b9237bacccdf19c0760cab7aec4a8359010b0")?);
         let allowed = Command::new("chmod").arg("-N").arg(dir.path()).status()?;
         assert!(allowed.success());
 
-        assert_eq!(found?, Some(dir.path().join(ID)));
-        assert_eq!(missing?, None);
+        assert_eq!(found?, Some("data".to_owned()));
+        assert!(missing?.is_none());
         Ok(())
     }
 
@@ -335,11 +419,11 @@ pub mod tests {
         assert!(allowed.success());
 
         // The test only means something if the link's attributes were denied.
-        // Whether it is a link cannot be told then, so it is refused with
-        // the error that reading its attributes gave.
+        // The kernel refuses the link while it looks up the file, which needs
+        // none of them (#149).
         assert!(denied_check.is_err());
         let message = error_of(result);
-        assert!(message.contains("Permission denied"), "{message}");
+        assert!(message.contains("is a symbolic link"), "{message}");
         Ok(())
     }
 
@@ -352,6 +436,117 @@ pub mod tests {
 
         assert_eq!(without_dir, None);
         assert_eq!(without_file, None);
+        Ok(())
+    }
+
+    /// A link at `XX/fileID`, or at `XX`, is refused, whether or not it
+    /// leads anywhere, and nothing is read through it (#136)
+    #[test]
+    fn test_refuses_a_link_at_the_data_or_above_it() -> Result<()> {
+        let temp = TempDir::new()?;
+        let elsewhere = temp.child("elsewhere");
+        elsewhere.child(ID).write_str("private")?;
+        let at_data = temp.child("at-data");
+        at_data.child("da").create_dir_all()?;
+        symlink(
+            elsewhere.path().join(ID),
+            at_data.path().join("da").join(ID),
+        )?;
+        let at_dir = temp.child("at-dir");
+        at_dir.create_dir_all()?;
+        symlink(elsewhere.path(), at_dir.path().join("da"))?;
+        let dangling = temp.child("dangling");
+        dangling.create_dir_all()?;
+        symlink(temp.path().join("missing"), dangling.path().join("da"))?;
+
+        for backup in [&at_data, &at_dir, &dangling] {
+            let message = error_of(find(backup.path()));
+            assert!(
+                message.contains("is a symbolic link, or is reached through one"),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A pipe at `XX/fileID` is refused, without waiting for a writer
+    #[test]
+    fn test_refuses_a_pipe_for_data() -> Result<()> {
+        use std::process::Command;
+        let backup = TempDir::new()?;
+        backup.child("da").create_dir_all()?;
+        let pipe = backup.child("da").child(ID);
+        anyhow::ensure!(Command::new("mkfifo").arg(pipe.path()).status()?.success());
+
+        let dir = backup.path().to_path_buf();
+        let message = without_blocking(move || error_of(find(&dir)))?;
+
+        assert!(message.contains("is not a regular file"), "{message}");
+        Ok(())
+    }
+
+    /// The backup's own files are opened through it too: through a link to
+    /// the backup, but not through a link at the file
+    #[test]
+    fn test_opens_a_backup_file_through_the_backup_dir() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup.child("Manifest.plist").write_str("plist")?;
+        temp.child("elsewhere.db").write_str("private")?;
+        symlink(
+            temp.path().join("elsewhere.db"),
+            backup.path().join("Manifest.db"),
+        )?;
+        let link = temp.child("link");
+        symlink(backup.path(), link.path())?;
+
+        let through_link = BackupDir::open(link.path())?;
+
+        assert_eq!(through_link.path(), link.path());
+        assert_eq!(
+            read_all(through_link.open_file("Manifest.plist")?)?,
+            Some("plist".to_owned())
+        );
+        assert!(through_link.open_file("Info.plist")?.is_none());
+        let message = error_of(through_link.open_file("Manifest.db"));
+        assert!(message.contains("is a symbolic link"), "{message}");
+        Ok(())
+    }
+
+    /// A backup directory that is missing, or not a directory, is refused
+    /// when it is opened, and a loop on the way is reported as it is
+    #[test]
+    fn test_refuses_a_backup_dir_that_cannot_be_opened() -> Result<()> {
+        let temp = TempDir::new()?;
+        temp.child("file").write_str("not a directory")?;
+        let looping = temp.path().join("loop");
+        symlink(&looping, &looping)?;
+
+        for path in [
+            temp.path().join("missing"),
+            temp.path().join("file"),
+            looping,
+        ] {
+            let message = error_of(BackupDir::open(&path));
+            assert!(
+                message.starts_with(&format!(
+                    "Failed to open the backup directory {}",
+                    path.display()
+                )),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Messages name the data where the backup holds it
+    #[test]
+    fn test_names_where_the_data_is() -> Result<()> {
+        let backup = TempDir::new()?;
+
+        let path = BackupDir::open(backup.path())?.path_of(&FileId::new(ID)?);
+
+        assert_eq!(path, backup.path().join("da").join(ID));
         Ok(())
     }
 

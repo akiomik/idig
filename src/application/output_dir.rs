@@ -16,11 +16,11 @@
 
 use super::confined::{FileIdentity, Name, Root, identity_through, open_dir, partial_name};
 use anyhow::{Context as _, Result};
-use rustix::fs::{CWD, OFlags};
+use rustix::fs::OFlags;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -220,20 +220,30 @@ pub struct SourceDir {
 }
 
 impl SourceDir {
-    /// Returns the directory `dir`, following links
+    /// Returns the directory open as `dir`, whose path is `path`
+    ///
+    /// This is the directory that was opened to read the backup, so the
+    /// check is of the backup that is read, even if a link on the way to
+    /// `path` changes afterwards.
     ///
     /// # Errors
-    /// Returns an error if `dir` cannot be opened, or its attributes cannot
-    /// be read for a reason other than a denial
-    pub fn new(dir: &Path) -> Result<Self> {
-        let identity = open_dir(CWD, dir, OFlags::empty())
-            .map_err(io::Error::from)
-            .and_then(identity_through)
-            .with_context(|| format!("Failed to check {}", dir.display()))?;
+    /// Returns an error if its attributes cannot be read through `dir` for
+    /// a reason other than a denial
+    pub fn through(dir: BorrowedFd<'_>, path: &Path) -> Result<Self> {
+        let identity =
+            identity_through(dir).with_context(|| format!("Failed to check {}", path.display()))?;
         Ok(Self {
-            path: dir.to_path_buf(),
+            path: path.to_path_buf(),
             identity,
         })
+    }
+
+    /// Returns the directory `dir`, following links
+    #[cfg(test)]
+    pub fn new(dir: &Path) -> Result<Self> {
+        use rustix::fs::CWD;
+        let opened = open_dir(CWD, dir, OFlags::empty()).map_err(io::Error::from)?;
+        Self::through(opened.as_fd(), dir)
     }
 
     /// Creates the output directory `output` and its missing parents,

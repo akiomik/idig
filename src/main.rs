@@ -12,6 +12,8 @@
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
 use idig::application::display_service::print_message;
+#[cfg(target_os = "macos")]
+use idig::application::system::ensure_supported;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
 use idig::infrastructure::encryption::{
@@ -19,7 +21,7 @@ use idig::infrastructure::encryption::{
 };
 use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
-    AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
+    AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
     ListService, MetadataRepositoryImpl, Output, PullService, SearchParams, SearchService,
 };
@@ -27,7 +29,6 @@ use libc::c_int;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroize;
 use std::env;
-use std::fs;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,10 @@ async fn main() -> process::ExitCode {
 /// Runs the command given on the command line
 async fn run(display_service: &DisplayService) -> Result<()> {
     let cli = Cli::parse();
+    // After the arguments are read, so that `--help` and `--version` work
+    // anywhere
+    #[cfg(target_os = "macos")]
+    ensure_supported()?;
 
     match cli.command {
         Commands::List { backups_root } => {
@@ -123,15 +128,15 @@ async fn run(display_service: &DisplayService) -> Result<()> {
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
             let output = output_dir(Path::new(&output), into_existing);
 
-            let result = match &backup.encryption {
-                Some((encrypted, _)) => {
+            let result = match &backup.files {
+                BackupFiles::Encrypted { backup, .. } => {
                     extract_service
-                        .extract_from(&file_repo, encrypted, output, params)
+                        .extract_from(&file_repo, backup, output, params)
                         .await?
                 }
-                None => {
+                BackupFiles::Plain(dir) => {
                     extract_service
-                        .extract(&file_repo, &backup.path, output, params)
+                        .extract(&file_repo, dir, output, params)
                         .await?
                 }
             };
@@ -244,12 +249,22 @@ fn expand_tilde(path: &Path) -> PathBuf {
 
 /// A backup opened for `search` and `extract`
 struct OpenedBackup {
-    /// The backup directory, with `~` expanded
-    path: PathBuf,
     db: DatabaseConnection,
-    /// For an encrypted backup, its keys and the decrypted Manifest.db, which
-    /// is deleted when this is dropped
-    encryption: Option<(EncryptedBackup, DecryptedManifest)>,
+    /// Where `extract` reads the files from
+    files: BackupFiles,
+}
+
+/// Where `extract` reads the files of an opened backup from
+enum BackupFiles {
+    /// An unencrypted backup's directory, with `~` expanded, opened once
+    Plain(BackupDir),
+    /// An encrypted backup, opened and unlocked
+    Encrypted {
+        backup: EncryptedBackup,
+        /// The decrypted Manifest.db, kept until this is dropped, which
+        /// deletes it
+        _decrypted: DecryptedManifest,
+    },
 }
 
 /// Opens the `Manifest.db` of the backup in `backup_dir`, asking for the
@@ -259,24 +274,15 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
-    // A link there is not followed, so a broken one is not missing: opening
-    // the database refuses it (#145).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "reading the backup moves onto `Root` in step 2 of #198"
-    )]
-    match fs::symlink_metadata(&manifest_path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(anyhow::anyhow!(
-                "Manifest.db not found in backup directory: {}",
-                backup_path.display()
-            ));
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to check {}", manifest_path.display()));
-        }
+    // The backup is opened once, and its files are read through it without
+    // following a link (#145, #198). SQLite still opens Manifest.db by its
+    // path until step 4 of #198; `DatabaseConnection::open` checks it first.
+    let backup = BackupDir::open(&backup_path)?;
+    if backup.open_file("Manifest.db")?.is_none() {
+        return Err(anyhow::anyhow!(
+            "Manifest.db not found in backup directory: {}",
+            backup_path.display()
+        ));
     }
 
     // An encrypted backup's Manifest.db is encrypted as well, and SQLite would
@@ -286,28 +292,29 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     // the error message, so when either is inconclusive, idig tries the
     // database as before.
     if DatabaseConnection::has_non_sqlite_header(&manifest_path)
-        && matches!(BackupManifest::load(&backup_path), Ok(Some(manifest)) if manifest.is_encrypted)
+        && matches!(BackupManifest::load(&backup), Ok(Some(manifest)) if manifest.is_encrypted)
     {
         let password = read_password()?;
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
         remove_decrypted_manifests_on_signal()?;
         print_message(&"Unlocking the encrypted backup. This takes a few seconds.\n");
-        let encrypted = EncryptedBackup::unlock(&backup_path, &password)?;
+        let encrypted = EncryptedBackup::unlock(backup, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
         let db = DatabaseConnection::open(manifest.path()).await?;
         return Ok(OpenedBackup {
-            path: backup_path,
             db,
-            encryption: Some((encrypted, manifest)),
+            files: BackupFiles::Encrypted {
+                backup: encrypted,
+                _decrypted: manifest,
+            },
         });
     }
 
     let db = DatabaseConnection::open(&manifest_path).await?;
     Ok(OpenedBackup {
-        path: backup_path,
         db,
-        encryption: None,
+        files: BackupFiles::Plain(backup),
     })
 }
 
