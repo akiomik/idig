@@ -725,7 +725,7 @@ fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
 /// - The server of a network share can read whatever is written to it.
 /// - Root's volumes pass because root can read everything anyway. That
 ///   says nothing of who can read the image, drive or share behind such a
-///   volume.
+///   volume, such as a network share that the automounter mounted.
 ///
 /// A drive that someone else attached is refused too. `--into-existing`
 /// can still write there.
