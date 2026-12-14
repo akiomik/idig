@@ -27,7 +27,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::confined::open_dir;
+use super::confined::{RelPath, open_dir};
 use crate::domain::value_objects::FileId;
 
 /// How `BackupDir` opens a file: for reading, without waiting for a writer
@@ -125,23 +125,16 @@ impl BackupDir {
     /// through the opened descriptor, which works even where reading its
     /// attributes by its path is denied, and is what is then read.
     ///
-    /// `name` is written in idig, not taken from the backup, which the
-    /// `'static` lifetime ensures: such a name could hold `..`, which leads
-    /// out of the backup without a link.
+    /// `name` must stay below the backup: one that starts with `/` or holds
+    /// `..` is refused. `O_NOFOLLOW_ANY` refuses links, but not those.
     ///
     /// # Errors
-    /// Returns an error if a symbolic link or something other than a regular
-    /// file is at `name`, a link or something other than a directory is on
-    /// the way, or it cannot be opened
+    /// Returns an error if `name` leaves the backup, a symbolic link or
+    /// something other than a regular file is at `name`, a link or something
+    /// other than a directory is on the way, or it cannot be opened
     #[inline]
-    pub fn open_file(&self, name: &'static str) -> Result<Option<File>> {
-        self.open_below(name)
-    }
-
-    /// Opens the file at `name` below the backup as [`BackupDir::open_file`]
-    /// does, where `name` holds only names that idig made: never `..`, and
-    /// not starting with `/`
-    fn open_below(&self, name: &str) -> Result<Option<File>> {
+    pub fn open_file(&self, name: &str) -> Result<Option<File>> {
+        RelPath::parse(name)?;
         let path = self.path.join(name);
         let fd = match open_without_links(self.fd.as_fd(), name) {
             Ok(fd) => fd,
@@ -183,8 +176,7 @@ impl BackupDir {
     /// opened, for example because permission is denied
     #[inline]
     pub fn stored_file(&self, id: &FileId) -> Result<Option<File>> {
-        // A `FileId` holds 40 hexadecimal digits only
-        self.open_below(&stored_name(id))
+        self.open_file(&stored_name(id))
     }
 }
 
@@ -525,6 +517,28 @@ pub mod tests {
         assert!(through_link.open_file("Info.plist")?.is_none());
         let message = error_of(through_link.open_file("Manifest.db"));
         assert!(message.contains("is a symbolic link"), "{message}");
+        Ok(())
+    }
+
+    /// A name that leaves the backup is refused, though no link is on its
+    /// way, which is all that `O_NOFOLLOW_ANY` refuses
+    #[test]
+    fn test_refuses_names_that_leave_the_backup() -> Result<()> {
+        let temp = TempDir::new()?;
+        temp.child("outside").write_str("private")?;
+        let backup = temp.child("backup");
+        backup.child("da").create_dir_all()?;
+        let outside = temp.path().join("outside");
+        let absolute = outside.to_str().context("not UTF-8")?.to_owned();
+        let dir = BackupDir::open(backup.path())?;
+
+        for name in ["../outside", "da/../../outside", "..", absolute.as_str()] {
+            let message = error_of(dir.open_file(name));
+            assert!(
+                message.starts_with("Refusing a path that leaves the directory it is in"),
+                "{name}: {message}"
+            );
+        }
         Ok(())
     }
 

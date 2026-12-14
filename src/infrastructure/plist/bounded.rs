@@ -336,6 +336,7 @@ pub(crate) mod tests {
     use super::*;
     use plist::{Date, Dictionary, Uid, Value};
     use serde::Deserialize;
+    use std::io;
 
     /// A binary property list of `objects`, each encoded already, whose
     /// root is the first; a reference is one byte, so there are at most 256
@@ -697,6 +698,19 @@ pub(crate) mod tests {
             Some("The list is larger than 3 MiB, far more than a backup's lists hold".to_owned())
         );
         Ok(())
+    }
+
+    /// `from_file` refuses a list larger than 256 MiB without parsing it
+    #[test]
+    fn test_from_file_refuses_more_than_256_mib() {
+        let over_limit = io::repeat(b' ').take(FILE_SIZE_LIMIT.saturating_add(1));
+
+        let error = from_file::<Value>(over_limit).err();
+
+        assert_eq!(
+            error.map(|error| error.to_string()),
+            Some("The list is larger than 256 MiB, far more than a backup's lists hold".to_owned())
+        );
     }
 
     /// `from_file` reads a list as `from_bytes` does

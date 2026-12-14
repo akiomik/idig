@@ -86,6 +86,19 @@ fn check(answers: Answers) -> Result<()> {
     if answers.opened == Err(Errno::LOOP) && answers.stated == Err(Errno::LOOP) {
         return Ok(());
     }
+    // What an older kernel answers: `open` ignores the flag and follows the
+    // link, and `fstatat` refuses the flag it does not know. Anything else,
+    // such as a sandbox's denial, tells nothing of the version.
+    let older =
+        answers.opened == Ok(()) || answers.stated == Ok(()) || answers.stated == Err(Errno::INVAL);
+    if !older {
+        bail!(
+            "Cannot check that this system refuses symbolic links when asked to: asked not to \
+             follow {LINK}, opening {THROUGH_LINK} {} and checking it {}",
+            describe(answers.opened),
+            describe(answers.stated)
+        );
+    }
     bail!(
         "idig needs macOS 12.3 or later, which can be told not to follow a symbolic link \
          anywhere in a path, so that a backup cannot lead idig to other files. Asked not to \
@@ -168,6 +181,36 @@ mod tests {
                 "{answers:?}"
             );
         }
+    }
+
+    /// Answers that no kernel gives for a link, such as a sandbox's denial,
+    /// tell nothing of the version, and are reported as they are
+    #[test]
+    fn test_reports_answers_that_tell_nothing() {
+        let denied = Answers {
+            opened: Err(Errno::PERM),
+            ..SUPPORTED
+        };
+        let denied_both = Answers {
+            opened: Err(Errno::ACCESS),
+            stated: Err(Errno::ACCESS),
+            ..SUPPORTED
+        };
+
+        assert_eq!(
+            message(check(denied)),
+            Some(
+                "Cannot check that this system refuses symbolic links when asked to: asked not \
+                 to follow /tmp, opening /tmp/ failed with \"Operation not permitted (os error \
+                 1)\" and checking it failed with \"Too many levels of symbolic links (os error \
+                 62)\""
+                    .to_owned()
+            )
+        );
+        assert!(
+            message(check(denied_both))
+                .is_some_and(|text| text.starts_with("Cannot check that this system")),
+        );
     }
 
     /// Without a link at `/tmp`, the answers would mean nothing
