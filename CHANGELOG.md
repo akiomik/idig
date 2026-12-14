@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `extract` and `device pull` take `--into-existing`, to write into an output
   directory that already exists, as they did before
-  ([#207](https://github.com/akiomik/idig/pull/207)).
+  ([#210](https://github.com/akiomik/idig/pull/210)).
 
 ### Changed
 
@@ -20,7 +20,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   new directory gets the permissions `0700`, less the umask, and none of the
   access control entries that the directory above it passes on. Before, they
   wrote into an existing directory, and created a missing one with the usual
-  permissions ([#207](https://github.com/akiomik/idig/pull/207)).
+  permissions ([#210](https://github.com/akiomik/idig/pull/210)).
 - **Breaking:** `device pull` creates files with the permissions `0600`, less
   the umask, as `extract` does. Before, they got the usual permissions, such
   as `0644`. Neither command keeps an earlier copy's permission bits any more:
@@ -36,11 +36,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   directory on the way could put a link there, and have files written, and
   files with the same names replaced, wherever it led. Such a link can now
   only decide where the new output directory is made. With `--into-existing`,
-  that gap stays ([#207](https://github.com/akiomik/idig/pull/207)).
+  that gap stays ([#210](https://github.com/akiomik/idig/pull/210)).
 - By default, files that `extract` and `device pull` write no longer get
   access control entries that the directory above the output directory
   passes on, which could let others read them despite their permissions
-  ([#207](https://github.com/akiomik/idig/pull/207)).
+  ([#210](https://github.com/akiomik/idig/pull/210)).
 - A file that `device pull` writes in place of an earlier copy no longer
   takes that copy's permission bits. Where an access control list, not those
   bits, made the earlier copy private, others could read the new copy. An
