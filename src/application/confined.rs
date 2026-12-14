@@ -508,9 +508,10 @@ fn refuse_link(path: &Path) -> anyhow::Error {
 ///
 /// It is created at a temporary name next to its destination, where nothing
 /// is yet, so it never writes through a link or into a file that someone
-/// placed there. It is readable and writable only by you from the start
-/// ([`FILE_MODE`]), so no one else can open it while it is written.
-/// [`AtomicFile::commit`] renames it into place: a link or hard link at the
+/// placed there. Its permission bits let only you read and write it from the
+/// start ([`FILE_MODE`]), so that no one else can open it while it is
+/// written, unless its directory passes on an access control list that
+/// allows them. [`AtomicFile::commit`] renames it into place: a link or hard link at the
 /// destination is replaced, not written through, and until then an earlier
 /// copy is kept. A file that is not committed is removed, unless something
 /// else has taken its name (#188). One being written when idig is stopped
