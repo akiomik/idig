@@ -13,12 +13,11 @@ class ReleaseNotesTest(unittest.TestCase):
 
     def test_current_release_has_only_its_own_changes(self):
         changelog = (Path(__file__).resolve().parents[2] / "CHANGELOG.md").read_text()
-        body = release_notes(changelog, "v0.4.0")
-        self.assertTrue(body.startswith("## Added\n"))
-        self.assertIn("## Changed\n", body)
-        self.assertIn("## Fixed\n", body)
+        body = release_notes(changelog, "v0.4.1")
+        self.assertTrue(body.startswith("## Fixed\n"))
         self.assertIn("## Security\n", body)
-        self.assertNotIn("`idig device ls` lists devices", body)
+        self.assertNotIn("## Added\n", body)
+        self.assertNotIn("read encrypted backups", body)
         self.assertNotIn("## [Unreleased]", body)
 
     def test_fails_for_a_missing_version(self):
