@@ -7,6 +7,34 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `extract` and `device pull` write files below the output directory however
+  long their paths are, instead of failing once the path of a file, or of the
+  temporary file next to it, is longer than the 1024 bytes that macOS allows
+  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
+- `extract` and `device pull` replace an earlier copy of a file that its owner
+  made private even when the new file's own permissions give you no access to
+  it, as an unusual umask can, instead of failing. The new file still gets no
+  wider permissions than the earlier copy had
+  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
+- `extract` and `device pull` write into a directory below the output
+  directory whose attributes an access control list denies reading, instead of
+  refusing it because it could not be checked for a link
+  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
+
+### Security
+
+- `extract` and `device pull` open each directory below the output directory
+  through the one above it, refusing a symbolic link, and create, check,
+  replace and remove files through it by name. Before, they checked a path and
+  then used the path again, so someone who can write to the output directory
+  could swap in a link in between to redirect a write outside it. A temporary
+  file that something else has replaced is neither moved into place nor
+  removed, but reported. `extract` also checks the output directory that it
+  opens, not only the path to it, against the backup it reads
+  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
