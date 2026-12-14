@@ -461,12 +461,12 @@ mod tests {
         Ok(())
     }
 
-    /// Replacing an earlier extraction gives a file that only you can
-    /// access, whatever the earlier copy allowed. Its permission bits are
-    /// not carried over, not even narrower ones.
+    /// Replacing an earlier extraction gives a file with the permission bits
+    /// `0600`, whatever the earlier copy had. Its bits are not carried over,
+    /// not even narrower ones.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_extract_replaces_an_earlier_copy_with_a_private_one() -> Result<()> {
+    async fn test_extract_replaces_an_earlier_copy_with_mode_0600() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let temp = TempDir::new()?;
         let backup = backup_in(&temp)?;

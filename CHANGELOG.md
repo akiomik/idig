@@ -9,12 +9,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- **Breaking:** `device pull` creates files with the permissions `0600`, so
-  that only you can read them, as `extract` does. Before, they got the usual
-  permissions, such as `0644`. Neither command keeps an earlier copy's
-  permission bits any more: a file that replaces an earlier copy gets `0600`
-  too, even where the earlier copy allowed less. To share a file, change its
-  permissions afterwards ([#206](https://github.com/akiomik/idig/pull/206)).
+- **Breaking:** `device pull` creates files with the permissions `0600`, less
+  the umask, as `extract` does. Before, they got the usual permissions, such
+  as `0644`. Neither command keeps an earlier copy's permission bits any more:
+  a file that replaces an earlier copy is created the same way, even where the
+  earlier copy allowed less. To share a file, change its permissions
+  afterwards ([#206](https://github.com/akiomik/idig/pull/206)).
 
 ### Security
 

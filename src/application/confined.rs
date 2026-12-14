@@ -73,10 +73,11 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::CLOEXEC);
 
 /// The permission bits of every file that `AtomicFile` writes, less those
-/// the umask removes: readable and writable only by you
+/// the umask removes: reading and writing for its owner, nothing for anyone
+/// else
 ///
 /// Files come from a backup or a device and are often private, so their
-/// bits let no one else read them, whatever the backup stored (#146) or an
+/// bits give no one else access, whatever the backup stored (#146) or an
 /// earlier copy allowed. Before 0.5.0, a new copy kept no more bits than the
 /// earlier copy it replaced (#137, #199, #202). That still let others read
 /// it where the earlier copy was made private only by an access control list
@@ -508,8 +509,8 @@ fn refuse_link(path: &Path) -> anyhow::Error {
 ///
 /// It is created at a temporary name next to its destination, where nothing
 /// is yet, so it never writes through a link or into a file that someone
-/// placed there. Its permission bits let only you read and write it from the
-/// start ([`FILE_MODE`]), so that no one else can open it while it is
+/// placed there. From the start, its permission bits ([`FILE_MODE`]) give no
+/// one but its owner access, so that no one else can open it while it is
 /// written, unless its directory passes on an access control list that
 /// allows them. [`AtomicFile::commit`] renames it into place: a link or hard
 /// link at the destination is replaced, not written through, and until then
@@ -1280,12 +1281,12 @@ mod tests {
         Ok(())
     }
 
-    /// Every new file is readable and writable only by you, from when it is
-    /// created and once it is in place, whatever it replaces: an earlier
-    /// copy's permission bits are not carried over, not even narrower ones,
-    /// and neither is a link's
+    /// Every new file has the permission bits `0600`, less the umask, from
+    /// when it is created and once it is in place, whatever it replaces: an
+    /// earlier copy's permission bits are not carried over, not even
+    /// narrower ones, and neither are a link's
     #[test]
-    fn test_new_files_are_private_whatever_they_replace() -> Result<()> {
+    fn test_new_files_get_0600_whatever_they_replace() -> Result<()> {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
         let private = private_mode(temp.path())?;
@@ -1315,7 +1316,7 @@ mod tests {
     }
 
     /// An earlier file whose attributes an access control list denies is
-    /// replaced like any other, by a file that only you can access
+    /// replaced like any other, by a file with the permission bits `0600`
     #[cfg(target_os = "macos")]
     #[test]
     fn test_replaces_a_file_whose_attributes_are_denied() -> Result<()> {

@@ -49,11 +49,11 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --output extracted-files
 ```
 
-   Extracted files get the permissions `0600`, so that only you can read
-   them, whatever the backup stored, and also when they replace an earlier
-   copy. An access control list that the output directory passes on to new
-   files still applies to them. To share a file, change its permissions
-   afterwards.
+   Extracted files are created with the permissions `0600`, less your umask,
+   whatever the backup stored, and also when they replace an earlier copy.
+   These permission bits give others no access, but an access control list
+   that the output directory passes on to new files still applies, and can.
+   To share a file, change its permissions afterwards.
 
 ### Encrypted Backups
 
@@ -93,7 +93,7 @@ idig device ls
    only in Unicode form (such as a composed and a decomposed `é`), cannot both
    be kept on a volume that does not tell such names apart, as macOS volumes
    by default do not. idig keeps the first and reports the second as an error.
-   Pulled files get the permissions `0600`, as extracted files do.
+   Pulled files are created with the permissions `0600` too.
 
 ```bash
 idig device pull /DCIM/100APPLE --output pulled-files

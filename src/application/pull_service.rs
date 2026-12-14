@@ -610,13 +610,12 @@ mod tests {
         Ok(())
     }
 
-    /// Pulled files are readable and writable only by you, as extracted
-    /// files are, whatever an earlier copy allowed. Neither an earlier
-    /// copy's permission bits nor its access control list is carried over
-    /// (#203).
+    /// Pulled files get the permission bits `0600`, as extracted files do,
+    /// whatever an earlier copy had. Neither an earlier copy's permission
+    /// bits nor its access control list is carried over (#203).
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pull_writes_files_only_you_can_access() -> Result<()> {
+    async fn test_pull_creates_files_with_mode_0600() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let mut file_system = MockFileSystem::new()
             .dir("/Media")
@@ -650,8 +649,8 @@ mod tests {
     }
 
     /// An earlier copy that an access control list, not its permission
-    /// bits, made private is replaced by a copy whose bits let only you read
-    /// it. Before, the new copy got the earlier copy's `0644`, and the list
+    /// bits, made private is replaced by a copy whose bits give others no
+    /// access. Before, the new copy got the earlier copy's `0644`, and the list
     /// was not carried over, so others could read it (#203).
     #[cfg(target_os = "macos")]
     #[tokio::test]
