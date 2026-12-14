@@ -538,7 +538,7 @@ impl<'dir> AtomicFile<'dir> {
     ///
     /// # Errors
     /// Returns an error if no temporary name is free, or the file cannot be
-    /// created or checked
+    /// created
     pub fn create(dir: &'dir Root, name: &Name) -> Result<Self> {
         let pid = process::id();
         for attempt in 0..TEMP_NAME_ATTEMPTS {
