@@ -242,7 +242,7 @@ fn is_valid_entry_name(name: &str) -> bool {
 ///
 /// Such a name is not pulled. idevice prints the path of a file it fails to
 /// close as it is, so the name could send escape sequences to the terminal
-/// (#162). Other characters that `escape_controls` escapes, such as a
+/// (#162). Other characters that idig escapes when it shows a name, such as a
 /// right-to-left mark, cannot control a terminal and can be part of an
 /// ordinary name, so they are pulled.
 fn has_control_character(name: &str) -> bool {
