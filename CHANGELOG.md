@@ -43,7 +43,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   create an empty directory inside the backup it reads before refusing it.
   Links that are already on the way to the output directory are still
   followed, which [#200](https://github.com/akiomik/idig/issues/200) tracks
-  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
+  ([#204](https://github.com/akiomik/idig/pull/204)).
 - `extract` and `device pull` open each directory below the output directory
   through the one above it, refusing a symbolic link, and create, check,
   replace and remove files through it by name. Before, they checked a path and
