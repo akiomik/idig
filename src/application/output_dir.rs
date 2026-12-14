@@ -4,6 +4,8 @@
 //! [`Root`], which follows no links below it (#198). This module adds what is
 //! about the run as a whole:
 //!
+//! - [`Output`] says whether the output directory is a new one, or one that
+//!   may exist already.
 //! - [`SourceDir`] keeps `extract` from writing into the backup it reads,
 //!   which the output directory may hold, or be inside.
 //! - [`WrittenFiles`] refuses a file that would replace one written earlier
@@ -21,6 +23,49 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process;
+
+/// The output directory of `extract` or `device pull`, and whether it may
+/// exist already
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Output<'path> {
+    /// A new directory that idig creates, open only to you, with nothing in
+    /// it that was there before: the default (#200)
+    New(&'path Path),
+    /// A directory that may exist already, as with `--into-existing`
+    ///
+    /// Files in it with the same names are replaced. Links on the way to it
+    /// are followed, and its access control entries pass on to new files,
+    /// as before 0.5.0. This keeps the gaps that #200 describes for a
+    /// directory that someone else can write to, or one on the way to it.
+    Existing(&'path Path),
+}
+
+impl<'path> Output<'path> {
+    /// The path of the output directory, as given
+    #[must_use]
+    #[inline]
+    pub const fn path(self) -> &'path Path {
+        match self {
+            Self::New(path) | Self::Existing(path) => path,
+        }
+    }
+
+    /// Creates the output directory, or the directories missing on the way
+    /// to it, and opens it, calling `check` with each before anything is
+    /// created in it
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be created, opened or
+    /// checked, or, for [`Output::New`], if something is already there
+    #[inline]
+    pub fn open(self, check: impl Fn(&Root) -> Result<()>) -> Result<Root> {
+        match self {
+            Self::New(path) => Root::create_new_ambient(path, check),
+            Self::Existing(path) => Root::create_ambient(path, check),
+        }
+    }
+}
 
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
@@ -187,24 +232,24 @@ impl SourceDir {
         })
     }
 
-    /// Creates the output directory `output_dir` and its missing parents,
+    /// Creates the output directory `output` and its missing parents,
     /// without creating anything inside this directory, and opens it
     ///
-    /// Links in `output_dir` are followed, as it is your choice. The longest
-    /// part of it that exists is checked once it is opened, and each missing
-    /// directory once it is created through the one above it, before
-    /// anything is created in it (see [`Root::create_ambient`]).
+    /// Links in the existing part of the path are followed, as it is your
+    /// choice. The longest part of it that exists is checked once it is
+    /// opened, and each missing directory once it is created through the one
+    /// above it, before anything is created in it (see [`Output::open`]).
     ///
     /// # Errors
-    /// Returns an error if `output_dir` is this directory or inside it, or if
-    /// it cannot be created, checked or opened
-    pub fn create_output_dir(&self, output_dir: &Path) -> Result<Root> {
-        Root::create_ambient(output_dir, |dir| {
+    /// Returns an error if `output` is this directory or inside it, or if it
+    /// cannot be created, checked or opened
+    pub fn create_output_dir(&self, output: Output<'_>) -> Result<Root> {
+        output.open(|dir| {
             let opened = dir
                 .as_fd()
                 .try_clone_to_owned()
                 .with_context(|| format!("Failed to check {}", dir.path().display()))?;
-            self.ensure_outside_from(opened, output_dir)
+            self.ensure_outside_from(opened, output.path())
         })
     }
 
@@ -327,9 +372,9 @@ mod tests {
         let file = temp.path().join("file");
         fs::write(&file, "")?;
 
-        let unwritable = source.create_output_dir(&read_only.join("new"));
-        let unresolved = source.create_output_dir(&broken);
-        let not_a_dir = source.create_output_dir(&file);
+        let unwritable = source.create_output_dir(Output::Existing(&read_only.join("new")));
+        let unresolved = source.create_output_dir(Output::Existing(&broken));
+        let not_a_dir = source.create_output_dir(Output::Existing(&file));
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700))?;
 
         let unwritable = unwritable.err().map(|error| format!("{error:#}"));
@@ -374,8 +419,8 @@ mod tests {
         }
         fs::create_dir_all(&long)?;
 
-        let existing = source.create_output_dir(&long)?;
-        let new = source.create_output_dir(&long.join("new"))?;
+        let existing = source.create_output_dir(Output::Existing(&long))?;
+        let new = source.create_output_dir(Output::Existing(&long.join("new")))?;
 
         assert!(long.join("new").is_dir());
         assert_eq!(existing.path(), long);
@@ -397,7 +442,7 @@ mod tests {
         let link = temp.path().join("link");
         symlink(&backup, &link)?;
 
-        let result = source.create_output_dir(&link);
+        let result = source.create_output_dir(Output::Existing(&link));
 
         assert_eq!(
             result.err().map(|error| format!("{error:#}")),
@@ -412,6 +457,35 @@ mod tests {
 
     /// A directory below the output directory is refused where it is the
     /// backup, and allowed elsewhere
+    /// A new output directory inside the backup, or through a link to it,
+    /// is refused before anything is created in the backup (#159)
+    #[test]
+    fn test_create_output_dir_refuses_a_new_one_inside_the_backup() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let source = SourceDir::new(&backup)?;
+        symlink(&backup, temp.path().join("link"))?;
+
+        for output in [backup.join("new"), temp.path().join("link/new/sub")] {
+            let result = source.create_output_dir(Output::New(&output));
+
+            assert_eq!(
+                result.err().map(|error| format!("{error:#}")),
+                Some(format!(
+                    "Refusing to extract into the backup being read: {} is {} or inside it",
+                    output.display(),
+                    backup.display()
+                ))
+            );
+        }
+        assert_eq!(fs::read_dir(&backup)?.count(), 0);
+        let outside = source.create_output_dir(Output::New(&temp.path().join("out")))?;
+        assert_eq!(outside.path(), temp.path().join("out"));
+        Ok(())
+    }
+
     #[test]
     fn test_ensure_not_refuses_the_backup() -> Result<()> {
         let temp = TempDir::new()?;
@@ -508,14 +582,16 @@ mod tests {
             backup.join("hidden").join("existing"),
             backup.join("hidden").join("new"),
         ];
-        let refused = inside.map(|output| (source.create_output_dir(&output), output));
+        let refused =
+            inside.map(|output| (source.create_output_dir(Output::Existing(&output)), output));
         let outside = [
             long.clone(),
             long.join("new"),
             root.join("hidden").join("existing"),
             root.join("hidden").join("new"),
         ];
-        let allowed = outside.map(|output| (source.create_output_dir(&output), output));
+        let allowed =
+            outside.map(|output| (source.create_output_dir(Output::Existing(&output)), output));
         drop(denials);
 
         for (result, output) in refused {
@@ -551,12 +627,14 @@ mod tests {
         deny(&backup, "readattr")?;
 
         let source = SourceDir::new(&backup);
-        let inside = source
-            .as_ref()
-            .map(|source| source.create_output_dir(&backup.join("new")).map(|_| ()));
+        let inside = source.as_ref().map(|source| {
+            source
+                .create_output_dir(Output::Existing(&backup.join("new")))
+                .map(|_| ())
+        });
         let outside = source.as_ref().map(|source| {
             source
-                .create_output_dir(&temp.path().join("out"))
+                .create_output_dir(Output::Existing(&temp.path().join("out")))
                 .map(|_| ())
         });
         drop(denials);
@@ -594,9 +672,9 @@ mod tests {
         deny(&hidden, "list,readattr")?;
 
         let source = SourceDir::new(&backup)?;
-        let outside = source.create_output_dir(&temp.path().join("out"));
+        let outside = source.create_output_dir(Output::Existing(&temp.path().join("out")));
         let results = [backup.join("new"), hidden.join("existing")]
-            .map(|output| (source.create_output_dir(&output), output));
+            .map(|output| (source.create_output_dir(Output::Existing(&output)), output));
         drop(denials);
 
         assert_eq!(source.identity, None);

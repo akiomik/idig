@@ -1,7 +1,7 @@
 //! Extract service for copying files from iPhone backups
 
 use super::confined::{AtomicFile, RelPath, Root};
-use super::output_dir::{SourceDir, WrittenFiles};
+use super::output_dir::{Output, SourceDir, WrittenFiles};
 use super::stored_files::{copy_stored_file_to, stored_file};
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
@@ -39,14 +39,13 @@ impl ExtractService {
         &self,
         repository: &R,
         backup_dir: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
+        output: Output<'_>,
         params: SearchParams,
     ) -> Result<ExtractResult> {
         let source = UnencryptedBackupFiles {
             backup_dir: backup_dir.as_ref().to_path_buf(),
         };
-        self.extract_from(repository, &source, output_dir, params)
-            .await
+        self.extract_from(repository, &source, output, params).await
     }
 
     /// Extracts files based on search parameters, reading their contents from
@@ -67,7 +66,7 @@ impl ExtractService {
         &self,
         repository: &R,
         source: &S,
-        output_dir: impl AsRef<Path>,
+        output: Output<'_>,
         params: SearchParams,
     ) -> Result<ExtractResult> {
         // Search for files matching the criteria
@@ -100,7 +99,7 @@ impl ExtractService {
         // Nothing is created or written in the backup, which the output
         // directory may hold (#159).
         let backup = SourceDir::new(source.backup_dir())?;
-        let root = backup.create_output_dir(output_dir.as_ref())?;
+        let root = backup.create_output_dir(output)?;
 
         let mut written = WrittenFiles::default();
         for file in files {
@@ -335,7 +334,12 @@ mod tests {
         let temp_output = TempDir::new()?;
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 0);
@@ -366,7 +370,7 @@ mod tests {
             .extract(
                 &MockFileRepository::with_failures(vec![file], failures.clone()),
                 backup.path(),
-                output.path(),
+                Output::Existing(output.path()),
                 params.clone(),
             )
             .await?;
@@ -374,7 +378,7 @@ mod tests {
             .extract(
                 &MockFileRepository::with_failures(vec![], failures),
                 backup.path(),
-                output.path(),
+                Output::Existing(output.path()),
                 params,
             )
             .await?;
@@ -418,7 +422,12 @@ mod tests {
         let temp_output = TempDir::new()?;
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await;
 
         assert!(result.is_err());
@@ -451,7 +460,12 @@ mod tests {
             let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
             let result = service
-                .extract(&repo, backup.path(), output.path(), params)
+                .extract(
+                    &repo,
+                    backup.path(),
+                    Output::Existing(output.path()),
+                    params,
+                )
                 .await?;
 
             assert_eq!(result.extracted_count, 0, "{relative_path}");
@@ -510,6 +524,44 @@ mod tests {
         Ok(())
     }
 
+    /// By default, `extract` creates its output directory, and refuses one
+    /// that exists before writing anything into it (#200)
+    #[tokio::test]
+    async fn test_extract_into_a_new_output_directory() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let repo = MockFileRepository::new(vec![create_test_file_with_params(
+            LINK_TEST_ID,
+            "HomeDomain",
+            "notes.txt",
+        )?]);
+        let params = || SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract(&repo, backup.path(), Output::New(output.path()), params())
+            .await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        output.child("notes.txt").assert("from the backup");
+
+        output.child("notes.txt").write_str("earlier")?;
+        let again = ExtractService::new()
+            .extract(&repo, backup.path(), Output::New(output.path()), params())
+            .await;
+
+        assert_eq!(
+            again.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                output.path().display()
+            ))
+        );
+        output.child("notes.txt").assert("earlier");
+        Ok(())
+    }
+
     /// A source that records how long the file it was given was, then writes
     /// to it
     struct RecordingSource {
@@ -551,7 +603,7 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(&repo, &source, output.path(), params)
+            .extract_from(&repo, &source, Output::Existing(output.path()), params)
             .await?;
 
         assert_eq!(result.extracted_count, 2);
@@ -606,7 +658,7 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(&repo, &source, output.path(), params)
+            .extract_from(&repo, &source, Output::Existing(output.path()), params)
             .await;
         fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
 
@@ -638,7 +690,7 @@ mod tests {
         )?]);
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
         ExtractService::new()
-            .extract(&repo, backup, output, params)
+            .extract(&repo, backup, Output::Existing(output), params)
             .await
     }
 
@@ -732,7 +784,7 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract(&repo, backup.path(), temp.path(), params)
+            .extract(&repo, backup.path(), Output::Existing(temp.path()), params)
             .await?;
 
         assert_eq!(result.extracted_count, 1);
@@ -1008,7 +1060,12 @@ mod tests {
         // Don't create the source file - it should be skipped
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 0);
@@ -1036,7 +1093,12 @@ mod tests {
         fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await;
         fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
 
@@ -1085,7 +1147,12 @@ mod tests {
             fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o600))?;
 
             let result = ExtractService::new()
-                .extract(&repo, temp_backup.path(), temp_output.path(), params)
+                .extract(
+                    &repo,
+                    temp_backup.path(),
+                    Output::Existing(temp_output.path()),
+                    params,
+                )
                 .await;
             fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
 
@@ -1115,7 +1182,12 @@ mod tests {
             .write_str("test file content")?;
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 1);
@@ -1169,7 +1241,12 @@ mod tests {
         }
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 2);
@@ -1216,7 +1293,12 @@ mod tests {
             .write_str("fn main() { println!(\"Hello!\"); }")?;
 
         let result = service
-            .extract(&repo, temp_backup.path(), temp_output.path(), params)
+            .extract(
+                &repo,
+                temp_backup.path(),
+                Output::Existing(temp_output.path()),
+                params,
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 1);
@@ -1304,7 +1386,7 @@ mod tests {
         ]);
         let params = SearchParams::new(None, Some("Domain".to_owned()), None, None, false);
         ExtractService::new()
-            .extract(&repo, backup.path(), output, params)
+            .extract(&repo, backup.path(), Output::Existing(output), params)
             .await
     }
 

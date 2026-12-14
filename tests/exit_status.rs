@@ -88,10 +88,10 @@ async fn create_backup(dir: &Path) -> Result<()> {
 }
 
 /// Runs `idig extract` on all of `backup`'s files in `HomeDomain`, into
-/// `output`
+/// `output`, with the options `extra`
 ///
 /// Without backtraces, which CI turns on, the error is all of stderr.
-fn extract_home_domain(backup: &Path, output: &Path) -> io::Result<Output> {
+fn extract_home_domain(backup: &Path, output: &Path, extra: &[&str]) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_idig"))
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
@@ -101,6 +101,7 @@ fn extract_home_domain(backup: &Path, output: &Path) -> io::Result<Output> {
         .arg("--output")
         .arg(output)
         .args(["--domain-exact", "HomeDomain"])
+        .args(extra)
         .output()
 }
 
@@ -143,14 +144,15 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
         .child(&escaping[..2])
         .child(escaping)
         .write_str("escaping")?;
-    let output = TempDir::new()?;
+    let temp = TempDir::new()?;
+    let output = temp.path().join("out");
 
-    let result = extract_home_domain(backup.path(), output.path())?;
+    let result = extract_home_domain(backup.path(), &output, &[])?;
 
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stdout}{stderr}");
-    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "notes");
+    assert_eq!(read_to_string(output.join("notes.txt"))?, "notes");
     assert_eq!(count(&stdout, "Extracted"), Some("1"), "{stdout}");
     assert_eq!(count(&stdout, "Errors"), Some("1"), "{stdout}");
     assert!(stdout.contains("../escaping.txt"), "{stdout}");
@@ -167,9 +169,9 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
 async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
     let backup = TempDir::new()?;
     create_backup(backup.path()).await?;
-    let output = TempDir::new()?;
+    let temp = TempDir::new()?;
 
-    let result = extract_home_domain(backup.path(), output.path())?;
+    let result = extract_home_domain(backup.path(), &temp.path().join("out"), &[])?;
 
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -177,6 +179,50 @@ async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
     assert_eq!(count(&stdout, "Skipped"), Some("1"), "{stdout}");
     assert_eq!(count(&stdout, "Errors"), Some("0"), "{stdout}");
     assert_eq!(stderr, "");
+    Ok(())
+}
+
+/// `extract` writes into a new output directory, and refuses one that
+/// already exists unless `--into-existing` is given (#200)
+#[tokio::test]
+async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Result<()> {
+    let backup = TempDir::new()?;
+    create_backup_listing(
+        backup.path(),
+        &format!("('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x'')"),
+    )
+    .await?;
+    backup
+        .child(&NOTES_ID[..2])
+        .child(NOTES_ID)
+        .write_str("notes")?;
+    let output = TempDir::new()?;
+    output.child("notes.txt").write_str("earlier")?;
+
+    let refused = extract_home_domain(backup.path(), output.path(), &[])?;
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: Output directory already exists: {}; name a new one, or pass \
+             --into-existing to write into it\n",
+            output.path().display()
+        )
+    );
+    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "earlier");
+
+    let written = extract_home_domain(backup.path(), output.path(), &["--into-existing"])?;
+
+    let written_stdout = String::from_utf8_lossy(&written.stdout);
+    let written_stderr = String::from_utf8_lossy(&written.stderr);
+    assert_eq!(
+        written.status.code(),
+        Some(0),
+        "{written_stdout}{written_stderr}"
+    );
+    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "notes");
     Ok(())
 }
 

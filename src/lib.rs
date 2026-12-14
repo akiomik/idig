@@ -20,7 +20,7 @@ pub mod infrastructure;
 // Re-exports for convenience
 pub use application::{
     DeviceListService, DisplayService, ExtractError, ExtractResult, ExtractService, ListService,
-    PullError, PullResult, PullService, SearchParams, SearchService,
+    Output, PullError, PullResult, PullService, SearchParams, SearchService,
 };
 pub use cli::{Cli, Commands, DeviceCommands};
 pub use domain::entities::{

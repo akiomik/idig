@@ -301,6 +301,7 @@ mod tests {
     use super::super::file_key::tests::archive;
     use super::super::keybag::tests::{PASSWORD, keybag_bytes, secret, wrap};
     use super::*;
+    use crate::application::Output;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
     use plist::Dictionary;
     use std::fs::{read, read_to_string, write};
@@ -596,7 +597,7 @@ mod tests {
             let repository = FileRepositoryImpl::new(db);
             let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
             ExtractService::new()
-                .extract_from(&repository, &backup, &output, params)
+                .extract_from(&repository, &backup, Output::Existing(&output), params)
                 .await
         }
         .await;
