@@ -15,10 +15,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   long their paths are, instead of failing once the path of a file, or of the
   temporary file next to it, is longer than the 1024 bytes that macOS allows
   ([#199](https://github.com/akiomik/idig/pull/199)).
-- `extract` and `device pull` replace an earlier copy that has fewer
-  permission bits than the new file even when the new file's own permissions
-  give you no access to it, as an unusual umask can, instead of failing. The
-  new file still gets no permission bits that the earlier copy lacks
+- `extract` and `device pull` replace an earlier copy that lacks some of the
+  new file's permission bits even when the new file's own permissions give you
+  no access to it, as an unusual umask can, instead of failing. The new file
+  still gets no permission bits that the earlier copy lacks
   ([#199](https://github.com/akiomik/idig/pull/199)).
 - `extract` and `device pull` write into a directory below the output
   directory whose attributes an access control list denies reading, instead of
@@ -36,11 +36,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   then used the path again, so someone who can write to the output directory
   could swap in a link in between to redirect a write outside it. Where idig
   can read what is at a temporary file's name, a temporary file that something
-  else has replaced by then is neither moved into place nor removed, but
-  reported. The move and the removal are still by name, so a swap in the
-  moment after the check goes unnoticed; a link swapped in then is moved, not
-  followed. `extract` also checks the output directory that it opens, rather
-  than the path to it, against the backup it reads
+  else has replaced by the time idig checks it is neither moved into place nor
+  removed, but reported. The move and the removal are still by name, so a swap
+  in the moment after the check goes unnoticed; a link swapped in then is
+  moved or removed, not followed. `extract` also checks the output directory
+  that it opens, rather than the path to it, against the backup it reads
   ([#199](https://github.com/akiomik/idig/pull/199)).
 - `extract` and `device pull` create the output directory, and any
   directories missing on the way to it, through the one above each, and open
