@@ -23,8 +23,7 @@
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, Stat, fchmod, fstat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -72,6 +71,18 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::EXCL)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+/// The permission bits of every file that `AtomicFile` writes, less those
+/// the umask removes: readable and writable only by you
+///
+/// Files come from a backup or a device and are often private, so no one
+/// else may read them, whatever the backup stored (#146) or an earlier copy
+/// allowed. Before 0.5.0, a new copy kept no more bits than the earlier copy
+/// it replaced (#137, #199, #202), which still let others read it where the
+/// earlier copy was made private only by an access control list (#203). A
+/// private file needs no such matching. The cost is that a file you shared
+/// by its permissions must be shared again after it is replaced.
+const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// The permission bits of a new directory, less those the umask removes
 const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
@@ -392,24 +403,6 @@ impl Root {
         }
     }
 
-    /// The most permission bits that a new file which replaces what is at
-    /// `name` in this directory may have, or `None` if it may keep its own
-    ///
-    /// A regular file there allows its own bits. So does something whose
-    /// attributes cannot be read even through a descriptor, which may be a
-    /// file that its owner made private, so only the owner's bits are
-    /// allowed then (#201). Nothing, a link or anything else that is not a
-    /// regular file gives `None`.
-    fn allowed_mode(&self, name: &Name) -> Option<Mode> {
-        match self.stat_of(name) {
-            Ok(Some(stat)) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                Some(Mode::from_raw_mode(stat.st_mode))
-            }
-            Ok(_) => None,
-            Err(_) => Some(Mode::RWXU),
-        }
-    }
-
     /// Opens the directories along `dirs` below this one, creating those that
     /// are missing, one at a time, and returns the last one
     ///
@@ -509,11 +502,13 @@ fn refuse_link(path: &Path) -> anyhow::Error {
 ///
 /// It is created at a temporary name next to its destination, where nothing
 /// is yet, so it never writes through a link or into a file that someone
-/// placed there. [`AtomicFile::commit`] renames it into place: a link or
-/// hard link at the destination is replaced, not written through, and until
-/// then an earlier copy is kept. A file that is not committed is removed,
-/// unless something else has taken its name (#188). One being written when
-/// idig is stopped is still left behind (#139).
+/// placed there. It is readable and writable only by you from the start
+/// ([`FILE_MODE`]), so no one else can open it while it is written.
+/// [`AtomicFile::commit`] renames it into place: a link or hard link at the
+/// destination is replaced, not written through, and until then an earlier
+/// copy is kept. A file that is not committed is removed, unless something
+/// else has taken its name (#188). One being written when idig is stopped
+/// is still left behind (#139).
 #[derive(Debug)]
 pub struct AtomicFile<'dir> {
     dir: &'dir Root,
@@ -527,15 +522,9 @@ pub struct AtomicFile<'dir> {
 
 impl<'dir> AtomicFile<'dir> {
     /// Creates a new file at a temporary name in `dir`, to replace the file
-    /// at `name` there
+    /// at `name` there, with the permission bits of [`FILE_MODE`] whatever is
+    /// at `name`
     ///
-    /// `mode` gives its permission bits, less those that the umask removes,
-    /// and less those that a regular file at `name` does not have. Such a
-    /// file's owner may have made it private, and the new file is then
-    /// private from the start, so that no one can open it while it is
-    /// written and keep reading it once it is in place (#201). Where the
-    /// permissions of what is at `name` cannot be read, only its owner's
-    /// bits are kept.
     /// A temporary name that something already has, such as a link that
     /// someone placed, is passed over, and so is `name` itself, even if it is
     /// named like a temporary file.
@@ -543,18 +532,14 @@ impl<'dir> AtomicFile<'dir> {
     /// # Errors
     /// Returns an error if no temporary name is free, or the file cannot be
     /// created or checked
-    pub fn create(dir: &'dir Root, name: &Name, mode: Mode) -> Result<Self> {
-        // `commit` narrows it again, as the file at `name` may change.
-        let mode = dir
-            .allowed_mode(name)
-            .map_or(mode, |earlier| mode.intersection(earlier));
+    pub fn create(dir: &'dir Root, name: &Name) -> Result<Self> {
         let pid = process::id();
         for attempt in 0..TEMP_NAME_ATTEMPTS {
             let temp = Name(partial_name(pid, attempt));
             if temp == *name {
                 continue;
             }
-            let fd = match openat(&dir.fd, temp.as_str(), CREATE_FLAGS, mode) {
+            let fd = match openat(&dir.fd, temp.as_str(), CREATE_FLAGS, FILE_MODE) {
                 Ok(fd) => fd,
                 Err(Errno::EXIST) => continue,
                 Err(error) => {
@@ -596,14 +581,6 @@ impl<'dir> AtomicFile<'dir> {
 
     /// Renames the new file into place, at its name
     ///
-    /// If a regular file is there, the new file gets at most its
-    /// permissions: an earlier copy that its owner made private stays
-    /// private. They are read and narrowed through the descriptor that wrote
-    /// the file, which works whatever the new file's own permissions are
-    /// (#187). If the attributes of what is there cannot be read even
-    /// through a descriptor, it may be such a copy, and the new file keeps
-    /// only its owner's permissions (#201).
-    ///
     /// The temporary name must still lead to this file. Something else that
     /// someone swapped in, where they can write to the directory, is refused
     /// rather than moved into place. If the attributes at the temporary name
@@ -613,28 +590,25 @@ impl<'dir> AtomicFile<'dir> {
     /// swapped in just before it is still moved (#198).
     ///
     /// # Errors
-    /// Returns an error if the permissions cannot be narrowed, the temporary
-    /// name leads to something else, or the rename fails. The new file is
-    /// then removed, as with [`AtomicFile::discard`].
+    /// Returns an error if the temporary name leads to something else, or
+    /// the rename fails. The new file is then removed, as with
+    /// [`AtomicFile::discard`].
     pub fn commit(mut self) -> Result<()> {
-        let committed = self
-            .narrow_permissions()
-            .and_then(|()| self.ensure_unreplaced())
-            .and_then(|()| {
-                renameat(
-                    &self.dir.fd,
-                    self.temp.as_str(),
-                    &self.dir.fd,
-                    self.name.as_str(),
+        let committed = self.ensure_unreplaced().and_then(|()| {
+            renameat(
+                &self.dir.fd,
+                self.temp.as_str(),
+                &self.dir.fd,
+                self.name.as_str(),
+            )
+            .map_err(io::Error::from)
+            .with_context(|| {
+                format!(
+                    "Failed to move {} into place",
+                    self.dir.path_of(&self.name).display()
                 )
-                .map_err(io::Error::from)
-                .with_context(|| {
-                    format!(
-                        "Failed to move {} into place",
-                        self.dir.path_of(&self.name).display()
-                    )
-                })
-            });
+            })
+        });
         match committed {
             Ok(()) => {
                 self.finished = true;
@@ -653,33 +627,6 @@ impl<'dir> AtomicFile<'dir> {
     /// since it is not this run's (#188).
     pub fn discard(mut self, error: anyhow::Error) -> anyhow::Error {
         self.finish_discarding(error)
-    }
-
-    /// Removes the bits of the new file's permissions that the file at its
-    /// name, if a regular file is there, does not have
-    fn narrow_permissions(&self) -> Result<()> {
-        let Some(earlier) = self.dir.allowed_mode(&self.name) else {
-            return Ok(());
-        };
-        let context = || {
-            format!(
-                "Failed to set the permissions of {}",
-                self.dir.path_of(&self.temp).display()
-            )
-        };
-        let mode = Mode::from_raw_mode(
-            fstat(&self.file)
-                .map_err(io::Error::from)
-                .with_context(context)?
-                .st_mode,
-        );
-        let narrowed = mode.intersection(earlier);
-        if narrowed != mode {
-            fchmod(&self.file, narrowed)
-                .map_err(io::Error::from)
-                .with_context(context)?;
-        }
-        Ok(())
     }
 
     /// Fails if the temporary name is known to lead to something else than
@@ -759,10 +706,6 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-    /// The permissions that `AtomicFile` is created with in these tests,
-    /// which set the permissions they want through the file afterwards
-    const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
-
     fn name(text: &str) -> Name {
         Name(text.to_owned())
     }
@@ -775,14 +718,28 @@ mod tests {
         Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
     }
 
-    /// Writes `contents` with the permissions `permissions` to `name` in
-    /// `dir` through an `AtomicFile`, and commits it
-    fn write_file(dir: &Root, file_name: &str, contents: &str, permissions: u32) -> Result<()> {
-        let mut file = AtomicFile::create(dir, &name(file_name), PRIVATE)?;
+    /// Writes `contents` to `name` in `dir` through an `AtomicFile`, and
+    /// commits it
+    fn write_file(dir: &Root, file_name: &str, contents: &str) -> Result<()> {
+        let mut file = AtomicFile::create(dir, &name(file_name))?;
         file.file().write_all(contents.as_bytes())?;
-        file.file()
-            .set_permissions(fs::Permissions::from_mode(permissions))?;
         file.commit()
+    }
+
+    /// The permission bits of a file created with `FILE_MODE` under the
+    /// current umask, from a file created the same way by the standard
+    /// library, so that tests hold under any umask
+    fn private_mode(dir: &Path) -> Result<u32> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let reference = dir.join("reference");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE.bits().into())
+            .open(&reference)?;
+        let mode = mode_of(&reference)?;
+        fs::remove_file(&reference)?;
+        Ok(mode)
     }
 
     #[test]
@@ -1000,7 +957,7 @@ mod tests {
         let opened = root.create_dirs(&RelPath::parse("unsearchable/a")?, |_| Ok(()));
         let created = root.create_dirs(&RelPath::parse("read-only/a")?, |_| Ok(()));
         let file = Root::open_ambient(&read_only)
-            .and_then(|dir| AtomicFile::create(&dir, &name("file"), PRIVATE).map(|_| ()));
+            .and_then(|dir| AtomicFile::create(&dir, &name("file")).map(|_| ()));
         for dir in [&unsearchable, &read_only] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
@@ -1162,9 +1119,9 @@ mod tests {
         let dirs = RelPath::parse(&vec![level.as_str(); 30].join("/"))?;
 
         let deep = root.create_dirs(&dirs, |_| Ok(()))?;
-        write_file(&deep, "file.txt", "earlier", 0o600)?;
+        write_file(&deep, "file.txt", "earlier")?;
         let again = root.create_dirs(&dirs, |_| Ok(()))?;
-        write_file(&again, "file.txt", "deep", 0o644)?;
+        write_file(&again, "file.txt", "deep")?;
 
         let path = again.path_of(&name("file.txt"));
         assert!(path.as_os_str().len() > 6000);
@@ -1175,7 +1132,10 @@ mod tests {
             .read_to_string(&mut contents)?;
         assert_eq!(contents, "deep");
         let stat = statat(&again, "file.txt", AtFlags::SYMLINK_NOFOLLOW)?;
-        assert_eq!(Mode::from_raw_mode(stat.st_mode), PRIVATE);
+        assert_eq!(
+            u32::from(Mode::from_raw_mode(stat.st_mode).bits()),
+            private_mode(temp.path())?
+        );
         Ok(())
     }
 
@@ -1265,7 +1225,7 @@ mod tests {
         fs::create_dir(taken(1))?;
         fs::write(taken(2), "someone else's")?;
 
-        let mut file = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let mut file = AtomicFile::create(&root, &name("x"))?;
         file.file().write_all(b"new")?;
         let temp_path = file.temp_path();
         file.commit()?;
@@ -1285,7 +1245,7 @@ mod tests {
         let root = Root::open_ambient(temp.path())?;
         let own_name = partial_name(process::id(), 0);
 
-        let file = AtomicFile::create(&root, &name(&own_name), PRIVATE)?;
+        let file = AtomicFile::create(&root, &name(&own_name))?;
 
         assert_ne!(file.temp_path(), temp.path().join(&own_name));
         Ok(())
@@ -1300,7 +1260,7 @@ mod tests {
             fs::write(temp.path().join(partial_name(process::id(), attempt)), "")?;
         }
 
-        let result = AtomicFile::create(&root, &name("x"), PRIVATE);
+        let result = AtomicFile::create(&root, &name("x"));
 
         assert_eq!(
             message(result.map(|_| ())),
@@ -1312,134 +1272,63 @@ mod tests {
         Ok(())
     }
 
-    /// A new file that is to replace a regular file has at most its
-    /// permissions from the start, not only once it is moved into place.
-    /// Otherwise someone could open it while it is written, and keep reading
-    /// it after it is narrowed (#201).
+    /// Every new file is readable and writable only by you, from when it is
+    /// created and once it is in place, whatever it replaces: an earlier
+    /// copy's permission bits are not carried over, not even narrower ones,
+    /// and neither is a link's
     #[test]
-    fn test_create_is_no_wider_than_the_file_it_replaces() -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
+    fn test_new_files_are_private_whatever_they_replace() -> Result<()> {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
-        let private = temp.path().join("private");
-        fs::write(&private, "earlier")?;
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
-        symlink(&private, temp.path().join("link"))?;
-        let mode_when_created = |file_name: &str| -> Result<u32> {
-            let file = AtomicFile::create(&root, &name(file_name), Mode::from_raw_mode(0o666))?;
-            mode_of(&file.temp_path())
-        };
-
-        // Compared with a file created the same way, so that the test holds
-        // under any umask. Under one that already takes every bit from group
-        // and others, only the earlier file without any permissions below
-        // still tells whether the new file was narrowed.
-        let reference = temp.path().join("reference");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .open(&reference)?;
-        let unnarrowed = mode_of(&reference)?;
-
-        assert_eq!(mode_when_created("private")?, unnarrowed & 0o600);
-        // A link's own permissions say nothing about the file, and the file
-        // it points to is not the one being replaced.
-        assert_eq!(mode_when_created("link")?, unnarrowed);
-        assert_eq!(mode_when_created("absent")?, unnarrowed);
-
-        // A file whose owner cannot open it is still replaced, as the new
-        // file is written through the descriptor that created it.
-        let closed = temp.path().join("closed");
-        fs::write(&closed, "earlier")?;
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
-        let mut file = AtomicFile::create(&root, &name("closed"), Mode::from_raw_mode(0o666))?;
-        assert_eq!(mode_of(&file.temp_path())?, 0o000);
-        file.file().write_all(b"new")?;
-        file.commit()?;
-        assert_eq!(mode_of(&closed)?, 0o000);
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o600))?;
-        assert_eq!(fs::read_to_string(&closed)?, "new");
-        Ok(())
-    }
-
-    /// An earlier file whose permissions cannot be read at all, as when an
-    /// access control list denies reading both its attributes and its data,
-    /// may be private, so the new file that replaces it is only for its
-    /// owner, from the start and once in place
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_create_is_private_when_the_earlier_file_cannot_be_read() -> Result<()> {
-        use crate::application::test_acl::{Denials, allow_attributes, deny};
-        let temp = TempDir::new()?;
-        let root = Root::open_ambient(temp.path())?;
-        let _denials = Denials(temp.path());
-        let hidden = temp.path().join("hidden");
-        fs::write(&hidden, "earlier")?;
-        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o600))?;
-        deny(&hidden, "read,readattr")?;
-
-        let mut file = AtomicFile::create(&root, &name("hidden"), Mode::from_raw_mode(0o666))?;
-        let created = mode_of(&file.temp_path())?;
-        file.file().write_all(b"new")?;
-        file.file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-        let result = file.commit();
-        allow_attributes(temp.path())?;
-
-        assert_eq!(created & 0o077, 0);
-        result?;
-        assert_eq!(mode_of(&hidden)?, 0o600);
-        assert_eq!(fs::read_to_string(&hidden)?, "new");
-        Ok(())
-    }
-
-    /// Replacing an earlier file never lets more people read or write it
-    #[test]
-    fn test_commit_keeps_narrower_permissions() -> Result<()> {
-        let temp = TempDir::new()?;
-        let root = Root::open_ambient(temp.path())?;
-        let earlier = |file_name: &str, permissions: u32| -> Result<PathBuf> {
+        let private = private_mode(temp.path())?;
+        let yours = temp.path().join("yours");
+        fs::write(&yours, "yours")?;
+        fs::set_permissions(&yours, fs::Permissions::from_mode(0o644))?;
+        symlink(&yours, temp.path().join("link"))?;
+        for (file_name, permissions) in [("open", 0o644), ("narrower", 0o400), ("closed", 0o000)] {
             let path = temp.path().join(file_name);
             fs::write(&path, "earlier")?;
             fs::set_permissions(&path, fs::Permissions::from_mode(permissions))?;
-            Ok(path)
-        };
+        }
 
-        // An earlier copy that its owner made private stays private.
-        let private = earlier("private", 0o600)?;
-        write_file(&root, "private", "new", 0o644)?;
-        assert_eq!(mode_of(&private)?, 0o600);
-        assert_eq!(fs::read_to_string(&private)?, "new");
+        for file_name in ["open", "narrower", "closed", "link", "absent"] {
+            let mut file = AtomicFile::create(&root, &name(file_name))?;
+            assert_eq!(mode_of(&file.temp_path())?, private, "{file_name}");
+            file.file().write_all(b"new")?;
+            file.commit()?;
 
-        // Otherwise the new file keeps its own permissions.
-        let open = earlier("open", 0o644)?;
-        write_file(&root, "open", "new", 0o640)?;
-        assert_eq!(mode_of(&open)?, 0o640);
-        write_file(&root, "absent", "new", 0o644)?;
-        assert_eq!(mode_of(&temp.path().join("absent"))?, 0o644);
-
-        // A link's own permissions say nothing about the file, and the file
-        // it points to is not the one being replaced.
-        let link = temp.path().join("link");
-        symlink(&private, &link)?;
-        write_file(&root, "link", "new", 0o666)?;
-        assert_eq!(mode_of(&link)?, 0o666);
-        assert_eq!(mode_of(&private)?, 0o600);
-
-        // The new file is narrowed through the descriptor that wrote it, so
-        // whatever its own permissions, even none for its owner (#187).
-        for (file_name, permissions, expected) in [
-            ("write-only", 0o244, 0o200),
-            ("unopenable", 0o044, 0o000),
-            ("closed", 0o000, 0o000),
-        ] {
-            let path = earlier(file_name, 0o600)?;
-            write_file(&root, file_name, "new", permissions)?;
-            assert_eq!(mode_of(&path)?, expected, "{file_name}");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let path = temp.path().join(file_name);
+            assert_eq!(mode_of(&path)?, private, "{file_name}");
             assert_eq!(fs::read_to_string(&path)?, "new", "{file_name}");
         }
+        assert_eq!(mode_of(&yours)?, 0o644);
+        assert_eq!(fs::read_to_string(&yours)?, "yours");
+        Ok(())
+    }
+
+    /// An earlier file whose attributes an access control list denies is
+    /// replaced like any other, by a file that only you can access
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_replaces_a_file_whose_attributes_are_denied() -> Result<()> {
+        use crate::application::test_acl::{Denials, allow_attributes, deny};
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        let private = private_mode(temp.path())?;
+        let _denials = Denials(temp.path());
+        let hidden = temp.path().join("hidden");
+        fs::write(&hidden, "earlier")?;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o644))?;
+        deny(&hidden, "read,readattr")?;
+
+        let mut file = AtomicFile::create(&root, &name("hidden"))?;
+        file.file().write_all(b"new")?;
+        let result = file.commit();
+        allow_attributes(temp.path())?;
+
+        result?;
+        assert_eq!(mode_of(&hidden)?, private);
+        assert_eq!(fs::read_to_string(&hidden)?, "new");
         Ok(())
     }
 
@@ -1459,7 +1348,7 @@ mod tests {
         fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
 
         for kind in ["link", "pipe", "file"] {
-            let mut file = AtomicFile::create(&root, &name("destination"), PRIVATE)?;
+            let mut file = AtomicFile::create(&root, &name("destination"))?;
             file.file().write_all(b"new")?;
             file.file()
                 .set_permissions(fs::Permissions::from_mode(0o644))?;
@@ -1492,31 +1381,30 @@ mod tests {
     }
 
     /// A new file whose attributes cannot be read by its name, for example
-    /// because an access control list denies it, is still narrowed through
-    /// its own descriptor (#187). It is checked through another descriptor
-    /// where it can be opened, and moved unchecked where it cannot, as
-    /// before.
+    /// because an access control list denies it, is checked through another
+    /// descriptor where it can be opened, and moved unchecked where it
+    /// cannot, as before. It keeps the permissions it has.
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_commit_narrows_a_file_whose_attributes_are_denied() -> Result<()> {
+    fn test_commit_checks_a_file_whose_attributes_are_denied() -> Result<()> {
         use crate::application::test_acl::{Denials, allow_attributes};
         use std::process::Command;
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
         let _denials = Denials(temp.path());
 
-        for (file_name, permissions, expected) in [
+        for (file_name, permissions) in [
             // Readable, so it can be checked through a descriptor.
-            ("readable", 0o644, 0o600),
+            ("readable", 0o644),
             // Only writable, so it cannot be checked, and is moved unchecked.
-            ("writable", 0o200, 0o200),
+            ("writable", 0o200),
             // Neither readable nor writable, so it cannot be checked either.
-            ("closed", 0o000, 0o000),
+            ("closed", 0o000),
         ] {
             let destination = temp.path().join(file_name);
             fs::write(&destination, "earlier")?;
             fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-            let mut file = AtomicFile::create(&root, &name(file_name), PRIVATE)?;
+            let mut file = AtomicFile::create(&root, &name(file_name))?;
             file.file().write_all(b"new")?;
             file.file()
                 .set_permissions(fs::Permissions::from_mode(permissions))?;
@@ -1534,7 +1422,7 @@ mod tests {
             allow_attributes(temp.path())?;
 
             result?;
-            assert_eq!(mode_of(&destination)?, expected, "{file_name}");
+            assert_eq!(mode_of(&destination)?, permissions, "{file_name}");
             fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
             assert_eq!(fs::read_to_string(&destination)?, "new", "{file_name}");
         }
@@ -1555,7 +1443,7 @@ mod tests {
         fs::write(&yours, "yours")?;
         let destination = temp.path().join("destination");
         fs::write(&destination, "earlier")?;
-        let file = AtomicFile::create(&root, &name("destination"), PRIVATE)?;
+        let file = AtomicFile::create(&root, &name("destination"))?;
         let temp_path = file.temp_path();
         fs::remove_file(&temp_path)?;
         symlink(&yours, &temp_path)?;
@@ -1590,14 +1478,14 @@ mod tests {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
 
-        let mut written = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let mut written = AtomicFile::create(&root, &name("x"))?;
         written.file().write_all(b"part of the data")?;
         let written_path = written.temp_path();
         let removed = written.discard(anyhow::anyhow!("copy failed"));
         assert_eq!(format!("{removed:#}"), "copy failed");
         assert!(fs::symlink_metadata(&written_path).is_err());
 
-        let replaced = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let replaced = AtomicFile::create(&root, &name("x"))?;
         let replaced_path = replaced.temp_path();
         fs::remove_file(&replaced_path)?;
         fs::write(&replaced_path, "someone else's")?;
@@ -1614,7 +1502,7 @@ mod tests {
 
         // One that is already gone needs no mention.
         fs::remove_file(&replaced_path)?;
-        let removed_already = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let removed_already = AtomicFile::create(&root, &name("x"))?;
         fs::remove_file(removed_already.temp_path())?;
         let gone = removed_already.discard(anyhow::anyhow!("copy failed"));
         assert_eq!(format!("{gone:#}"), "copy failed");
@@ -1628,7 +1516,7 @@ mod tests {
     fn test_discard_reports_a_file_it_cannot_remove() -> Result<()> {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
-        let mut file = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let mut file = AtomicFile::create(&root, &name("x"))?;
         file.file().write_all(b"part of the data")?;
         let temp_path = file.temp_path();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o500))?;
@@ -1655,12 +1543,12 @@ mod tests {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
 
-        let dropped = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let dropped = AtomicFile::create(&root, &name("x"))?;
         let removed = dropped.temp_path();
         drop(dropped);
         assert!(fs::symlink_metadata(&removed).is_err());
 
-        let swapped = AtomicFile::create(&root, &name("x"), PRIVATE)?;
+        let swapped = AtomicFile::create(&root, &name("x"))?;
         let replaced = swapped.temp_path();
         fs::remove_file(&replaced)?;
         fs::write(&replaced, "someone else's")?;
@@ -1677,7 +1565,7 @@ mod tests {
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
 
-        write_file(&root, "x", "new", 0o600)?;
+        write_file(&root, "x", "new")?;
 
         assert_eq!(fs::read_to_string(temp.path().join("x"))?, "new");
         assert_eq!(fs::read_dir(temp.path())?.count(), 1);

@@ -7,6 +7,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `device pull` writes files that only you can read and write
+  (`0600`), as `extract` does. Before, they got the usual permissions, such as
+  `0644`. Neither command keeps an earlier copy's permission bits any more: a
+  file that replaces an earlier copy gets `0600` too, even where the earlier
+  copy allowed less. To share a file, change its permissions afterwards.
+
+### Security
+
+- A file that `device pull` writes in place of an earlier copy is no longer
+  readable by others where an access control list, not its permission bits,
+  made the earlier copy private
+  ([#203](https://github.com/akiomik/idig/issues/203)).
+
 ## [0.4.1] - 2026-12-14
 
 ### Fixed

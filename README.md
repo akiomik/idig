@@ -49,6 +49,10 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --output extracted-files
 ```
 
+   Extracted files are readable and writable only by you (`0600`), whatever
+   the backup stored, and also when they replace an earlier copy. To share
+   one, change its permissions afterwards.
+
 ### Encrypted Backups
 
 If a backup is encrypted ("Encrypt local backup" in Finder), `search` and
@@ -87,6 +91,8 @@ idig device ls
    only in Unicode form (such as a composed and a decomposed `é`), cannot both
    be kept on a volume that does not tell such names apart, as macOS volumes
    by default do not. idig keeps the first and reports the second as an error.
+   Pulled files are readable and writable only by you (`0600`), as extracted
+   files are.
 
 ```bash
 idig device pull /DCIM/100APPLE --output pulled-files
