@@ -727,6 +727,13 @@ fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
 /// A drive attached while someone else was logged in is refused too.
 /// `--into-existing` can still write there.
 #[derive(Debug)]
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(
+        dead_code,
+        reason = "made only on macOS; Linux, where only tests run, reports no volume"
+    )
+)]
 struct Volume {
     /// The user who mounted it: root for the system's own volumes
     owner: u32,
