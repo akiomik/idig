@@ -1,15 +1,20 @@
 //! Extract service for copying files from iPhone backups
 
-use super::output_dir::{
-    SourceDir, WrittenFiles, create_dirs_below, discard_partial, move_into_place,
-    unused_partial_path,
-};
-use super::stored_files::{copy_stored_file, stored_file};
+use super::confined::{AtomicFile, RelPath, Root};
+use super::output_dir::{SourceDir, WrittenFiles};
+use super::stored_files::{copy_stored_file_to, stored_file};
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
-use std::path::{Component, Path, PathBuf};
+use rustix::fs::Mode;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The permission bits of an extracted file, less any that the umask
+/// removes: readable and writable only by you, as for a file decrypted from
+/// an encrypted backup, whatever the backup stored (#146)
+const EXTRACTED_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// Service for extracting files from iPhone backups
 #[non_exhaustive]
@@ -100,13 +105,12 @@ impl ExtractService {
 
         // Nothing is created or written in the backup, which the output
         // directory may hold (#159).
-        let output_dir = output_dir.as_ref();
         let backup = SourceDir::new(source.backup_dir())?;
-        backup.create_output_dir(output_dir)?;
+        let root = backup.create_output_dir(output_dir.as_ref())?;
 
         let mut written = WrittenFiles::default();
         for file in files {
-            match Self::extract_single_file(&file, source, output_dir, &backup, &mut written) {
+            match Self::extract_single_file(&file, source, &root, &backup, &mut written) {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -137,83 +141,48 @@ impl ExtractService {
     fn extract_single_file<S: BackupFileSource>(
         file: &File,
         source: &S,
-        output_dir: &Path,
+        root: &Root,
         backup: &SourceDir,
         written: &mut WrittenFiles,
     ) -> Result<bool> {
         // Skip files the backup holds no data for. A directory or symbolic
         // link never has any (a link's target is in Manifest.db), so its data
         // is not looked for, which could fail. A domain's root is such a
-        // directory, with an empty path that `destination` would refuse.
+        // directory, with an empty path that `RelPath::parse_file` would
+        // refuse.
         let flags = file.flags();
         if flags.is_directory() || flags.is_symbolic_link() || !source.has_data(file)? {
             return Ok(false);
         }
-        let dest_path = Self::destination(output_dir, file.relative_path().value())?;
+        // The path comes from the backup's Manifest.db, which a crafted
+        // backup controls. `RelativePath` already refuses a leading `/`, so
+        // that the search reports such a row (#122), and `RelPath` refuses it
+        // again, with `..`.
+        let (dirs, name) = RelPath::parse_file(file.relative_path().value())?;
 
         // The output directory may hold links that someone else placed, for
         // example when it overlaps the backup, so none are followed (#133).
         // Nor is the backup itself entered (#159).
-        if let Some(parent) = dest_path.parent() {
-            create_dirs_below(output_dir, parent, Some(backup))?;
-        }
-        if let Some(earlier) = written.written_to(&dest_path)? {
+        let dir = root.create_dirs(&dirs, |dir| backup.ensure_not(dir))?;
+        if let Some(earlier) = written.written_to(&dir, &name)? {
             anyhow::bail!(
                 "{} already holds {earlier} from this extraction; the paths are the same, \
                  or differ only in case or in Unicode form, which this volume does not \
                  distinguish",
-                dest_path.display()
+                dir.path_of(&name).display()
             );
         }
-        let partial = unused_partial_path(&dest_path)?;
-        source
-            .write_file(file, &partial)
-            .and_then(|()| move_into_place(&partial, &dest_path))
-            .map_err(|error| discard_partial(&partial, error))?;
+        let mut output = AtomicFile::create(&dir, &name, EXTRACTED_MODE)?;
+        match source.write_file(file, output.file()) {
+            Ok(()) => output.commit()?,
+            Err(error) => return Err(output.discard(error)),
+        }
         written.record(
-            &dest_path,
+            &dir,
+            &name,
             &format!("{} in {}", file.relative_path(), file.domain()),
         );
         Ok(true)
-    }
-}
-
-impl ExtractService {
-    /// Returns where to write a file with `relative_path` under `output_dir`
-    ///
-    /// The path comes from the backup's Manifest.db, which a crafted backup
-    /// controls, so it may only contain names and `.`, not `..`. A root is
-    /// rejected here too, although `RelativePath` already rejects a leading
-    /// `/`, so that the search reports such a row (#122).
-    ///
-    /// It must also end in a name. With a trailing `.` or separator, macOS
-    /// would look up the last name as a directory, through a link if it is
-    /// one, while the checks for links see it as the file. The result is
-    /// built from the names alone, without `.` or repeated separators.
-    fn destination(output_dir: &Path, relative_path: &str) -> Result<PathBuf> {
-        if relative_path
-            .rsplit('/')
-            .next()
-            .is_none_or(|last| last.is_empty() || last == ".")
-        {
-            anyhow::bail!(
-                "Refusing to extract a path that does not end in a name: {relative_path}"
-            );
-        }
-        let relative_path = Path::new(relative_path);
-        if !relative_path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-        {
-            anyhow::bail!(
-                "Refusing to extract a path that leaves the output directory: {}",
-                relative_path.display()
-            );
-        }
-        Ok(relative_path
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .fold(output_dir.to_path_buf(), |path, name| path.join(name)))
     }
 }
 
@@ -232,10 +201,10 @@ impl BackupFileSource for UnencryptedBackupFiles {
         Ok(stored_file(&self.backup_dir, file.id())?.is_some())
     }
 
-    fn write_file(&self, file: &File, destination: &Path) -> Result<()> {
+    fn write_file(&self, file: &File, destination: &mut fs::File) -> Result<()> {
         let source_path = stored_file(&self.backup_dir, file.id())?
             .context("The backup holds no data for this file")?;
-        copy_stored_file(&source_path, destination)
+        copy_stored_file_to(&source_path, destination)
     }
 }
 
@@ -498,25 +467,6 @@ mod tests {
         Ok(())
     }
 
-    /// A path must end in a name. With a trailing `.` or separator, macOS
-    /// would look up the last name as a directory, through a link if it is
-    /// one. Names and `.` along the way are fine.
-    #[test]
-    fn test_destination_requires_a_final_name() -> Result<()> {
-        let output = Path::new("/out");
-        for relative_path in ["Library/.", "Library/", "Library//", "a/./.", ".", "./", ""] {
-            assert!(
-                ExtractService::destination(output, relative_path).is_err(),
-                "{relative_path:?}"
-            );
-        }
-        assert_eq!(
-            ExtractService::destination(output, "./Library//Preferences/./x.plist")?,
-            PathBuf::from("/out/Library/Preferences/x.plist")
-        );
-        Ok(())
-    }
-
     /// Replacing an earlier extraction that its owner made private keeps it
     /// private
     #[cfg(unix)]
@@ -563,11 +513,11 @@ mod tests {
         Ok(())
     }
 
-    /// A source that records whether anything was at the path it was given,
-    /// then writes there
+    /// A source that records how long the file it was given was, then writes
+    /// to it
     struct RecordingSource {
         backup: TempDir,
-        found: RefCell<Vec<bool>>,
+        found: RefCell<Vec<u64>>,
     }
 
     impl BackupFileSource for RecordingSource {
@@ -579,19 +529,18 @@ mod tests {
             Ok(true)
         }
 
-        fn write_file(&self, _file: &File, destination: &Path) -> Result<()> {
-            self.found
-                .borrow_mut()
-                .push(fs::symlink_metadata(destination).is_ok());
-            fs::write(destination, "from the backup")?;
+        fn write_file(&self, _file: &File, destination: &mut fs::File) -> Result<()> {
+            use std::io::Write as _;
+            self.found.borrow_mut().push(destination.metadata()?.len());
+            destination.write_all(b"from the backup")?;
             Ok(())
         }
     }
 
-    /// Each writer is given a path with nothing at it, where it creates a
-    /// new file.
+    /// Each writer is given a new, empty file, not an earlier copy to write
+    /// into
     #[tokio::test]
-    async fn test_extract_gives_writers_an_unused_path() -> Result<()> {
+    async fn test_extract_gives_writers_a_new_file() -> Result<()> {
         let output = TempDir::new()?;
         output.child("notes.txt").write_str("earlier copy")?;
         let source = RecordingSource {
@@ -609,7 +558,7 @@ mod tests {
             .await?;
 
         assert_eq!(result.extracted_count, 2);
-        assert_eq!(*source.found.borrow(), vec![false, false]);
+        assert_eq!(*source.found.borrow(), vec![0, 0]);
         output.child("notes.txt").assert("from the backup");
         Ok(())
     }
@@ -632,9 +581,10 @@ mod tests {
             Ok(true)
         }
 
-        fn write_file(&self, _file: &File, destination: &Path) -> Result<()> {
+        fn write_file(&self, _file: &File, destination: &mut fs::File) -> Result<()> {
+            use std::io::Write as _;
             use std::os::unix::fs::PermissionsExt as _;
-            fs::write(destination, "part of the data")?;
+            destination.write_all(b"part of the data")?;
             fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o500))?;
             anyhow::bail!("decryption failed")
         }
@@ -995,6 +945,33 @@ mod tests {
         real_output
             .child("Documents/notes.txt")
             .assert("from the backup");
+        Ok(())
+    }
+
+    /// A file is extracted however long its path is, even beyond what the
+    /// system allows for a path, as nothing below the output directory is
+    /// reached by its path (#142)
+    #[tokio::test]
+    async fn test_extract_accepts_a_path_longer_than_the_system_allows() -> Result<()> {
+        use rustix::fs::{OFlags, openat};
+        use std::io::Read as _;
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        // 30 levels of 201 bytes each are longer than the 1024 bytes that
+        // macOS allows, and the 4096 bytes that Linux allows.
+        let dirs = vec!["a".repeat(200); 30].join("/");
+
+        let result = extract_to(backup.path(), &format!("{dirs}/notes.txt"), output.path()).await?;
+
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        assert_eq!(result.extracted_count, 1);
+        let dir =
+            Root::open_ambient(output.path())?.create_dirs(&RelPath::parse(&dirs)?, |_| Ok(()))?;
+        let mut contents = String::new();
+        fs::File::from(openat(&dir, "notes.txt", OFlags::RDONLY, Mode::empty())?)
+            .read_to_string(&mut contents)?;
+        assert_eq!(contents, "from the backup");
         Ok(())
     }
 

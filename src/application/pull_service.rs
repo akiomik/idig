@@ -1,13 +1,17 @@
 //! Pull service for copying files from a connected device
 
-use super::output_dir::{
-    WrittenFiles, create_dirs_below, discard_partial, move_into_place, unused_partial_path,
-};
+use super::confined::{AtomicFile, RelPath, Root};
+use super::output_dir::WrittenFiles;
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
+use rustix::fs::Mode;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+/// The permission bits of a pulled file, less any that the umask removes, as
+/// for any new file
+const PULLED_MODE: Mode = Mode::from_raw_mode(0o666);
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -34,7 +38,7 @@ impl PullService {
     /// Returns an error if:
     /// - `remote_path` contains a `..` component
     /// - `remote_path` does not exist on the device
-    /// - The output directory cannot be created
+    /// - The output directory cannot be created or opened
     #[allow(
         clippy::future_not_send,
         reason = "DeviceFileSystem trait doesn't guarantee Send futures"
@@ -59,6 +63,7 @@ impl PullService {
                 output_dir.display()
             )
         })?;
+        let output = Root::open_ambient(output_dir)?;
 
         let mut result = PullResult::default();
         let mut written = WrittenFiles::default();
@@ -67,7 +72,7 @@ impl PullService {
         while let Some((path, kind)) = pending.pop() {
             match kind {
                 DeviceEntryKind::File => {
-                    match Self::pull_file(file_system, &path, output_dir, &mut written).await {
+                    match Self::pull_file(file_system, &path, &output, &mut written).await {
                         Ok(bytes) => {
                             result.pulled_count = result.pulled_count.saturating_add(1);
                             result.total_bytes = result.total_bytes.saturating_add(bytes);
@@ -76,7 +81,7 @@ impl PullService {
                     }
                 }
                 DeviceEntryKind::Directory => {
-                    match Self::expand_directory(file_system, &path, output_dir).await {
+                    match Self::expand_directory(file_system, &path, &output).await {
                         Ok((children, errors)) => {
                             // Reverse so that entries are processed in listing order.
                             pending.extend(children.into_iter().rev());
@@ -103,32 +108,32 @@ impl PullService {
     async fn pull_file<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
-        output_dir: &Path,
+        root: &Root,
         written: &mut WrittenFiles,
     ) -> Result<u64> {
-        let destination = local_path(output_dir, path);
-        if let Some(parent) = destination.parent() {
-            create_dirs_below(output_dir, parent, None)?;
-        }
-        if let Some(earlier) = written.written_to(&destination)? {
+        let (dirs, name) = RelPath::parse_file(local_path(path))?;
+        // The output directory may hold links that someone else placed, so
+        // none are followed.
+        let dir = root.create_dirs(&dirs, |_| Ok(()))?;
+        if let Some(earlier) = written.written_to(&dir, &name)? {
             anyhow::bail!(
                 "{} already holds {earlier} from this pull; the names differ only in case \
                  or in Unicode form, which this volume does not distinguish",
-                destination.display()
+                dir.path_of(&name).display()
             );
         }
 
-        let partial = unused_partial_path(&destination)?;
-        let copied = match file_system.copy_file(path, &partial).await {
-            // Recorded under its final name: some file systems, such as SMB
-            // shares without file IDs, derive the inode from the name.
-            Ok(bytes) => move_into_place(&partial, &destination).map(|()| {
-                written.record(&destination, path);
-                bytes
-            }),
-            Err(error) => Err(error),
-        };
-        copied.map_err(|error| discard_partial(&partial, error))
+        let mut output = AtomicFile::create(&dir, &name, PULLED_MODE)?;
+        match file_system.copy_file(path, output.file()).await {
+            Ok(bytes) => {
+                output.commit()?;
+                // Recorded under its final name: some file systems, such as
+                // SMB shares without file IDs, derive the inode from the name.
+                written.record(&dir, &name, path);
+                Ok(bytes)
+            }
+            Err(error) => Err(output.discard(error)),
+        }
     }
 
     /// Lists the directory at `path`, creates its local counterpart, and
@@ -137,13 +142,13 @@ impl PullService {
     async fn expand_directory<F: DeviceFileSystem>(
         file_system: &mut F,
         path: &str,
-        output_dir: &Path,
+        root: &Root,
     ) -> Result<(Vec<(String, DeviceEntryKind)>, Vec<PullError>)> {
         // List first, so a directory the device refuses to list leaves nothing behind.
         let mut names = file_system.list_dir(path).await?;
         names.sort();
 
-        create_dirs_below(output_dir, &local_path(output_dir, path), None)?;
+        root.create_dirs(&RelPath::parse(local_path(path))?, |_| Ok(()))?;
 
         let mut children = Vec::with_capacity(names.len());
         let mut errors = Vec::new();
@@ -257,14 +262,9 @@ fn has_control_character(name: &str) -> bool {
     name.chars().any(char::is_control)
 }
 
-/// Maps a normalized device path to its location under `output_dir`
-fn local_path(output_dir: &Path, remote_path: &str) -> PathBuf {
-    remote_path
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .fold(output_dir.to_path_buf(), |path, component| {
-            path.join(component)
-        })
+/// Maps a normalized device path to its path below the output directory
+fn local_path(remote_path: &str) -> &str {
+    remote_path.strip_prefix('/').unwrap_or(remote_path)
 }
 
 #[cfg(test)]
@@ -394,7 +394,8 @@ mod tests {
             Ok(names)
         }
 
-        async fn copy_file(&mut self, path: &str, destination: &Path) -> Result<u64> {
+        async fn copy_file(&mut self, path: &str, destination: &mut fs::File) -> Result<u64> {
+            use std::io::Write as _;
             self.used.push(path.to_owned());
             if self.failing_reads.contains(path) {
                 return Err(anyhow::anyhow!("Permission denied"));
@@ -403,10 +404,10 @@ mod tests {
                 return Err(anyhow::anyhow!("Not a file: {path}"));
             };
             if self.interrupted_reads.contains(path) {
-                fs::write(destination, content.get(..1).unwrap_or_default())?;
+                destination.write_all(content.get(..1).unwrap_or_default())?;
                 return Err(anyhow::anyhow!("Connection lost"));
             }
-            fs::write(destination, content)?;
+            destination.write_all(content)?;
             Ok(u64::try_from(content.len())?)
         }
     }
@@ -885,12 +886,8 @@ mod tests {
 
     #[test]
     fn test_local_path() {
-        let output = Path::new("/tmp/out");
-        assert_eq!(local_path(output, "/"), PathBuf::from("/tmp/out"));
-        assert_eq!(
-            local_path(output, "/DCIM/100APPLE/a.jpg"),
-            PathBuf::from("/tmp/out/DCIM/100APPLE/a.jpg")
-        );
+        assert_eq!(local_path("/"), "");
+        assert_eq!(local_path("/DCIM/100APPLE/a.jpg"), "DCIM/100APPLE/a.jpg");
     }
 
     #[cfg(unix)]

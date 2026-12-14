@@ -1,5 +1,6 @@
 //! Application layer containing business logic and services
 
+pub(crate) mod confined;
 pub mod device_list_service;
 pub mod display_service;
 pub mod extract_service;
@@ -8,6 +9,8 @@ pub(crate) mod output_dir;
 pub mod pull_service;
 pub mod search_service;
 pub(crate) mod stored_files;
+#[cfg(test)]
+mod test_acl;
 
 pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;
