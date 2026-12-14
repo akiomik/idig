@@ -608,7 +608,7 @@ mod tests {
 
         assert_eq!(result.extracted_count, 1);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        let extracted = output.join("Library/Notes/notes.txt");
+        let extracted = output.join("HomeDomain/Library/Notes/notes.txt");
         assert_eq!(read(&extracted)?, contents.to_vec());
         // Decrypted data is for the current user only, like the decrypted
         // Manifest.db.
