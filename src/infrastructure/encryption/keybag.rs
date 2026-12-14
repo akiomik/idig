@@ -462,9 +462,10 @@ pub(super) mod tests {
         Ok(bytes)
     }
 
-    /// Unlocking a fixed keybag gives the class key that the password
-    /// wraps, and not the one that only the device's key wraps, and a fixed
-    /// class-prefixed key unwraps with it (#195)
+    /// Unlocking a fixed keybag gives the class key marked as wrapped with
+    /// the password, and not the one marked as wrapped with the device's key
+    /// only, though both are wrapped the same, and a fixed class-prefixed
+    /// key unwraps with it (#195)
     ///
     /// The other tests build their keybags with `entry` and `password_key`,
     /// which mirror the parser and `unlock`.
