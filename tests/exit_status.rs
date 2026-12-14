@@ -9,9 +9,11 @@
 use anyhow::Result;
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
+use plist::{Dictionary, Uid, Value};
 use rustix::fs::{OFlags, fcntl_setfl};
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
 use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
+use std::fmt::Write as _;
 use std::fs::read_to_string;
 use std::io::{self, ErrorKind, PipeWriter, Write as _};
 use std::path::Path;
@@ -58,6 +60,9 @@ fn test_error_exits_with_1_when_stderr_is_closed() -> io::Result<()> {
 /// The file ID of `notes.txt` in `HomeDomain`
 const NOTES_ID: &str = "da4b9237bacccdf19c0760cab7aec4a8359010b0";
 
+/// The file ID of the directory `Library` in `HomeDomain`
+const LIBRARY_ID: &str = "1111111111111111111111111111111111111111";
+
 /// Creates an unencrypted backup in `dir` whose Manifest.db lists `rows`, as
 /// SQL values of `(fileID, domain, relativePath, flags, file)`
 async fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
@@ -75,6 +80,50 @@ async fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
     .await?;
     db.close().await?;
     Ok(())
+}
+
+/// Returns, as an SQL blob, a `file` column that records `size` as the
+/// file's length, laid out as in a real backup: a keyed archive whose root
+/// object is an `MBFile`
+fn file_column(size: u64) -> Result<String> {
+    let mut root = Dictionary::new();
+    root.insert("Size".to_owned(), Value::Integer(size.into()));
+    root.insert("Mode".to_owned(), Value::Integer(0o100_644.into()));
+    root.insert("$class".to_owned(), Value::Uid(Uid::new(2)));
+    let mut class = Dictionary::new();
+    class.insert("$classname".to_owned(), Value::String("MBFile".to_owned()));
+    class.insert(
+        "$classes".to_owned(),
+        Value::Array(vec![
+            Value::String("MBFile".to_owned()),
+            Value::String("NSObject".to_owned()),
+        ]),
+    );
+    let mut top = Dictionary::new();
+    top.insert("root".to_owned(), Value::Uid(Uid::new(1)));
+    let mut archive = Dictionary::new();
+    archive.insert(
+        "$archiver".to_owned(),
+        Value::String("NSKeyedArchiver".to_owned()),
+    );
+    archive.insert("$version".to_owned(), Value::Integer(100_000.into()));
+    archive.insert("$top".to_owned(), Value::Dictionary(top));
+    archive.insert(
+        "$objects".to_owned(),
+        Value::Array(vec![
+            Value::String("$null".to_owned()),
+            Value::Dictionary(root),
+            Value::Dictionary(class),
+        ]),
+    );
+    let mut bytes = Vec::new();
+    plist::to_writer_binary(&mut bytes, &Value::Dictionary(archive))?;
+    let mut blob = String::from("x'");
+    for byte in bytes {
+        write!(blob, "{byte:02x}")?;
+    }
+    blob.push('\'');
+    Ok(blob)
 }
 
 /// Creates an unencrypted backup in `dir` whose Manifest.db lists one file,
@@ -166,12 +215,20 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
     Ok(())
 }
 
-/// Files that the backup holds no data for, such as directories, are skipped
-/// and do not fail the extraction (#151)
+/// Files that the backup rightly holds no data for, a directory and an empty
+/// file, are skipped and do not fail the extraction (#151)
 #[tokio::test]
 async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
     let backup = TempDir::new()?;
-    create_backup(backup.path()).await?;
+    create_backup_listing(
+        backup.path(),
+        &format!(
+            "('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, {}), \
+             ('{LIBRARY_ID}', 'HomeDomain', 'Library', 2, x'')",
+            file_column(0)?
+        ),
+    )
+    .await?;
     let temp = TempDir::new()?;
 
     let result = extract_home_domain(backup.path(), &temp.path().join("out"), &[])?;
@@ -179,9 +236,37 @@ async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(0), "{stdout}{stderr}");
-    assert_eq!(count(&stdout, "Skipped"), Some("1"), "{stdout}");
+    assert_eq!(count(&stdout, "Skipped"), Some("2"), "{stdout}");
     assert_eq!(count(&stdout, "Errors"), Some("0"), "{stdout}");
     assert_eq!(stderr, "");
+    Ok(())
+}
+
+/// A file that the backup holds no data for, although its metadata records
+/// a size, is an error, so that a script can tell that the backup, and so
+/// the extraction, is incomplete (#178)
+#[tokio::test]
+async fn test_extract_exits_with_1_when_data_is_missing() -> Result<()> {
+    let backup = TempDir::new()?;
+    create_backup_listing(
+        backup.path(),
+        &format!(
+            "('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, {})",
+            file_column(5)?
+        ),
+    )
+    .await?;
+    let temp = TempDir::new()?;
+
+    let result = extract_home_domain(backup.path(), &temp.path().join("out"), &[])?;
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(count(&stdout, "Skipped"), Some("0"), "{stdout}");
+    assert_eq!(count(&stdout, "Errors"), Some("1"), "{stdout}");
+    assert!(stdout.contains("notes.txt"), "{stdout}");
+    assert!(stdout.contains("5 bytes"), "{stdout}");
     Ok(())
 }
 

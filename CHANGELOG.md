@@ -39,6 +39,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Intel, and on macOS 11 and later on Apple silicon
   ([#217](https://github.com/akiomik/idig/pull/217)).
 
+### Fixed
+
+- `extract` reports a file that the backup holds no data for as an error,
+  unless the backup records the file as empty. Before, such a file was
+  skipped like an empty file, so an extraction of a backup that lost the
+  data, or was crafted, exited with 0 as if complete. A file whose recorded
+  length cannot be read is reported too
+  ([#178](https://github.com/akiomik/idig/issues/178),
+  [#222](https://github.com/akiomik/idig/pull/222)).
+
 ### Security
 
 - `list`, `search` and `extract` open a backup's directory once, and read its

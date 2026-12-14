@@ -104,7 +104,8 @@ impl ExtractService {
 
         let mut written = WrittenFiles::default();
         for file in files {
-            match Self::extract_single_file(&file, source, &root, &backup, &mut written) {
+            match Self::extract_single_file(&file, repository, source, &root, &backup, &mut written)
+            {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -135,9 +136,13 @@ impl ExtractService {
     /// apart names that differ only in case or in Unicode form, such names
     /// lead to the same file.
     ///
+    /// A file that the backup holds no data for is skipped if it is empty,
+    /// and an error otherwise (#178).
+    ///
     /// Returns Ok(true) if extracted, Ok(false) if skipped, Err if failed
-    fn extract_single_file<S: BackupFileSource>(
+    fn extract_single_file<R: FileRepository, S: BackupFileSource>(
         file: &File,
+        repository: &R,
         source: &S,
         root: &Root,
         backup: &SourceDir,
@@ -153,6 +158,7 @@ impl ExtractService {
             return Ok(false);
         }
         let Some(data) = source.open_data(file)? else {
+            ensure_empty(repository, file)?;
             return Ok(false);
         };
         // The path and the domain come from the backup's Manifest.db, which
@@ -188,6 +194,33 @@ impl ExtractService {
             &format!("{} in {}", file.relative_path(), file.domain()),
         );
         Ok(true)
+    }
+}
+
+/// Checks that `file`, which the backup holds no data for, is empty, as the
+/// backup's metadata records it
+///
+/// A backup holds no data for an empty file. One that records a length
+/// above 0 lost the data, or was crafted, so the file is reported rather
+/// than skipped, and the extraction is known to be incomplete (#178). So is
+/// a file whose length cannot be read: both kinds of backup record it.
+///
+/// # Errors
+///
+/// Returns an error if the metadata records a length above 0, records none,
+/// or cannot be read
+fn ensure_empty<R: FileRepository>(repository: &R, file: &File) -> Result<()> {
+    let size = repository
+        .recorded_size(file)
+        .context("The backup holds no data for this file, and its length cannot be read")?;
+    match size {
+        Some(0) => Ok(()),
+        Some(size) => anyhow::bail!(
+            "The backup holds no data for this file, although it records the file as {size} bytes"
+        ),
+        None => {
+            anyhow::bail!("The backup holds no data for this file, and records no length for it")
+        }
     }
 }
 
@@ -274,10 +307,19 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
+    /// What `MockFileRepository` answers for the length of every file
+    #[derive(Debug, Clone, Copy)]
+    enum RecordedSize {
+        Length(u64),
+        NoLength,
+        Unreadable,
+    }
+
     // Mock repository for testing
     struct MockFileRepository {
         listing: FileListing,
         should_fail: bool,
+        size: RecordedSize,
     }
 
     impl MockFileRepository {
@@ -289,6 +331,7 @@ mod tests {
             Self {
                 listing: FileListing::new(files, failures),
                 should_fail: false,
+                size: RecordedSize::Length(0),
             }
         }
 
@@ -296,7 +339,14 @@ mod tests {
             Self {
                 listing: FileListing::new(vec![], vec![]),
                 should_fail: true,
+                size: RecordedSize::Length(0),
             }
+        }
+
+        /// Answers `size` for the length of every file
+        const fn with_size(mut self, size: RecordedSize) -> Self {
+            self.size = size;
+            self
         }
     }
 
@@ -310,6 +360,14 @@ mod tests {
                 return Err(anyhow::anyhow!("Mock repository failure"));
             }
             Ok(self.listing.clone())
+        }
+
+        fn recorded_size(&self, _file: &File) -> Result<Option<u64>> {
+            match self.size {
+                RecordedSize::Length(length) => Ok(Some(length)),
+                RecordedSize::NoLength => Ok(None),
+                RecordedSize::Unreadable => anyhow::bail!("Mock metadata that cannot be read"),
+            }
         }
     }
 
@@ -1245,11 +1303,12 @@ mod tests {
         Ok(())
     }
 
+    /// An empty file, which a backup holds no data for, is skipped
     #[tokio::test]
     async fn test_extract_service_file_not_found_skipped() -> Result<()> {
         let service = ExtractService::new();
         let test_file = create_test_file()?;
-        let repo = MockFileRepository::new(vec![test_file]);
+        let repo = MockFileRepository::new(vec![test_file]).with_size(RecordedSize::Length(0));
         let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
 
         let temp_backup = TempDir::new()?;
@@ -1269,6 +1328,49 @@ mod tests {
         assert_eq!(result.extracted_count, 0);
         assert_eq!(result.skipped_count, 1);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
+        Ok(())
+    }
+
+    /// A file that the backup holds no data for is reported, not skipped,
+    /// unless the backup records it as empty (#178)
+    #[tokio::test]
+    async fn test_extract_service_reports_missing_data() -> Result<()> {
+        let cases = [
+            (
+                RecordedSize::Length(5),
+                "The backup holds no data for this file, although it records the file as 5 bytes",
+            ),
+            (
+                RecordedSize::NoLength,
+                "The backup holds no data for this file, and records no length for it",
+            ),
+            (
+                RecordedSize::Unreadable,
+                "The backup holds no data for this file, and its length cannot be read: \
+                 Mock metadata that cannot be read",
+            ),
+        ];
+        for (size, message) in cases {
+            let test_file = create_test_file()?;
+            let repo = MockFileRepository::new(vec![test_file]).with_size(size);
+            let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
+            let temp_backup = TempDir::new()?;
+            let temp_output = TempDir::new()?;
+
+            let result = ExtractService::new()
+                .extract(
+                    &repo,
+                    &BackupDir::open(temp_backup.path())?,
+                    Output::Existing(temp_output.path()),
+                    params,
+                )
+                .await?;
+
+            assert_eq!(result.extracted_count, 0, "{size:?}");
+            assert_eq!(result.skipped_count, 0, "{size:?}");
+            let messages: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+            assert_eq!(messages, vec![message], "{size:?}");
+        }
         Ok(())
     }
 
