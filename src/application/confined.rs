@@ -161,15 +161,15 @@ impl FileIdentity {
 }
 
 /// The device number in `stat`, which macOS gives as a signed number
-#[cfg(target_os = "macos")]
+///
+/// One function for every system, so that cargo-mutants, which CI runs on
+/// macOS, mutates the code that is built there.
 const fn device_number(stat: &Stat) -> u64 {
-    stat.st_dev.cast_unsigned() as u64
-}
-
-/// The device number in `stat`
-#[cfg(not(target_os = "macos"))]
-const fn device_number(stat: &Stat) -> u64 {
-    stat.st_dev
+    #[cfg(target_os = "macos")]
+    let device = stat.st_dev.cast_unsigned() as u64;
+    #[cfg(not(target_os = "macos"))]
+    let device = stat.st_dev;
+    device
 }
 
 /// The identity of the directory open as `dir`, or `None` if its attributes
