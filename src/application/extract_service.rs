@@ -92,14 +92,14 @@ impl ExtractService {
             skipped_count: 0,
             errors,
         };
+        // Nothing is created or written in the backup, which the output
+        // directory may hold (#159). The output directory is created, or one
+        // that exists refused, also when no file matches.
+        let backup = SourceDir::new(source.backup_dir())?;
+        let root = backup.create_output_dir(output)?;
         if files.is_empty() {
             return Ok(result);
         }
-
-        // Nothing is created or written in the backup, which the output
-        // directory may hold (#159).
-        let backup = SourceDir::new(source.backup_dir())?;
-        let root = backup.create_output_dir(output)?;
 
         let mut written = WrittenFiles::default();
         for file in files {
@@ -559,6 +559,36 @@ mod tests {
             ))
         );
         output.child("notes.txt").assert("earlier");
+        Ok(())
+    }
+
+    /// The output directory is created, and one that exists is refused,
+    /// also when no file matches
+    #[tokio::test]
+    async fn test_extract_into_a_new_output_directory_when_nothing_matches() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let repo = MockFileRepository::new(vec![]);
+        let params = || SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+
+        let result = ExtractService::new()
+            .extract(&repo, backup.path(), Output::New(output.path()), params())
+            .await?;
+        assert_eq!(result.extracted_count, 0);
+        output.assert(path::is_dir());
+
+        let again = ExtractService::new()
+            .extract(&repo, backup.path(), Output::New(output.path()), params())
+            .await;
+        assert_eq!(
+            again.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                output.path().display()
+            ))
+        );
         Ok(())
     }
 

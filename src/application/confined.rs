@@ -28,6 +28,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
+use rustix::process::geteuid;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
@@ -88,8 +89,8 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
 ///
 /// Only the bits are set here. A new file also gets the access control
 /// entries that its directory passes on to new files, which can still let
-/// others read it. An output directory that passes on none is planned in
-/// #200.
+/// others read it. A new output directory, the default, passes on none
+/// (#200, #203). One written into with `--into-existing` passes on its own.
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// The permission bits of a new output directory, less those the umask
@@ -329,8 +330,12 @@ impl Root {
     /// only its permission bits decide who else can reach in (#203).
     /// Until they are removed, those entries may let others in for an
     /// instant. Anything they put in it then is refused, as the directory
-    /// must still be empty afterwards. Known gap: entries that let others
-    /// change its permissions or owner could be used in that instant too
+    /// must still be empty afterwards. So is a directory that is not yours,
+    /// which someone who can write to the directory above put in its place
+    /// before it was opened. Known gap: the directory could still end up
+    /// with permission bits that let others in. Entries that let others
+    /// change its permissions or owner could be used in that instant, and
+    /// an empty directory of yours with such bits could be put in its place
     /// (#209).
     ///
     /// The part of `path` that exists is opened as with
@@ -393,6 +398,7 @@ impl Root {
             }
         }
         let output = current.open_new_dir(name)?;
+        output.ensure_yours()?;
         clear_access_control_list(output.fd.as_fd()).with_context(|| {
             format!(
                 "Failed to remove the access control entries that {} inherited, which is left \
@@ -431,8 +437,30 @@ impl Root {
         Ok(Self { fd, path })
     }
 
+    /// Fails if this directory, which this run has just created, is not
+    /// yours, so that someone else put theirs in its place
+    fn ensure_yours(&self) -> Result<()> {
+        let owner = fstat(&self.fd)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", self.path.display()))?
+            .st_uid;
+        if owner == geteuid().as_raw() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "Someone else put a directory of theirs at {} in place of the new output \
+                 directory; it is left there",
+                self.path.display()
+            ))
+        }
+    }
+
     /// Fails if anything is in this directory, which this run has just
     /// created, so that someone else put it there
+    ///
+    /// It is listed through a descriptor opened for reading it now. The one
+    /// this run holds may be open only for searching it, where an inherited
+    /// entry denied listing it when it was opened (`open_dir`).
     fn ensure_empty(&self) -> Result<()> {
         let context = || {
             format!(
@@ -440,7 +468,8 @@ impl Root {
                 self.path.display()
             )
         };
-        let entries = Dir::read_from(&self.fd)
+        let entries = openat(&self.fd, ".", READ_DIR_FLAGS, Mode::empty())
+            .and_then(Dir::new)
             .map_err(io::Error::from)
             .with_context(context)?;
         for entry in entries {
@@ -1351,6 +1380,27 @@ mod tests {
         Ok(())
     }
 
+    /// A new output directory that is not yours is refused: someone else
+    /// put theirs in its place
+    #[test]
+    fn test_ensure_yours_refuses_a_directory_of_someone_else() -> Result<()> {
+        let temp = TempDir::new()?;
+        Root::open_ambient(temp.path())?.ensure_yours()?;
+        // The root directory is the system's, unless the tests run as root
+        if geteuid().is_root() {
+            return Ok(());
+        }
+        assert_eq!(
+            message(Root::open_ambient(Path::new("/"))?.ensure_yours()),
+            Some(
+                "Someone else put a directory of theirs at / in place of the new output \
+                 directory; it is left there"
+                    .to_owned()
+            )
+        );
+        Ok(())
+    }
+
     /// A new output directory that is not empty once its inherited access
     /// control entries are removed is refused: someone else put something
     /// in it
@@ -1418,6 +1468,58 @@ mod tests {
         assert_eq!(entries(&output)?, 0);
         assert_eq!(entries(&output.join("sub"))?, 0);
         assert_eq!(entries(&output.join("sub/file"))?, 0);
+        Ok(())
+    }
+
+    /// An inherited entry that denies listing the new output directory,
+    /// even to you, is removed before the directory is checked to be empty,
+    /// which needs listing it
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_where_listing_it_is_denied() -> Result<()> {
+        use std::process::Command;
+        let temp = TempDir::new()?;
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared)?;
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny list,directory_inherit,only_inherit"])
+            .arg(&shared)
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        fs::create_dir(shared.join("plain"))?;
+        anyhow::ensure!(
+            fs::read_dir(shared.join("plain")).is_err(),
+            "listing is not denied"
+        );
+        fs::remove_dir(shared.join("plain"))?;
+
+        let output = shared.join("out");
+        let root = Root::create_new_ambient(&output, |_| Ok(()))?;
+        write_file(&root, "file", "new")?;
+
+        assert_eq!(
+            fs::read_dir(&output)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?,
+            ["file"]
+        );
+        Ok(())
+    }
+
+    /// Other errors from removing access control entries are reported, such
+    /// as for a directory on the system volume, which is read-only and not
+    /// yours, so nothing is changed there
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_clear_access_control_list_reports_other_errors() -> Result<()> {
+        let system = File::open("/System")?;
+        let error = clear_access_control_list(system.as_fd()).err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| !has_no_access_control_lists(error)),
+            "{error:?}"
+        );
         Ok(())
     }
 
