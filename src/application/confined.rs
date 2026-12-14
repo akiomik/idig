@@ -227,6 +227,10 @@ impl Root {
     /// Opens the directory at `path`, following links on the way, as it is
     /// your choice
     ///
+    /// Known gap: someone who can write to a directory on the way can put a
+    /// link there before it is opened, and so choose where the output goes
+    /// (#200).
+    ///
     /// # Errors
     /// Returns an error if `path` is not a directory or cannot be opened
     pub fn open_ambient(path: &Path) -> Result<Self> {

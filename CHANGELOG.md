@@ -30,9 +30,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   replace and remove files through it by name. Before, they checked a path and
   then used the path again, so someone who can write to the output directory
   could swap in a link in between to redirect a write outside it. A temporary
-  file that something else has replaced is neither moved into place nor
-  removed, but reported. `extract` also checks the output directory that it
-  opens, not only the path to it, against the backup it reads
+  file that something else has replaced by the time idig checks it is neither
+  moved into place nor removed, but reported; the move and the removal are
+  still by name, so a swap in the moment after the check goes unnoticed.
+  `extract` also checks the output directory that it opens, not only the path
+  to it, against the backup it reads. The output directory itself is still
+  reached by its path, following links, which
+  [#200](https://github.com/akiomik/idig/issues/200) tracks
   ([#199](https://github.com/akiomik/idig/pull/199)).
 
 ## [0.4.0] - 2026-12-14

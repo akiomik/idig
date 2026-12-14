@@ -230,7 +230,8 @@ impl SourceDir {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the output directory is your choice, so links on the way to it are \
-                          followed; each directory is checked as it is created"
+                          followed; each directory is checked as it is created, but by \
+                          path (#200)"
             )]
             let created = fs::create_dir(&current);
             match created {

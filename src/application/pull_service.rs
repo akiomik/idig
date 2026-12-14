@@ -11,6 +11,9 @@ use std::path::Path;
 
 /// The permission bits of a pulled file, less any that the umask removes, as
 /// for any new file
+///
+/// A file that replaces a private copy is narrowed to its permissions only
+/// once it is complete, so others may read it while it is written (#201).
 const PULLED_MODE: Mode = Mode::from_raw_mode(0o666);
 
 /// Service for copying files and directories from a device to the host
@@ -60,7 +63,7 @@ impl PullService {
         #[expect(
             clippy::disallowed_methods,
             reason = "the output directory is your choice, so links on the way to it are \
-                      followed; below it, `Root` follows none"
+                      followed, which #200 is to narrow; below it, `Root` follows none"
         )]
         let created = fs::create_dir_all(output_dir);
         created.with_context(|| {
