@@ -102,11 +102,27 @@ const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
 
 /// One name in a directory: not empty, `.` or `..`, and without `/` or NUL
 ///
-/// Only [`RelPath`] and [`AtomicFile`] make one.
+/// Only [`Name::parse`], [`RelPath`] and [`AtomicFile`] make one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name(String);
 
 impl Name {
+    /// Returns `text` as one name in a directory
+    ///
+    /// # Errors
+    /// Returns an error if `text` is empty, `.` or `..`, or holds `/` or NUL
+    pub fn parse(text: &str) -> Result<Self> {
+        anyhow::ensure!(
+            !matches!(text, "" | "." | ".."),
+            "Refusing \"{text}\" as a name in a directory"
+        );
+        anyhow::ensure!(
+            !text.contains(['/', '\0']),
+            "Refusing a name with / or a NUL character: {text}"
+        );
+        Ok(Self(text.to_owned()))
+    }
+
     /// The name as text
     pub fn as_str(&self) -> &str {
         &self.0
@@ -144,6 +160,13 @@ impl RelPath {
             .map(|part| Name(part.to_owned()))
             .collect();
         Ok(Self { names })
+    }
+
+    /// This path, below the directory `name` instead
+    #[must_use]
+    pub fn below(mut self, name: Name) -> Self {
+        self.names.insert(0, name);
+        self
     }
 
     /// Returns `path`, the path of a file below a directory, as the path of
@@ -1080,6 +1103,58 @@ mod tests {
         let (top, top_name) = RelPath::parse_file("x")?;
         assert_eq!(top, RelPath::default());
         assert_eq!(top_name, name("x"));
+        Ok(())
+    }
+
+    /// A name such as a domain's is taken as it is, with spaces, dots or
+    /// backslashes, but only if it is one name in a directory (#152)
+    #[test]
+    fn test_name_parse_takes_one_name_only() -> Result<()> {
+        for text in [
+            "HomeDomain",
+            "AppDomain-com.example",
+            "with space",
+            " ",
+            "...",
+            ".hidden",
+            "a\\b",
+            "\u{e9}",
+        ] {
+            assert_eq!(Name::parse(text)?, name(text), "{text:?}");
+        }
+        for text in ["", ".", ".."] {
+            assert_eq!(
+                message(Name::parse(text)),
+                Some(format!("Refusing \"{text}\" as a name in a directory")),
+                "{text:?}"
+            );
+        }
+        for text in ["a/b", "/", "/a", "a/", "../a", "a\0b", "\0"] {
+            assert_eq!(
+                message(Name::parse(text)),
+                Some(format!("Refusing a name with / or a NUL character: {text}")),
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `below` puts a path below a directory, as the first of its names, and
+    /// keeps the rest in order (#152)
+    #[test]
+    fn test_rel_path_below_a_name() -> Result<()> {
+        assert_eq!(
+            RelPath::parse("Library/Preferences")?.below(name("HomeDomain")),
+            RelPath::parse("HomeDomain/Library/Preferences")?
+        );
+        assert_eq!(
+            RelPath::default().below(name("HomeDomain")),
+            RelPath::parse("HomeDomain")?
+        );
+        assert_eq!(
+            RelPath::parse("b")?.below(name("a")).below(name("top")),
+            RelPath::parse("top/a/b")?
+        );
         Ok(())
     }
 

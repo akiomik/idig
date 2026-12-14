@@ -1,6 +1,6 @@
 //! Extract service for copying files from iPhone backups
 
-use super::confined::{AtomicFile, RelPath, Root};
+use super::confined::{AtomicFile, Name, RelPath, Root};
 use super::output_dir::{Output, SourceDir, WrittenFiles};
 use super::stored_files::{copy_stored_file_to, stored_file};
 use crate::SearchParams;
@@ -122,13 +122,17 @@ impl ExtractService {
         Ok(result)
     }
 
-    /// Extracts a single file
+    /// Extracts a single file to `<output>/<domain>/<path>`
+    ///
+    /// Each domain's files are in a directory named after the domain, so the
+    /// same path in two domains is two files (#152). Before 0.5.0, files
+    /// were written at their path alone, and an app's file could take the
+    /// place of a system file with the same path.
     ///
     /// A destination that already holds another file from this run is an
     /// error, and keeps that file (#138). On a volume that does not tell
     /// apart names that differ only in case or in Unicode form, such names
-    /// lead to the same file. So does the same path in two domains, since
-    /// files are written at their path within their domain.
+    /// lead to the same file.
     ///
     /// Returns Ok(true) if extracted, Ok(false) if skipped, Err if failed
     fn extract_single_file<S: BackupFileSource>(
@@ -147,11 +151,15 @@ impl ExtractService {
         if flags.is_directory() || flags.is_symbolic_link() || !source.has_data(file)? {
             return Ok(false);
         }
-        // The path comes from the backup's Manifest.db, which a crafted
-        // backup controls. `RelativePath` already refuses a leading `/`, so
-        // that the search reports such a row (#122), and `RelPath` refuses it
-        // again, with `..`.
+        // The path and the domain come from the backup's Manifest.db, which
+        // a crafted backup controls. `RelativePath` already refuses a leading
+        // `/`, so that the search reports such a row (#122), and `RelPath`
+        // refuses it again, with `..`. The domain must be one name, not `..`
+        // or a path.
+        let domain = Name::parse(file.domain().value())
+            .context("The domain cannot be the name of a directory")?;
         let (dirs, name) = RelPath::parse_file(file.relative_path().value())?;
+        let dirs = dirs.below(domain);
 
         // The output directory may hold links that someone else placed, for
         // example when it overlaps the backup, so none are followed (#133).
@@ -384,7 +392,9 @@ mod tests {
             .await?;
 
         assert_eq!(with_files.extracted_count, 1);
-        output.child("notes.txt").assert("from the backup");
+        output
+            .child("HomeDomain/notes.txt")
+            .assert("from the backup");
         for result in [&with_files, &without_files] {
             let errors: Vec<(&str, &str, &str)> = result
                 .errors
@@ -438,6 +448,8 @@ mod tests {
         Ok(())
     }
 
+    /// A path with `..` is refused, whether it would leave its domain's
+    /// directory or the output directory, and nothing is written (#152)
     #[tokio::test]
     async fn test_extract_refuses_paths_that_leave_the_output() -> Result<()> {
         let id = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
@@ -451,7 +463,13 @@ mod tests {
         output.create_dir_all()?;
         let service = ExtractService::new();
 
-        for relative_path in ["../escaped.txt", "Library/../../escaped.txt", ".."] {
+        for relative_path in [
+            "../escaped.txt",
+            "../../escaped.txt",
+            "Library/../../escaped.txt",
+            "Library/../../../escaped.txt",
+            "..",
+        ] {
             let repo = MockFileRepository::new(vec![create_test_file_with_params(
                 id,
                 "HomeDomain",
@@ -471,6 +489,49 @@ mod tests {
             assert_eq!(result.extracted_count, 0, "{relative_path}");
             assert_eq!(result.errors.len(), 1, "{relative_path}");
             assert!(!temp.child("escaped.txt").exists(), "{relative_path}");
+            assert_eq!(fs::read_dir(output.path())?.count(), 0, "{relative_path}");
+        }
+        Ok(())
+    }
+
+    /// A domain from a crafted backup that is not one name, such as `..` or
+    /// a path, is refused, even with a path that would be fine. Nothing is
+    /// written outside the output directory, nor at the path alone (#152).
+    #[tokio::test]
+    async fn test_extract_refuses_domains_that_are_not_one_name() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        output.create_dir_all()?;
+        let absolute = temp.path().join("escaped").display().to_string();
+
+        for domain in ["..", ".", "a/b", "../out", &absolute, "HomeDomain/", "a\0b"] {
+            let result =
+                extract_in_domain(backup.path(), domain, "notes.txt", output.path()).await?;
+
+            assert_eq!(result.extracted_count, 0, "{domain:?}");
+            let messages = error_messages(&result);
+            assert_eq!(messages.len(), 1, "{domain:?}");
+            assert!(
+                messages.iter().all(|message| message
+                    .starts_with("The domain cannot be the name of a directory: Refusing ")),
+                "{domain:?}: {messages:?}"
+            );
+            assert_eq!(
+                result
+                    .errors
+                    .iter()
+                    .map(|error| error.relative_path.as_str())
+                    .collect::<Vec<_>>(),
+                ["notes.txt"],
+                "{domain:?}"
+            );
+            assert_eq!(fs::read_dir(output.path())?.count(), 0, "{domain:?}");
+            let mut names = fs::read_dir(temp.path())?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort();
+            assert_eq!(names, ["backup", "out"], "{domain:?}");
         }
         Ok(())
     }
@@ -486,7 +547,7 @@ mod tests {
         let backup = backup_in(&temp)?;
         for permissions in [0o644, 0o600, 0o400] {
             let output = temp.child(format!("out-{permissions:o}"));
-            let destination = output.child("notes.txt");
+            let destination = output.child("HomeDomain/notes.txt");
             destination.write_str("earlier copy")?;
             fs::set_permissions(destination.path(), fs::Permissions::from_mode(permissions))?;
 
@@ -517,7 +578,7 @@ mod tests {
         let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
 
         assert_eq!(error_messages(&result), Vec::<&str>::new());
-        let destination = output.child("notes.txt");
+        let destination = output.child("HomeDomain/notes.txt");
         destination.assert("from the backup");
         let mode = fs::metadata(destination.path())?.permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
@@ -543,9 +604,11 @@ mod tests {
             .await?;
 
         assert_eq!(error_messages(&result), Vec::<&str>::new());
-        output.child("notes.txt").assert("from the backup");
+        output
+            .child("HomeDomain/notes.txt")
+            .assert("from the backup");
 
-        output.child("notes.txt").write_str("earlier")?;
+        output.child("HomeDomain/notes.txt").write_str("earlier")?;
         let again = ExtractService::new()
             .extract(&repo, backup.path(), Output::New(output.path()), params())
             .await;
@@ -558,7 +621,7 @@ mod tests {
                 output.path().display()
             ))
         );
-        output.child("notes.txt").assert("earlier");
+        output.child("HomeDomain/notes.txt").assert("earlier");
         Ok(())
     }
 
@@ -621,7 +684,9 @@ mod tests {
     #[tokio::test]
     async fn test_extract_gives_writers_a_new_file() -> Result<()> {
         let output = TempDir::new()?;
-        output.child("notes.txt").write_str("earlier copy")?;
+        output
+            .child("HomeDomain/notes.txt")
+            .write_str("earlier copy")?;
         let source = RecordingSource {
             backup: TempDir::new()?,
             found: RefCell::default(),
@@ -638,7 +703,9 @@ mod tests {
 
         assert_eq!(result.extracted_count, 2);
         assert_eq!(*source.found.borrow(), vec![0, 0]);
-        output.child("notes.txt").assert("from the backup");
+        output
+            .child("HomeDomain/notes.txt")
+            .assert("from the backup");
         Ok(())
     }
 
@@ -676,9 +743,12 @@ mod tests {
     async fn test_extract_reports_a_temporary_file_it_cannot_remove() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let output = TempDir::new()?;
+        // The directory the file goes into, which exists by the time the
+        // source writes to it
+        let dir = output.path().join("HomeDomain");
         let source = LockingSource {
             backup: TempDir::new()?,
-            dir: output.path().to_path_buf(),
+            dir: dir.clone(),
         };
         let repo = MockFileRepository::new(vec![create_test_file_with_params(
             LINK_TEST_ID,
@@ -690,7 +760,7 @@ mod tests {
         let result = ExtractService::new()
             .extract_from(&repo, &source, Output::Existing(output.path()), params)
             .await;
-        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
         let result = result?;
         let messages = error_messages(&result);
@@ -706,19 +776,32 @@ mod tests {
 
     const LINK_TEST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
-    /// Extracts the file `LINK_TEST_ID` of the backup at `backup` to
-    /// `relative_path` under `output`
+    /// Extracts the file `LINK_TEST_ID` of the backup at `backup`, at
+    /// `relative_path` in `HomeDomain`, so to `HomeDomain/<relative_path>`
+    /// under `output`
     async fn extract_to(
         backup: &Path,
         relative_path: &str,
         output: &Path,
     ) -> Result<ExtractResult> {
+        extract_in_domain(backup, "HomeDomain", relative_path, output).await
+    }
+
+    /// Extracts the file `LINK_TEST_ID` of the backup at `backup`, at
+    /// `relative_path` in `domain`, so to `<domain>/<relative_path>` under
+    /// `output`
+    async fn extract_in_domain(
+        backup: &Path,
+        domain: &str,
+        relative_path: &str,
+        output: &Path,
+    ) -> Result<ExtractResult> {
         let repo = MockFileRepository::new(vec![create_test_file_with_params(
             LINK_TEST_ID,
-            "HomeDomain",
+            domain,
             relative_path,
         )?]);
-        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+        let params = SearchParams::new(Some(domain.to_owned()), None, None, None, false);
         ExtractService::new()
             .extract(&repo, backup, Output::Existing(output), params)
             .await
@@ -736,10 +819,10 @@ mod tests {
     }
 
     /// Extracting into the backup being read, or into a folder inside it, is
-    /// refused before anything is created, so that a crafted path cannot
-    /// replace one of the backup's own files (#159). The same holds when the
-    /// output directory is a link to the backup, or below one, or reaches the
-    /// backup through `..`.
+    /// refused before anything is created, so that a crafted domain and path
+    /// cannot replace one of the backup's own files (#159). The same holds
+    /// when the output directory is a link to the backup, or below one, or
+    /// reaches the backup through `..`.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_extract_refuses_an_output_inside_the_backup() -> Result<()> {
@@ -747,7 +830,6 @@ mod tests {
         let backup = backup_in(&temp)?;
         let link = temp.child("link");
         symlink(backup.path(), link.path())?;
-        let stored = format!("da/{LINK_TEST_ID}");
         let stored_inode = inode_of(backup.child("da").child(LINK_TEST_ID).path())?;
 
         for output in [
@@ -759,7 +841,9 @@ mod tests {
             link.path().join("new"),
             temp.path().join("other/../backup/new"),
         ] {
-            let result = extract_to(backup.path(), &stored, &output).await;
+            // In the backup itself, the domain `da` and this path lead to
+            // the file's own data.
+            let result = extract_in_domain(backup.path(), "da", LINK_TEST_ID, &output).await;
 
             let error = result.err().map(|error| format!("{error:#}"));
             assert!(
@@ -792,9 +876,11 @@ mod tests {
         Ok(fs::metadata(path)?.ino())
     }
 
-    /// When the output directory holds the backup, a path that leads into
-    /// the backup is refused, and nothing is created below it (#159). Other
-    /// files are still extracted.
+    /// When the output directory holds the backup, a domain and path that
+    /// lead into the backup are refused, and nothing is created below it
+    /// (#159). Here the backup's directory has the name of a domain, so the
+    /// files of that domain go into it (#152). Other files are still
+    /// extracted.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_extract_refuses_paths_into_a_backup_inside_the_output() -> Result<()> {
@@ -802,16 +888,12 @@ mod tests {
         let backup = backup_in(&temp)?;
         let stored_inode = inode_of(backup.child("da").child(LINK_TEST_ID).path())?;
         let repo = MockFileRepository::new(vec![
-            create_test_file_with_params(
-                LINK_TEST_ID,
-                "HomeDomain",
-                &format!("backup/da/{LINK_TEST_ID}"),
-            )?,
-            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "backup/new/notes.txt")?,
-            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "./backup/notes.txt")?,
-            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "backup", &format!("da/{LINK_TEST_ID}"))?,
+            create_test_file_with_params(LINK_TEST_ID, "backup", "new/notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "backup", "./notes.txt")?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "backup/notes.txt")?,
         ]);
-        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+        let params = SearchParams::new(None, Some("o".to_owned()), None, None, false);
 
         let result = ExtractService::new()
             .extract(&repo, backup.path(), Output::Existing(temp.path()), params)
@@ -831,9 +913,9 @@ mod tests {
         assert_eq!(
             refused,
             [
-                format!("backup/da/{LINK_TEST_ID}").as_str(),
-                "backup/new/notes.txt",
-                "./backup/notes.txt",
+                format!("da/{LINK_TEST_ID}").as_str(),
+                "new/notes.txt",
+                "./notes.txt",
             ],
             "{:?}",
             result.errors
@@ -844,13 +926,14 @@ mod tests {
         );
         backup.child("new").assert(path::missing());
         backup.child("notes.txt").assert(path::missing());
-        temp.child("notes.txt").assert("from the backup");
+        temp.child("HomeDomain/backup/notes.txt")
+            .assert("from the backup");
         Ok(())
     }
 
     /// On a volume that does not tell apart names that differ only in case,
-    /// such as APFS by default, another case of the backup's name leads into
-    /// it too, and is refused (#159)
+    /// such as APFS by default, a domain with another case of the backup's
+    /// name leads into it too, and is refused (#159, #152)
     #[cfg(unix)]
     #[tokio::test]
     async fn test_extract_refuses_the_backup_under_another_case() -> Result<()> {
@@ -862,7 +945,7 @@ mod tests {
             metadata.ino() == fs::metadata(backup.path()).map_or(0, |m| m.ino())
         });
 
-        let result = extract_to(backup.path(), "BACKUP/notes.txt", temp.path()).await?;
+        let result = extract_in_domain(backup.path(), "BACKUP", "notes.txt", temp.path()).await?;
 
         if same_dir {
             assert_eq!(result.extracted_count, 0);
@@ -923,38 +1006,42 @@ mod tests {
                 messages.iter().all(|m| m.contains("symbolic link")),
                 "{messages:?}"
             );
-            output.child("notes.txt").assert(path::missing());
+            output.child("HomeDomain/notes.txt").assert(path::missing());
         }
         Ok(())
     }
 
     /// A link that someone placed in the output directory, for example one
     /// that a backup extracted into its own directory ships, must not
-    /// redirect a write outside it (#133)
+    /// redirect a write outside it (#133). Nor may one in place of a domain's
+    /// directory (#152).
     #[cfg(unix)]
     #[tokio::test]
     async fn test_extract_refuses_symbolic_links_in_the_output() -> Result<()> {
         let temp = TempDir::new()?;
         let backup = backup_in(&temp)?;
-        let outside = temp.child("outside");
-        outside.create_dir_all()?;
-        let output = temp.child("out");
-        output.create_dir_all()?;
-        symlink(outside.path(), output.child("Library").path())?;
+        for (index, name) in ["HomeDomain", "HomeDomain/Library"].into_iter().enumerate() {
+            let outside = temp.child(format!("outside-{index}"));
+            outside.create_dir_all()?;
+            let output = temp.child(format!("out-{index}"));
+            let link = output.child(name);
+            fs::create_dir_all(link.path().parent().unwrap_or_else(|| output.path()))?;
+            symlink(outside.path(), link.path())?;
 
-        let result =
-            extract_to(backup.path(), "Library/Preferences/x.plist", output.path()).await?;
+            let result =
+                extract_to(backup.path(), "Library/Preferences/x.plist", output.path()).await?;
 
-        assert_eq!(result.extracted_count, 0);
-        let messages = error_messages(&result);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            messages
-                .iter()
-                .all(|message| message.contains("symbolic link")),
-            "{messages:?}"
-        );
-        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+            assert_eq!(result.extracted_count, 0, "{name}");
+            let messages = error_messages(&result);
+            assert_eq!(messages.len(), 1, "{name}");
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.contains("symbolic link")),
+                "{name}: {messages:?}"
+            );
+            assert_eq!(fs::read_dir(outside.path())?.count(), 0, "{name}");
+        }
         Ok(())
     }
 
@@ -967,8 +1054,8 @@ mod tests {
         let outside = temp.child("outside.txt");
         outside.write_str("not from the backup")?;
         let output = temp.child("out");
-        output.create_dir_all()?;
-        let destination = output.child("notes.txt");
+        let destination = output.child("HomeDomain/notes.txt");
+        output.child("HomeDomain").create_dir_all()?;
         symlink(outside.path(), destination.path())?;
 
         let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
@@ -993,8 +1080,8 @@ mod tests {
         let outside = temp.child("outside.txt");
         outside.write_str("not from the backup")?;
         let output = temp.child("out");
-        output.create_dir_all()?;
-        let destination = output.child("notes.txt");
+        let destination = output.child("HomeDomain/notes.txt");
+        output.child("HomeDomain").create_dir_all()?;
         fs::hard_link(outside.path(), destination.path())?;
 
         let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
@@ -1022,7 +1109,7 @@ mod tests {
         assert_eq!(error_messages(&result), Vec::<&str>::new());
         assert_eq!(result.extracted_count, 1);
         real_output
-            .child("Documents/notes.txt")
+            .child("HomeDomain/Documents/notes.txt")
             .assert("from the backup");
         Ok(())
     }
@@ -1045,8 +1132,8 @@ mod tests {
 
         assert_eq!(error_messages(&result), Vec::<&str>::new());
         assert_eq!(result.extracted_count, 1);
-        let dir =
-            Root::open_ambient(output.path())?.create_dirs(&RelPath::parse(&dirs)?, |_| Ok(()))?;
+        let dir = Root::open_ambient(output.path())?
+            .create_dirs(&RelPath::parse(&format!("HomeDomain/{dirs}"))?, |_| Ok(()))?;
         let mut contents = String::new();
         fs::File::from(openat(&dir, "notes.txt", OFlags::RDONLY, Mode::empty())?)
             .read_to_string(&mut contents)?;
@@ -1063,14 +1150,15 @@ mod tests {
         // The data exists, but as a directory, so copying it fails.
         backup.child("da").child(LINK_TEST_ID).create_dir_all()?;
         let output = temp.child("out");
-        output.child("notes.txt").write_str("earlier copy")?;
+        let domain = output.child("HomeDomain");
+        domain.child("notes.txt").write_str("earlier copy")?;
 
         let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
 
         assert_eq!(result.extracted_count, 0);
         assert_eq!(error_messages(&result).len(), 1);
-        output.child("notes.txt").assert("earlier copy");
-        let names: Vec<_> = fs::read_dir(output.path())?
+        domain.child("notes.txt").assert("earlier copy");
+        let names: Vec<_> = fs::read_dir(domain.path())?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
         assert_eq!(names, vec!["notes.txt"]);
@@ -1224,8 +1312,9 @@ mod tests {
         assert_eq!(result.skipped_count, 0);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
-        // Verify the file was copied to the correct destination
+        // Verify the file was copied to its path in its domain's directory
         temp_output
+            .child("AppDomain-com.apple.test")
             .child("Documents")
             .child("test.txt")
             .assert("test file content");
@@ -1283,18 +1372,15 @@ mod tests {
         assert_eq!(result.skipped_count, 1);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
-        // Verify the extracted files exist
+        // Verify the extracted files exist, each in its domain's directory
         temp_output
-            .child("Documents")
-            .child("file1.txt")
+            .child("AppDomain-com.apple.test1/Documents/file1.txt")
             .assert(path::exists());
         temp_output
-            .child("Music")
-            .child("song.mp3")
+            .child("AppDomain-com.apple.test3/Music/song.mp3")
             .assert(path::exists());
         temp_output
-            .child("Photos")
-            .child("image.jpg")
+            .child("AppDomain-com.apple.test2")
             .assert(path::missing());
 
         Ok(())
@@ -1337,6 +1423,7 @@ mod tests {
 
         // Verify nested directory structure is created correctly
         temp_output
+            .child("AppDomain-com.apple.test")
             .child("Documents")
             .child("Projects")
             .child("MyApp")
@@ -1420,9 +1507,14 @@ mod tests {
             .await
     }
 
+    /// Where a file goes, as its domain and path, given a name in it
+    type Place = fn(&str) -> (String, String);
+
     /// Paths that a volume may not tell apart: differing in case, in Unicode
     /// form, and in a case pair that plain lowercasing misses. The second
-    /// file must not silently replace the first (#138).
+    /// file must not silently replace the first (#138). The names may be
+    /// those of files in one domain, or of two domains, whose directories
+    /// then meet (#152).
     #[tokio::test]
     async fn test_extract_never_silently_overwrites_name_variants() -> Result<()> {
         use std::io::ErrorKind;
@@ -1431,65 +1523,84 @@ mod tests {
             ("\u{e9}.txt", "e\u{301}.txt"),
             ("\u{3a3}.txt", "\u{3c2}.txt"),
         ];
+        // Each with the directory that holds the name that varies
+        let placements: [(Place, &str); 2] = [
+            (
+                |name| ("HomeDomain".to_owned(), format!("Docs/{name}")),
+                "HomeDomain/Docs",
+            ),
+            (|name| (name.to_owned(), "Docs/notes.txt".to_owned()), "."),
+        ];
         for (first, second) in pairs {
-            let output = TempDir::new()?;
             // Probed separately, so a wrong result cannot pick the branch
             // that accepts it.
-            output.child(first).touch()?;
-            let distinct = fs::symlink_metadata(output.path().join(second))
+            let probe = TempDir::new()?;
+            probe.child(first).touch()?;
+            let distinct = fs::symlink_metadata(probe.path().join(second))
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound);
-            fs::remove_file(output.path().join(first))?;
 
-            let result = extract_pair(
-                ("HomeDomain", &format!("Docs/{first}")),
-                ("HomeDomain", &format!("Docs/{second}")),
-                output.path(),
-            )
-            .await?;
+            for (place, parent) in placements {
+                let output = TempDir::new()?;
+                let (first_domain, first_path) = place(first);
+                let (second_domain, second_path) = place(second);
 
-            let entries = fs::read_dir(output.path().join("Docs"))?.count();
-            let failed: Vec<&str> = result
-                .errors
-                .iter()
-                .map(|error| error.file_id.as_str())
-                .collect();
-            if distinct {
-                assert_eq!(entries, 2, "{first}");
-                assert_eq!(result.extracted_count, 2, "{first}");
-                assert!(failed.is_empty(), "{first}: {failed:?}");
-                output.child(format!("Docs/{second}")).assert("second");
-            } else {
-                // The second file is reported, and the first one is kept.
-                assert_eq!(entries, 1, "{first}");
-                assert_eq!(result.extracted_count, 1, "{first}");
-                assert_eq!(failed, vec![SECOND_ID], "{first}");
+                let result = extract_pair(
+                    (&first_domain, &first_path),
+                    (&second_domain, &second_path),
+                    output.path(),
+                )
+                .await?;
+
+                let entries = fs::read_dir(output.path().join(parent))?.count();
+                let failed: Vec<&str> = result
+                    .errors
+                    .iter()
+                    .map(|error| error.file_id.as_str())
+                    .collect();
+                if distinct {
+                    assert_eq!(entries, 2, "{first_domain}/{first_path}");
+                    assert_eq!(result.extracted_count, 2, "{first_domain}/{first_path}");
+                    assert!(failed.is_empty(), "{first_domain}/{first_path}: {failed:?}");
+                    output
+                        .child(format!("{second_domain}/{second_path}"))
+                        .assert("second");
+                } else {
+                    // The second file is reported, and the first one is kept.
+                    assert_eq!(entries, 1, "{first_domain}/{first_path}");
+                    assert_eq!(result.extracted_count, 1, "{first_domain}/{first_path}");
+                    assert_eq!(failed, vec![SECOND_ID], "{first_domain}/{first_path}");
+                }
+                output
+                    .child(format!("{first_domain}/{first_path}"))
+                    .assert("first");
             }
-            output.child(format!("Docs/{first}")).assert("first");
         }
         Ok(())
     }
 
-    /// `extract` writes each file at its path within its domain, so the same
-    /// path in two domains is the same file on any volume (#138)
+    /// The same path in two domains is two files, each in its domain's
+    /// directory, so neither takes the place of the other (#152). Before,
+    /// both were written at their path alone, and the second was reported.
     #[tokio::test]
-    async fn test_extract_reports_the_same_path_in_two_domains() -> Result<()> {
+    async fn test_extract_writes_the_same_path_in_two_domains_to_two_files() -> Result<()> {
         let output = TempDir::new()?;
 
         let result = extract_pair(
             ("AppDomain-com.example.one", "Documents/notes.txt"),
-            ("AppDomain-com.example.two", "Documents/notes.txt"),
+            ("HomeDomain", "Documents/notes.txt"),
             output.path(),
         )
         .await?;
 
-        assert_eq!(result.extracted_count, 1);
-        let messages = error_messages(&result);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(
-            messages[0].contains("Documents/notes.txt in AppDomain-com.example.one"),
-            "{messages:?}"
-        );
-        output.child("Documents/notes.txt").assert("first");
+        assert_eq!(error_messages(&result), Vec::<&str>::new());
+        assert_eq!(result.extracted_count, 2);
+        output
+            .child("AppDomain-com.example.one/Documents/notes.txt")
+            .assert("first");
+        output
+            .child("HomeDomain/Documents/notes.txt")
+            .assert("second");
+        output.child("Documents").assert(path::missing());
         Ok(())
     }
 
@@ -1522,23 +1633,25 @@ mod tests {
 
         assert_eq!(error_messages(&into_existing?), Vec::<&str>::new());
         assert_eq!(error_messages(&into_new?), Vec::<&str>::new());
-        existing.child("notes.txt").assert("from the backup");
+        existing
+            .child("HomeDomain/notes.txt")
+            .assert("from the backup");
         parent
-            .child("new")
-            .child("notes.txt")
+            .child("new/HomeDomain/notes.txt")
             .assert("from the backup");
         Ok(())
     }
 
     /// Files whose attributes cannot be read, for example because an
     /// inherited access control list denies it, are still checked: the second
-    /// file is reported, while a file from an earlier run is replaced
+    /// file with the same domain and path, as a crafted backup can list, is
+    /// reported, while a file from an earlier run is replaced
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_extract_checks_files_whose_attributes_are_denied() -> Result<()> {
         use std::process::Command;
         let output = TempDir::new()?;
-        let documents = output.child("Documents");
+        let documents = output.child("HomeDomain/Documents");
         documents.create_dir_all()?;
         // Files created in Documents deny reading their attributes, even to
         // their owner. Documents itself stays readable.
@@ -1552,8 +1665,8 @@ mod tests {
         for _ in 0..2 {
             results.push(
                 extract_pair(
-                    ("AppDomain-com.example.one", "Documents/notes.txt"),
-                    ("AppDomain-com.example.two", "Documents/notes.txt"),
+                    ("HomeDomain", "Documents/notes.txt"),
+                    ("HomeDomain", "Documents/notes.txt"),
                     output.path(),
                 )
                 .await,
@@ -1589,7 +1702,7 @@ mod tests {
     async fn test_extract_refuses_destinations_it_cannot_identify() -> Result<()> {
         use std::process::Command;
         let output = TempDir::new()?;
-        let documents = output.child("Documents");
+        let documents = output.child("HomeDomain/Documents");
         documents.create_dir_all()?;
         // Files created in Documents deny reading them and their attributes,
         // even to their owner, who can still write them.
@@ -1606,8 +1719,8 @@ mod tests {
         for _ in 0..2 {
             results.push(
                 extract_pair(
-                    ("AppDomain-com.example.one", "Documents/notes.txt"),
-                    ("AppDomain-com.example.two", "Documents/notes.txt"),
+                    ("HomeDomain", "Documents/notes.txt"),
+                    ("HomeDomain", "Documents/notes.txt"),
                     output.path(),
                 )
                 .await,

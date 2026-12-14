@@ -152,7 +152,10 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stdout}{stderr}");
-    assert_eq!(read_to_string(output.join("notes.txt"))?, "notes");
+    assert_eq!(
+        read_to_string(output.join("HomeDomain/notes.txt"))?,
+        "notes"
+    );
     assert_eq!(count(&stdout, "Extracted"), Some("1"), "{stdout}");
     assert_eq!(count(&stdout, "Errors"), Some("1"), "{stdout}");
     assert!(stdout.contains("../escaping.txt"), "{stdout}");
@@ -197,7 +200,9 @@ async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Resu
         .child(NOTES_ID)
         .write_str("notes")?;
     let output = TempDir::new()?;
-    output.child("notes.txt").write_str("earlier")?;
+    // Where the extraction would write `notes.txt`, in its domain's directory
+    let destination = output.path().join("HomeDomain/notes.txt");
+    output.child("HomeDomain/notes.txt").write_str("earlier")?;
 
     let refused = extract_home_domain(backup.path(), output.path(), &[])?;
 
@@ -211,7 +216,7 @@ async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Resu
             output.path().display()
         )
     );
-    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "earlier");
+    assert_eq!(read_to_string(&destination)?, "earlier");
 
     let written = extract_home_domain(backup.path(), output.path(), &["--into-existing"])?;
 
@@ -222,7 +227,7 @@ async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Resu
         Some(0),
         "{written_stdout}{written_stderr}"
     );
-    assert_eq!(read_to_string(output.path().join("notes.txt"))?, "notes");
+    assert_eq!(read_to_string(&destination)?, "notes");
     Ok(())
 }
 

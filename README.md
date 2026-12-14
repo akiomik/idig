@@ -49,6 +49,11 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --output extracted-files
 ```
 
+   Each file is written at its path within its domain, below a directory
+   named after the domain, such as
+   `extracted-files/AppDomain-com.apple.news/Documents/...`. So files with the
+   same path in two domains are kept apart.
+
    idig creates the output directory itself, with the permissions `0700` and
    without the access control entries that the directory above it passes on,
    and refuses one that already exists. On a volume that keeps no

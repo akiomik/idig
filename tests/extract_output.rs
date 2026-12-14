@@ -126,7 +126,10 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
         "{}",
         String::from_utf8_lossy(&extracted.stderr)
     );
-    assert_eq!(fs::read_to_string(outside.join("notes.txt"))?, "hello");
+    assert_eq!(
+        fs::read_to_string(outside.join("HomeDomain/notes.txt"))?,
+        "hello"
+    );
 
     let refused_new = refused_new?;
     assert_eq!(refused_new.status.code(), Some(1));
@@ -146,6 +149,9 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
         "{}",
         String::from_utf8_lossy(&extracted_new.stderr)
     );
-    assert_eq!(fs::read_to_string(outside.join("new/notes.txt"))?, "hello");
+    assert_eq!(
+        fs::read_to_string(outside.join("new/HomeDomain/notes.txt"))?,
+        "hello"
+    );
     Ok(())
 }
