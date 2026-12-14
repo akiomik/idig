@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
 ### Fixed
 
 - `extract` and `device pull` write files below the output directory however
@@ -25,6 +27,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
+- `extract` and `device pull` open each directory below the output directory
+  through the one above it, refusing a symbolic link, and create, check,
+  replace and remove files through it by name. Before, they checked a path and
+  then used the path again, so someone who can write to the output directory
+  could swap in a link in between to redirect a write outside it. A temporary
+  file that something else has replaced by the time idig checks it is neither
+  moved into place nor removed, but reported; the move and the removal are
+  still by name, so a swap in the moment after the check goes unnoticed.
+  `extract` also checks the output directory that it opens, not only the path
+  to it, against the backup it reads
+  ([#199](https://github.com/akiomik/idig/pull/199)).
+- `extract` and `device pull` create the directories missing on the way to
+  the output directory through the one above each, and open each one they
+  created without following a link. Before, they created them by path. So
+  someone who could swap a directory on the way for a link at that moment
+  could make them create directories where the link led, and `extract` could
+  create an empty directory inside the backup it reads before refusing it.
+  Links that are already on the way to the output directory are still
+  followed, which [#200](https://github.com/akiomik/idig/issues/200) tracks
+  ([#204](https://github.com/akiomik/idig/pull/204)).
 - `device pull` gives a file that replaces an earlier copy no more than that
   copy's permission bits from the moment it creates the file, not only once
   the file is complete, and only your own where that copy's permissions
@@ -35,28 +57,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   copy is not carried over, which
   [#203](https://github.com/akiomik/idig/issues/203) tracks
   ([#202](https://github.com/akiomik/idig/pull/202)).
-- `extract` and `device pull` create the directories missing on the way to
-  the output directory through the one above each, and open each one they
-  created without following a link. Before, they created them by path. So
-  someone who could swap a directory on the way for a link at that moment
-  could make them create directories where the link led, and `extract` could
-  create an empty directory inside the backup it reads before refusing it.
-  Links that are already on the way to the output directory are still
-  followed, which [#200](https://github.com/akiomik/idig/issues/200) tracks
-  ([#204](https://github.com/akiomik/idig/pull/204)).
-- `extract` and `device pull` open each directory below the output directory
-  through the one above it, refusing a symbolic link, and create, check,
-  replace and remove files through it by name. Before, they checked a path and
-  then used the path again, so someone who can write to the output directory
-  could swap in a link in between to redirect a write outside it. A temporary
-  file that something else has replaced by the time idig checks it is neither
-  moved into place nor removed, but reported; the move and the removal are
-  still by name, so a swap in the moment after the check goes unnoticed.
-  `extract` also checks the output directory that it opens, not only the path
-  to it, against the backup it reads. The output directory itself is still
-  reached by its path, following links, which
-  [#200](https://github.com/akiomik/idig/issues/200) tracks
-  ([#199](https://github.com/akiomik/idig/pull/199)).
 
 ## [0.4.0] - 2026-12-14
 
@@ -316,7 +316,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/akiomik/idig/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/akiomik/idig/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/akiomik/idig/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/akiomik/idig/compare/v0.2.0...v0.2.1
