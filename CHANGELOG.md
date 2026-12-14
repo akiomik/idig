@@ -176,7 +176,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   its permissions narrowed through the open file instead of by its path.
   Someone who can write to the output directory could otherwise swap in a
   link to one of your files at that moment, and have that file's permissions
-  changed, possibly so that others can write to it. A link or named pipe in
+  widened, possibly so that others can write to it. A link or named pipe in
   place of the temporary file is now refused, but only where idig can tell
   what it is: one whose attributes an access control list hides can still be
   moved into place ([#184](https://github.com/akiomik/idig/pull/184)).
