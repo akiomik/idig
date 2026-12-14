@@ -226,7 +226,7 @@ async fn run_device_command(
                     print_message(&display_service.format_backup_progress(&update));
                 })
                 .await;
-            print_message(&Message::fixed("\n"));
+            print_message(&Message::LINE_BREAK);
             // A failed backup is reported as such, even where stdout could
             // not be reached either.
             let summary = summary?;
@@ -297,9 +297,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
         remove_decrypted_manifests_on_signal()?;
-        print_message(&Message::fixed(
-            "Unlocking the encrypted backup. This takes a few seconds.\n",
-        ));
+        print_message(&Message::UNLOCKING);
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
         let db = DatabaseConnection::open(manifest.path()).await?;
@@ -332,7 +330,7 @@ fn remove_decrypted_manifests_on_signal() -> Result<()> {
             if received.recv().await.is_some() {
                 remove_decrypted_manifests();
                 // A failure to write must not end this task before it exits.
-                print_message(&Message::fixed("\n"));
+                print_message(&Message::LINE_BREAK);
                 process::exit(status);
             }
         });

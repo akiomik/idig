@@ -59,19 +59,27 @@ pub struct Results<W>(W);
 
 /// Text that idig writes to stderr, which only this module makes
 ///
-/// Outside it, only text that lives as long as idig can be made into one,
-/// which is idig's own fixed text: clippy refuses `Box::leak`,
-/// `String::leak` and `Vec::leak`, which could make such text of a name, and
-/// only unsafe code could otherwise. So a name from a backup or a device
-/// reaches stderr only as this module shows it, with `escape_text` (#163).
+/// Outside it, none can be made: the fixed messages are constants here, and
+/// the others come from the `format_` functions. So a name from a backup or
+/// a device reaches stderr only as this module shows it, with `escape_text`
+/// (#163). A constructor that took a `&'static str` would not keep this, as
+/// safe code can make one of any text, by leaking it or keeping it in a
+/// static.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message(Cow<'static, str>);
 
 impl Message {
+    /// A line break, which ends the line that the progress of a backup is
+    /// redrawn on, or the line that a signal stops idig in
+    pub const LINE_BREAK: Self = Self::fixed("\n");
+
+    /// What idig says before it unlocks an encrypted backup, which takes a
+    /// few seconds
+    pub const UNLOCKING: Self =
+        Self::fixed("Unlocking the encrypted backup. This takes a few seconds.\n");
+
     /// Returns idig's own fixed `text` as a message
-    #[must_use]
-    #[inline]
-    pub const fn fixed(text: &'static str) -> Self {
+    const fn fixed(text: &'static str) -> Self {
         Self(Cow::Borrowed(text))
     }
 
@@ -142,11 +150,12 @@ pub fn print_line(message: &Message) {
 /// - a backslash, as `\\`, so that every escape reads back to one text.
 ///
 /// Some default-ignorable characters are kept where text needs them, and
-/// only there, so that they are never next to ASCII nor at the start:
+/// only there, so that none is kept at the start or right after ASCII, and
+/// no joiner right before ASCII or at the end:
 /// - a zero width joiner between two pictographs, in an emoji sequence;
-/// - a zero width joiner or non-joiner between two letters of one script
-///   that uses them: Arabic, Syriac, the scripts of India and Sri Lanka,
-///   Myanmar and Khmer;
+/// - a zero width joiner or non-joiner between two letters, or viramas, of
+///   one script that uses them: Arabic, Syriac, the scripts of India and Sri
+///   Lanka, Myanmar and Khmer;
 /// - an emoji or text presentation selector after a pictograph;
 /// - a standardized or ideographic variation selector after an ideograph,
 ///   and a Mongolian one after a Mongolian letter;
@@ -154,9 +163,9 @@ pub fn print_line(message: &Message) {
 ///   tag sequences that Unicode recommends. A terminal that does not know a
 ///   tag sequence shows only the black flag.
 ///
-/// So within an emoji sequence, or a word in one of those scripts, a name
-/// can still hide a joiner or a selector from a terminal that does not show
-/// it. Everything else is shown as it is, so that ordinary names stay
+/// So within an emoji sequence, or a word in one of those scripts, or right
+/// after one of those characters, a name can still hide a joiner or a
+/// selector from a terminal that does not show it. Everything else is shown as it is, so that ordinary names stay
 /// readable. Characters that look like others, such as U+00A0 and a space,
 /// or Cyrillic and Latin letters, are not told apart. And letters that are
 /// read from right to left can change places with the text beside them, in
@@ -296,12 +305,19 @@ const fn is_ideograph(character: char) -> bool {
     )
 }
 
-/// Returns the first code point of the block of `character`, if it is in a
-/// script whose letters a joiner or a non-joiner joins or keeps apart:
-/// Arabic, with its supplements and presentation forms, Syriac, the scripts
-/// of India and Sri Lanka from Devanagari to Sinhala, a block each, Myanmar
-/// and Khmer
+/// Returns the first code point of the block of `character`, if it is a
+/// letter, or a virama, of a script whose letters a joiner or a non-joiner
+/// joins or keeps apart: Arabic, with its supplements and presentation
+/// forms, Syriac, the scripts of India and Sri Lanka from Devanagari to
+/// Sinhala, a block each, Myanmar and Khmer
+///
+/// Letters are what Rust calls alphabetic, which takes in the vowel signs.
+/// Digits and punctuation are not letters, so a joiner is not kept next to
+/// them.
 fn joining_block(character: char) -> Option<u32> {
+    if !character.is_alphabetic() && !VIRAMAS.contains(&character) {
+        return None;
+    }
     match character {
         '\u{600}'..='\u{6ff}'
         | '\u{750}'..='\u{77f}'
@@ -315,6 +331,15 @@ fn joining_block(character: char) -> Option<u32> {
         _ => None,
     }
 }
+
+/// The viramas of the scripts that `joining_block` names, which a joiner or
+/// a non-joiner follows to choose how two consonants join, and which Rust
+/// does not call alphabetic: from Devanagari to Malayalam, Sinhala's
+/// al-lakuna, Myanmar's virama and asat, and Khmer's coeng
+const VIRAMAS: [char; 13] = [
+    '\u{94d}', '\u{9cd}', '\u{a4d}', '\u{acd}', '\u{b4d}', '\u{bcd}', '\u{c4d}', '\u{ccd}',
+    '\u{d4d}', '\u{dca}', '\u{1039}', '\u{103a}', '\u{17d2}',
+];
 
 /// U+1F3F4, the black flag that starts an emoji tag sequence
 const BLACK_FLAG: char = '\u{1f3f4}';
@@ -342,6 +367,8 @@ fn recommended_tag_sequence_len(rest: &str) -> usize {
 /// Returns whether `escape_text` escapes `character`, which comes after what
 /// `before` says and before `next`
 fn needs_escape(character: char, before: Before, next: Option<char>) -> bool {
+    // `next` is shown as it is wherever a joiner is kept before it: no
+    // pictograph nor letter that a joiner joins is escaped, as a test checks.
     let joins_script =
         || matches!(before, Before::Joining(block) if next.and_then(joining_block) == Some(block));
     match character {
@@ -1444,6 +1471,13 @@ mod tests {
             ("ب\u{200c}क", "ب\\u{200c}क"),
             ("क\u{200c}ক", "क\\u{200c}ক"),
             ("ܐ\u{200c}ب", "ܐ\\u{200c}ب"),
+            // Joiners next to a character that is escaped, or that is not a
+            // letter: digits and punctuation of a joining script
+            ("ب\u{200c}\u{61c}", "ب\\u{200c}\\u{61c}"),
+            ("ក\u{200c}\u{17b4}", "ក\\u{200c}\\u{17b4}"),
+            ("١\u{200c}٢", "١\\u{200c}٢"),
+            ("ب\u{200c}،", "ب\\u{200c}،"),
+            ("क\u{200d}१", "क\\u{200d}१"),
             ("ب\u{200d}👩", "ب\\u{200d}👩"),
             // Selectors after a character they do not select a form of, or
             // twice
@@ -1487,9 +1521,12 @@ mod tests {
             "👩\u{200d}❤\u{fe0f}\u{200d}👨",
             "🧑\u{1f3fd}\u{200d}💻",
             "❤\u{fe0f}",
+            // A selector belongs to the character before it, whatever follows
+            "❤\u{fe0f}.jpg",
             // Persian, Devanagari, Syriac, Myanmar and Khmer
             "می\u{200c}خواهم",
             "क्\u{200d}ष",
+            "র\u{200d}্য",
             "ܐ\u{200c}ܒ",
             "က\u{200c}ခ",
             "ក\u{200c}ខ",
@@ -1570,6 +1607,8 @@ mod tests {
             '🏴',
             '\u{e0067}',
             '\u{e007f}',
+            '\u{61c}',
+            '١',
         ];
         let mut texts = vec![String::new()];
         let mut last = vec![String::new()];
@@ -1601,7 +1640,25 @@ mod tests {
                 }
             }
         }
-        assert_eq!(texts.len(), 1 + 22 + 22 * 22 + 22 * 22 * 22);
+        assert_eq!(texts.len(), 1 + 24 + 24 * 24 + 24 * 24 * 24);
+    }
+
+    /// No character that a joiner joins, nor any that a joiner or a selector
+    /// is kept after, is escaped, so a kept one is never next to an escape
+    /// (#163)
+    #[test]
+    fn test_joined_characters_are_shown() {
+        for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            if matches!(
+                Before::shown(character),
+                Before::Pictograph | Before::Ideograph | Before::Mongolian | Before::Joining(_)
+            ) {
+                assert!(
+                    !needs_escape(character, Before::Nothing, None),
+                    "{character:?}"
+                );
+            }
+        }
     }
 
     /// Every escape reads back to the one text it came from (#163)

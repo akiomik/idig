@@ -94,14 +94,16 @@ every character in them as it is:
 - A backslash is shown as `\\`. So a name reads back to exactly one name: undo
   `\\`, `\n`, `\r`, `\t` and `\u{…}`.
 - Joiners and selectors that print as nothing are kept only where emoji and
-  some scripts need them, never next to ASCII: in emoji sequences, between
-  letters of Arabic, Syriac, the scripts of India and Sri Lanka, Myanmar and
-  Khmer, and after ideographs and Mongolian letters. Tag characters are kept
-  only in the flags of England, Scotland and Wales.
+  some scripts need them. A joiner is kept between two pictographs of an emoji
+  sequence, or between two letters of Arabic, Syriac, the scripts of India and
+  Sri Lanka, Myanmar or Khmer. A selector is kept after the pictograph,
+  ideograph or Mongolian letter that it chooses a form of, as in `❤️.jpg`.
+  Tag characters are kept only in the flags of England, Scotland and Wales.
 
-So a name cannot hide a character that prints as nothing next to ASCII, nor
-at its start. It can still hide one inside an emoji sequence or a word in
-those scripts, from a terminal that does not show it. And characters that
+So no character that prints as nothing is kept at the start of a name or
+right after ASCII, and no joiner right before ASCII. A name can still hide one
+inside an emoji sequence or a word in those scripts, or right after one of
+those characters, from a terminal that does not show it. And characters that
 look alike are shown as they are, such as U+00A0 and a space, or Cyrillic and
 Latin letters.
 
