@@ -294,6 +294,7 @@ fn read_count(tag: [u8; 4], value: &[u8], max: u32) -> Result<NonZeroU32> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::cipher::tests::hex;
     use super::*;
 
     pub const PASSWORD: &str = "correct horse";
@@ -303,7 +304,8 @@ pub(super) mod tests {
         SecretString::from(text)
     }
 
-    /// Wraps `key` with `key_encryption_key` (RFC 3394)
+    /// Wraps `key` with `key_encryption_key` (RFC 3394), with the crate that
+    /// `unwrap` uses; `test_unwrap_fixed_key` checks that crate (#195)
     pub fn wrap(key_encryption_key: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
         let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key));
         let mut wrapped = vec![0; WRAPPED_KEY_LEN];
@@ -320,6 +322,9 @@ pub(super) mod tests {
     }
 
     /// The key that the test keybag derives from `PASSWORD`
+    ///
+    /// It mirrors `Keybag::unlock`, so `test_unlock_fixed_keybag` checks
+    /// both steps against fixed values (#195).
     fn password_key(first_step: bool) -> [u8; KEY_LEN] {
         let mut key = [0; KEY_LEN];
         if first_step {
@@ -376,6 +381,124 @@ pub(super) mod tests {
             bytes.extend(entry(*b"WPKY", &wrap(&password_key, &class_key)?));
         }
         Ok(bytes)
+    }
+
+    /// The key-encryption key of RFC 3394, 4.6, which wraps 256 bits of key
+    /// data with a 256-bit key
+    const RFC_3394_KEK: &str = "000102030405060708090a0b0c0d0e0f 101112131415161718191a1b1c1d1e1f";
+
+    /// The key data of RFC 3394, 4.6
+    const RFC_3394_KEY_DATA: &str =
+        "00112233445566778899aabbccddeeff 000102030405060708090a0b0c0d0e0f";
+
+    /// The key data of RFC 3394, 4.6, wrapped with its key-encryption key
+    const RFC_3394_WRAPPED: &str = "28c9f404c4b810f4 cbccb35cfb87f826 3f5786e2d80ed326 \
+                                    cbc7f0e71a99f43b fb988b9b7a02dd21";
+
+    /// `unwrap` gives the key data of a published vector (#195)
+    ///
+    /// The other tests wrap their keys with the same crate that `unwrap`
+    /// uses.
+    #[test]
+    fn test_unwrap_fixed_key() -> Result<()> {
+        let kek: [u8; KEY_LEN] = hex(RFC_3394_KEK)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("The key is not 32 bytes long"))?;
+
+        let key = unwrap(&SecretBox::new(Box::new(kek)), &hex(RFC_3394_WRAPPED)?)?;
+
+        assert_eq!(key.expose_secret().to_vec(), hex(RFC_3394_KEY_DATA)?);
+        Ok(())
+    }
+
+    /// A keybag as fixed bytes, laid out like a real one, with two class
+    /// keys, both `RFC_3394_KEK` wrapped with the key derived from the
+    /// password: that of protection class 3, marked as wrapped with it
+    /// (`WRAP` 2), and that of class 1, marked as wrapped with the device's
+    /// key only (`WRAP` 1), which a password cannot unlock
+    ///
+    /// Its password is `PASSWORD`. The salts are 20 bytes, as iOS writes
+    /// them, and the iteration counts are small to keep the test fast. The
+    /// key derived from the password, and the class key wrapped with it,
+    /// come from Apple's `CommonCrypto`: `CCKeyDerivationPBKDF` with SHA-256
+    /// over `DPSL` and `DPIC`, then with SHA-1 over `SALT` and `ITER`, then
+    /// `CCSymmetricKeyWrap`. Python's `hashlib.pbkdf2_hmac` gives the same
+    /// derived keys.
+    ///
+    /// Without `first_step`, the keybag is one from before iOS 10.2, which
+    /// has only the SHA-1 step.
+    fn fixed_keybag(first_step: bool) -> Result<Vec<u8>> {
+        let wrapped_class_key = if first_step {
+            "454f6964e2faae6c2075d773025d4142bc031054db54ac0d3fc3ce64d59f63c2551c05841db9b4b6"
+        } else {
+            "d35c47b13101c142baab49a5cd70aadccddf35835899c5d5918512633eaa67f0f0ce42acc1ff7ffa"
+        };
+        let mut bytes = [
+            b"VERS\0\0\0\x04\0\0\0\x05".as_slice(),
+            b"TYPE\0\0\0\x04\0\0\0\x01",
+            b"UUID\0\0\0\x10keybag uuid 16 b",
+            b"WRAP\0\0\0\x04\0\0\0\0",
+            b"SALT\0\0\0\x14idig last-step salt!",
+            b"ITER\0\0\0\x04\0\0\0\x03",
+        ]
+        .concat();
+        if first_step {
+            bytes.extend_from_slice(b"DPWT\0\0\0\x04\0\0\0\x01");
+            bytes.extend_from_slice(b"DPIC\0\0\0\x04\0\0\0\x05");
+            bytes.extend_from_slice(b"DPSL\0\0\0\x14idig first-step salt");
+        }
+        bytes.extend_from_slice(b"UUID\0\0\0\x10class3 uuid 16 b");
+        bytes.extend_from_slice(b"CLAS\0\0\0\x04\0\0\0\x03");
+        bytes.extend_from_slice(b"WRAP\0\0\0\x04\0\0\0\x02");
+        bytes.extend_from_slice(b"KTYP\0\0\0\x04\0\0\0\0");
+        bytes.extend_from_slice(b"WPKY\0\0\0\x28");
+        bytes.extend(hex(wrapped_class_key)?);
+        bytes.extend_from_slice(b"UUID\0\0\0\x10class1 uuid 16 b");
+        bytes.extend_from_slice(b"CLAS\0\0\0\x04\0\0\0\x01");
+        bytes.extend_from_slice(b"WRAP\0\0\0\x04\0\0\0\x01");
+        bytes.extend_from_slice(b"KTYP\0\0\0\x04\0\0\0\0");
+        bytes.extend_from_slice(b"WPKY\0\0\0\x28");
+        bytes.extend(hex(wrapped_class_key)?);
+        Ok(bytes)
+    }
+
+    /// Unlocking a fixed keybag gives the class key marked as wrapped with
+    /// the password, and not the one marked as wrapped with the device's key
+    /// only, though both are wrapped the same, and a fixed class-prefixed
+    /// key unwraps with it (#195)
+    ///
+    /// The other tests build their keybags with `entry` and `password_key`,
+    /// which mirror the parser and `unlock`.
+    #[test]
+    fn test_unlock_fixed_keybag() -> Result<()> {
+        // As in `ManifestKey` and each file's `EncryptionKey`: protection
+        // class 3 as a little-endian number, then the wrapped key
+        let class_prefixed = hex(&format!("03000000 {RFC_3394_WRAPPED}"))?;
+        let device_only = hex(&format!("01000000 {RFC_3394_WRAPPED}"))?;
+
+        for first_step in [true, false] {
+            let keybag = Keybag::parse(&fixed_keybag(first_step)?)?;
+
+            let unlocked = keybag.unlock(&secret(PASSWORD))?;
+
+            assert_eq!(
+                unlocked
+                    .unwrap_class_prefixed_key(&class_prefixed)?
+                    .expose_secret()
+                    .to_vec(),
+                hex(RFC_3394_KEY_DATA)?,
+                "first step: {first_step}"
+            );
+            assert!(
+                unlocked
+                    .unwrap_class_prefixed_key(&device_only)
+                    .is_err_and(
+                        |error| error.to_string() == "The backup has no key for protection class 1"
+                    ),
+                "first step: {first_step}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
