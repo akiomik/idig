@@ -15,15 +15,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   long their paths are, instead of failing once the path of a file, or of the
   temporary file next to it, is longer than the 1024 bytes that macOS allows
   ([#199](https://github.com/akiomik/idig/pull/199)).
-- `extract` and `device pull` replace an earlier copy of a file that its owner
-  made private even when the new file's own permissions give you no access to
-  it, as an unusual umask can, instead of failing. The new file still gets no
-  wider permissions than the earlier copy had
+- `extract` and `device pull` replace an earlier copy that has fewer
+  permission bits than the new file even when the new file's own permissions
+  give you no access to it, as an unusual umask can, instead of failing. The
+  new file still gets no permission bits that the earlier copy lacks
   ([#199](https://github.com/akiomik/idig/pull/199)).
 - `extract` and `device pull` write into a directory below the output
   directory whose attributes an access control list denies reading, instead of
   refusing it because it could not be checked for a link
   ([#199](https://github.com/akiomik/idig/pull/199)).
+- `device pull` writes into an existing output directory whose attributes an
+  access control list denies reading, instead of failing with "File exists"
+  ([#204](https://github.com/akiomik/idig/pull/204)).
 
 ### Security
 
@@ -31,30 +34,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   through the one above it, refusing a symbolic link, and create, check,
   replace and remove files through it by name. Before, they checked a path and
   then used the path again, so someone who can write to the output directory
-  could swap in a link in between to redirect a write outside it. A temporary
-  file that something else has replaced by the time idig checks it is neither
-  moved into place nor removed, but reported; the move and the removal are
-  still by name, so a swap in the moment after the check goes unnoticed.
-  `extract` also checks the output directory that it opens, not only the path
-  to it, against the backup it reads
+  could swap in a link in between to redirect a write outside it. Where idig
+  can read what is at a temporary file's name, a temporary file that something
+  else has replaced by then is neither moved into place nor removed, but
+  reported. The move and the removal are still by name, so a swap in the
+  moment after the check goes unnoticed; a link swapped in then is moved, not
+  followed. `extract` also checks the output directory that it opens, rather
+  than the path to it, against the backup it reads
   ([#199](https://github.com/akiomik/idig/pull/199)).
-- `extract` and `device pull` create the directories missing on the way to
-  the output directory through the one above each, and open each one they
-  created without following a link. Before, they created them by path. So
-  someone who could swap a directory on the way for a link at that moment
-  could make them create directories where the link led, and `extract` could
-  create an empty directory inside the backup it reads before refusing it.
-  Links that are already on the way to the output directory are still
-  followed, which [#200](https://github.com/akiomik/idig/issues/200) tracks
+- `extract` and `device pull` create the output directory, and any
+  directories missing on the way to it, through the one above each, and open
+  each one they created without following a link. Before, they created them by
+  path, so someone who could swap a directory on the way for a link at that
+  moment could make them create directories where the link led, and `extract`
+  could create an empty directory inside the backup it reads before refusing
+  it. A link at the output directory, or on the way to it, that is there when
+  idig reaches it is still followed, which
+  [#200](https://github.com/akiomik/idig/issues/200) tracks
   ([#204](https://github.com/akiomik/idig/pull/204)).
 - `device pull` gives a file that replaces an earlier copy no more than that
   copy's permission bits from the moment it creates the file, not only once
-  the file is complete, and only your own where that copy's permissions
-  cannot be read. Before, another account could open the new copy of a file
-  that you had made private while it was being written, and keep reading it
-  afterwards. Someone who can rename files in the output directory can still
-  move the earlier copy away first. An access control list on the earlier
-  copy is not carried over, which
+  the file is complete. Before, while the new copy of a file that you had made
+  private was being written, another account could open it, and keep reading
+  it afterwards. Someone who can rename files in the output directory can
+  still move the earlier copy away first. An access control list on the
+  earlier copy is not carried over, which
   [#203](https://github.com/akiomik/idig/issues/203) tracks
   ([#202](https://github.com/akiomik/idig/pull/202)).
 
