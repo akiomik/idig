@@ -36,4 +36,7 @@ pub struct BackupSummary {
     pub device: BackupDevice,
     /// Directory holding the backup (`<output root>/<UDID>`)
     pub backup_dir: PathBuf,
+    /// The first request from the device that failed, though the device
+    /// reported the backup as complete (#191)
+    pub failed_request: Option<String>,
 }

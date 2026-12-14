@@ -581,6 +581,13 @@ impl DisplayService {
             escape_controls(&summary.device.udid),
             escape_path(&summary.backup_dir)
         );
+        if let Some(failed) = &summary.failed_request {
+            output.push_str(
+                "\n\nWarning: the device reported the backup as complete, but a request from \
+                 it failed, which may have left a file out: ",
+            );
+            output.push_str(&escape_controls(failed));
+        }
         if summary.device.will_encrypt {
             output.push_str(
                 "\n\nNote: this device encrypts its backups. \
@@ -834,6 +841,7 @@ mod tests {
         let summary = BackupSummary {
             device: device.clone(),
             backup_dir: "/backups/00008140-001234567890801E".into(),
+            failed_request: None,
         };
         let unencrypted = BackupSummary {
             device: BackupDevice {
@@ -841,6 +849,7 @@ mod tests {
                 ..device
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
+            failed_request: None,
         };
 
         let output = service.format_backup_summary(&summary);
@@ -1017,13 +1026,27 @@ mod tests {
                 will_encrypt: false,
             },
             backup_dir: PathBuf::from("/backups").join(CRAFTED),
+            failed_request: None,
+        };
+        let with_failure = BackupSummary {
+            failed_request: Some(format!("Failed to move {CRAFTED}")),
+            ..summary.clone()
         };
 
         let output = service.format_backup_summary(&summary);
+        let failure = service.format_backup_summary(&with_failure);
 
         assert_eq!(
             output,
             format!("Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}")
+        );
+        assert_eq!(
+            failure,
+            format!(
+                "Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}\n\nWarning: the \
+                 device reported the backup as complete, but a request from it failed, which \
+                 may have left a file out: Failed to move {SHOWN}"
+            )
         );
     }
 
@@ -1240,6 +1263,7 @@ mod tests {
                 will_encrypt: true,
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
+            failed_request: None,
         };
 
         assert_eq!(
