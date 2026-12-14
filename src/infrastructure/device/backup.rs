@@ -1029,10 +1029,14 @@ const ASSUMED_FREE: u64 = 1 << 50;
 /// A directory below it is held open only during one request, or during one
 /// copy or removal of a tree. Someone who can change the device's directory
 /// could move such a directory elsewhere in the meantime, and the request
-/// would then go on there. That is left as it is: moving a directory needs
-/// write access to the device's directory, which only you have (`0700`), and
-/// to where it is moved, which lets that someone write there directly.
-/// The device itself can move nothing out of its directory.
+/// would then go on there. That is left as it is. The device itself can move
+/// nothing out of its directory. Mode `0700` leaves that right to you,
+/// unless an access control list gives it to others, which idig leaves as it
+/// is and the README asks you to check. And whoever has it gains nothing by
+/// the move: what idig then changes is still only what is in that
+/// directory, as it never writes into a file that is there, nor follows a
+/// link. So it changes only what was in the device's directory, or what that
+/// someone could have put there while it still was.
 #[derive(Debug)]
 struct DeviceDir {
     /// The device's directory, held open
@@ -1510,9 +1514,16 @@ impl<T> Recorded<T> {
 }
 
 impl<T: Read> Read for Recorded<T> {
+    // idevice reads each block once and fails on any error, so a read that
+    // a signal interrupted is tried again here. A write is tried again by
+    // `write_all`, which idevice uses.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let result = self.inner.read(buf);
-        self.keep("read", result)
+        loop {
+            match self.inner.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return self.keep("read", result),
+            }
+        }
     }
 }
 
@@ -3649,13 +3660,19 @@ mod tests {
     /// A read or write that fails after the request was carried out is kept
     /// too, naming the file, as idevice drops why it failed (#191)
     #[test]
-    fn test_recorded_keeps_the_first_failure() {
-        struct Failing;
-        impl Read for Failing {
+    fn test_recorded_keeps_the_first_failure() -> io::Result<()> {
+        // Fails once, so that a reader that tries again would end
+        struct UnreadableOnce(bool);
+        impl Read for UnreadableOnce {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Ok(0);
+                }
+                self.0 = true;
                 Err(io::Error::other("unreadable"))
             }
         }
+        struct Failing;
         impl Write for Failing {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
                 Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
@@ -3673,14 +3690,38 @@ mod tests {
                 Ok(())
             }
         }
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Ok(0);
+                }
+                self.0 = true;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
         let failure = Arc::new(OnceLock::new());
         let mut retried = Recorded::new(Interrupted, Path::new("/out/u/retried"), &failure);
         let mut written = Recorded::new(Failing, Path::new("/out/u/written"), &failure);
-        let mut read = Recorded::new(Failing, Path::new("/out/u/read"), &failure);
+        let mut read = Recorded::new(UnreadableOnce(false), Path::new("/out/u/read"), &failure);
         let read_failure = Arc::new(OnceLock::new());
-        let mut read_first = Recorded::new(Failing, Path::new("/out/u/read"), &read_failure);
+        let mut read_first = Recorded::new(
+            UnreadableOnce(false),
+            Path::new("/out/u/read"),
+            &read_failure,
+        );
         let flush_failure = Arc::new(OnceLock::new());
         let mut flushed = Recorded::new(Failing, Path::new("/out/u/flushed"), &flush_failure);
+        // idevice reads each block once, so an interrupted read is tried
+        // again rather than returned.
+        let interrupted_failure = Arc::new(OnceLock::new());
+        let mut interrupted = Recorded::new(
+            InterruptedOnce(false),
+            Path::new("/out/u/interrupted"),
+            &interrupted_failure,
+        );
+        assert_eq!(interrupted.read(&mut [0; 4])?, 0);
+        assert_eq!(interrupted_failure.get(), None);
 
         // `write_all` retries a write that a signal interrupted.
         assert!(retried.write(b"data").is_err());
@@ -3703,6 +3744,7 @@ mod tests {
             flush_failure.get().map(String::as_str),
             Some("Failed to write /out/u/flushed: not flushed")
         );
+        Ok(())
     }
 
     /// The first request that failed is added to the error when finishing
