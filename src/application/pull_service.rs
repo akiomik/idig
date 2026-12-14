@@ -5,15 +5,7 @@ use super::output_dir::WrittenFiles;
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
-use rustix::fs::Mode;
 use std::path::Path;
-
-/// The permission bits of a pulled file, less any that the umask removes, as
-/// for any new file
-///
-/// A file that replaces an earlier copy gets no more than that copy's
-/// permissions, from when it is created (#201).
-const PULLED_MODE: Mode = Mode::from_raw_mode(0o666);
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -119,7 +111,7 @@ impl PullService {
             );
         }
 
-        let mut output = AtomicFile::create(&dir, &name, PULLED_MODE)?;
+        let mut output = AtomicFile::create(&dir, &name)?;
         match file_system.copy_file(path, output.file()).await {
             Ok(bytes) => {
                 output.commit()?;
@@ -615,6 +607,78 @@ mod tests {
             partial_files(&output.path().join("Media"))?,
             Vec::<String>::new()
         );
+        Ok(())
+    }
+
+    /// Pulled files get the permission bits `0600`, as extracted files do,
+    /// whatever an earlier copy had. Neither an earlier copy's permission
+    /// bits nor its access control list is carried over (#203).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pull_creates_files_with_mode_0600() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/new.mov", "new contents")
+            .file("/Media/open.mov", "new contents")
+            .file("/Media/narrower.mov", "new contents");
+        let output = TempDir::new()?;
+        let media = output.child("Media");
+        for (file_name, permissions) in [("open.mov", 0o644), ("narrower.mov", 0o400)] {
+            media.child(file_name).write_str("old contents")?;
+            fs::set_permissions(
+                media.child(file_name).path(),
+                fs::Permissions::from_mode(permissions),
+            )?;
+        }
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 3);
+        for file_name in ["new.mov", "open.mov", "narrower.mov"] {
+            media.child(file_name).assert("new contents");
+            let mode = fs::metadata(media.child(file_name).path())?
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600, "{file_name}");
+        }
+        Ok(())
+    }
+
+    /// An earlier copy that an access control list, not its permission
+    /// bits, made private is replaced by a copy whose bits give others no
+    /// access. Before, the new copy got the earlier copy's `0644`, and the list
+    /// was not carried over, so others could read it (#203).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_replaces_a_copy_made_private_by_an_access_control_list() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents");
+        let output = TempDir::new()?;
+        let earlier = output.child("Media/movie.mov");
+        earlier.write_str("old contents")?;
+        fs::set_permissions(earlier.path(), fs::Permissions::from_mode(0o644))?;
+        // Its attributes stay readable, so its bits could be matched.
+        let denied = Command::new("chmod")
+            .args(["+a", "everyone deny read"])
+            .arg(earlier.path())
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", output.path())
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        earlier.assert("new contents");
+        let mode = fs::metadata(earlier.path())?.permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
         Ok(())
     }
 

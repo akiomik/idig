@@ -7,14 +7,8 @@ use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
 use crate::domain::repositories::{BackupFileSource, FileRepository};
 use anyhow::{Context as _, Result};
-use rustix::fs::Mode;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The permission bits of an extracted file, less any that the umask
-/// removes: readable and writable only by you, as for a file decrypted from
-/// an encrypted backup, whatever the backup stored (#146)
-const EXTRACTED_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// Service for extracting files from iPhone backups
 #[non_exhaustive]
@@ -172,7 +166,7 @@ impl ExtractService {
                 dir.path_of(&name).display()
             );
         }
-        let mut output = AtomicFile::create(&dir, &name, EXTRACTED_MODE)?;
+        let mut output = AtomicFile::create(&dir, &name)?;
         match source.write_file(file, output.file()) {
             Ok(()) => output.commit()?,
             Err(error) => return Err(output.discard(error)),
@@ -467,25 +461,28 @@ mod tests {
         Ok(())
     }
 
-    /// Replacing an earlier extraction that its owner made private keeps it
-    /// private
+    /// Replacing an earlier extraction gives a file with the permission bits
+    /// `0600`, whatever the earlier copy had. Its bits are not carried over,
+    /// not even narrower ones.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_extract_keeps_an_earlier_copy_private() -> Result<()> {
+    async fn test_extract_replaces_an_earlier_copy_with_mode_0600() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         let temp = TempDir::new()?;
         let backup = backup_in(&temp)?;
-        let output = temp.child("out");
-        let destination = output.child("notes.txt");
-        destination.write_str("earlier copy")?;
-        fs::set_permissions(destination.path(), fs::Permissions::from_mode(0o600))?;
+        for permissions in [0o644, 0o600, 0o400] {
+            let output = temp.child(format!("out-{permissions:o}"));
+            let destination = output.child("notes.txt");
+            destination.write_str("earlier copy")?;
+            fs::set_permissions(destination.path(), fs::Permissions::from_mode(permissions))?;
 
-        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+            let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
 
-        assert_eq!(error_messages(&result), Vec::<&str>::new());
-        destination.assert("from the backup");
-        let mode = fs::metadata(destination.path())?.permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+            assert_eq!(error_messages(&result), Vec::<&str>::new());
+            destination.assert("from the backup");
+            let mode = fs::metadata(destination.path())?.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{permissions:o}");
+        }
         Ok(())
     }
 
@@ -953,7 +950,7 @@ mod tests {
     /// reached by its path (#142)
     #[tokio::test]
     async fn test_extract_accepts_a_path_longer_than_the_system_allows() -> Result<()> {
-        use rustix::fs::{OFlags, openat};
+        use rustix::fs::{Mode, OFlags, openat};
         use std::io::Read as _;
         let temp = TempDir::new()?;
         let backup = backup_in(&temp)?;
