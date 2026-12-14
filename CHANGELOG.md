@@ -38,6 +38,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   otherwise. Before, the release binaries ran on macOS 10.12 and later on
   Intel, and on macOS 11 and later on Apple silicon
   ([#217](https://github.com/akiomik/idig/pull/217)).
+- **Breaking:** names from a backup or a device, and error messages, show a
+  backslash as `\\`, so that every escape reads back to one name. Before, a
+  name holding the text `\n` showed as one holding a newline. The warnings
+  about rows of Manifest.db that `search` and `extract` skip show the file ID
+  and path as other names are shown, with a double quote in them as `\u{22}`
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224)).
 
 ### Fixed
 
@@ -53,6 +60,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
+- Names from a backup or a device are shown with the characters that print
+  as nothing escaped too, such as U+200B, U+FEFF, the soft hyphen, the Hangul
+  fillers and tag characters, so that a crafted name cannot look like
+  another, such as `sms\u{200b}.db` like `sms.db`. Joiners and variation
+  selectors stay after a character that is not ASCII, and tag characters in
+  an emoji flag, so that emoji and scripts such as Persian read as before
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224)).
 - `list`, `search` and `extract` open a backup's directory once, and read its
   files through it. macOS then refuses a symbolic link at any file, or at any
   directory on the way to it, in the same call that opens the file. Before,

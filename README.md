@@ -11,6 +11,10 @@ A tool for extracting files from iPhone backups.
 * macOS 12.3 or later. idig asks macOS not to follow a symbolic link anywhere
   in a path below a backup, which older versions cannot do, so it checks this
   when it starts and stops on an older version.
+* In a terminal that lays out text read from right to left, such letters at
+  the end of one cell of a table and the start of the next can change places
+  across the border between them. Escaping them would make names in those
+  scripts unreadable.
 
 ## Installation
 
@@ -77,6 +81,24 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
    any directory on the way to it. Someone who can could put a link there and
    make files go elsewhere. New files also get the access control entries
    that the existing directory passes on, which can let others read them.
+
+### How Names Are Shown
+
+Names from a backup or a device may have been crafted, so idig does not print
+every character in them as it is:
+
+- Characters that could control the terminal, or that print as nothing, are
+  shown as escapes: `\n`, `\r`, `\t`, or `\u{…}` with the code point, such as
+  `\u{200b}` for a zero width space. So are line and paragraph separators, and
+  the marks that change the direction of text.
+- A backslash is shown as `\\`. So a name reads back to exactly one name: undo
+  `\\`, `\n`, `\r`, `\t` and `\u{…}`.
+- Joiners and variation selectors are kept after a character that is not
+  ASCII, and tag characters in an emoji flag, so that emoji and scripts such as
+  Persian read as they should.
+
+`--domain-exact` and `--path-exact` match names as they are stored, not as they
+are shown.
 
 ### Encrypted Backups
 
