@@ -39,6 +39,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Intel, and on macOS 11 and later on Apple silicon
   ([#217](https://github.com/akiomik/idig/pull/217)).
 
+### Fixed
+
+- Results written to a stdout that is open only for reading, as with
+  `1</dev/null`, are no longer lost while the command exits with 0. idig now
+  stops with "Failed to write to stdout" and exits with 1, as it already did
+  for other failures to write. `extract`, `device pull` and `device backup`
+  still do their work first; only the summary is lost. A closed stdout, as
+  with `>&-`, still throws the results away, as `>/dev/null` does: Rust opens
+  `/dev/null` in its place before idig starts
+  ([#172](https://github.com/akiomik/idig/issues/172),
+  [#220](https://github.com/akiomik/idig/pull/220)).
+
 ### Security
 
 - `list`, `search` and `extract` open a backup's directory once, and read its

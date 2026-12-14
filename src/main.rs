@@ -11,7 +11,7 @@
 
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
-use idig::application::display_service::print_message;
+use idig::application::display_service::{print_message, stdout};
 #[cfg(target_os = "macos")]
 use idig::application::system::ensure_supported;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
@@ -83,7 +83,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
                 .context("Error listing backups")?;
 
             display_service
-                .display_metadata_listing(&mut io::stdout().lock(), &listing)
+                .display_metadata_listing(&mut stdout().context(STDOUT_FAILED)?, &listing)
                 .context(STDOUT_FAILED)?;
         }
         Commands::Search {
@@ -106,7 +106,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
             // on stderr, after the files found (#122).
             let warnings = display_service.format_file_load_failures(&listing.failures);
             display_service
-                .display_search_results(&mut io::stdout().lock(), listing.files)
+                .display_search_results(&mut stdout().context(STDOUT_FAILED)?, listing.files)
                 .context(STDOUT_FAILED)?;
             print_message(&warnings);
         }
@@ -142,7 +142,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
             };
 
             display_service
-                .display_extract_results(&mut io::stdout().lock(), &result)
+                .display_extract_results(&mut stdout().context(STDOUT_FAILED)?, &result)
                 .context(STDOUT_FAILED)?;
             // As `device pull` does, so that a script can tell an incomplete
             // extraction. Files skipped because the backup holds no data for
@@ -180,7 +180,7 @@ async fn run_device_command(
             let device_list_service = DeviceListService::new(DeviceRepositoryImpl::new());
             let devices = device_list_service.list_devices().await?;
             display_service
-                .display_device_list(&mut io::stdout().lock(), &devices)
+                .display_device_list(&mut stdout().context(STDOUT_FAILED)?, &devices)
                 .context(STDOUT_FAILED)?;
         }
         DeviceCommands::Pull {
@@ -203,7 +203,7 @@ async fn run_device_command(
                 .pull(&mut file_system, &path, output_dir(&output, into_existing))
                 .await?;
             display_service
-                .display_pull_results(&mut io::stdout().lock(), &result)
+                .display_pull_results(&mut stdout().context(STDOUT_FAILED)?, &result)
                 .context(STDOUT_FAILED)?;
             if !result.errors.is_empty() {
                 return Err(anyhow::anyhow!(
@@ -233,7 +233,7 @@ async fn run_device_command(
             print_message(&"\n");
 
             display_service
-                .display_backup_summary(&mut io::stdout().lock(), &summary?)
+                .display_backup_summary(&mut stdout().context(STDOUT_FAILED)?, &summary?)
                 .context(STDOUT_FAILED)?;
         }
     }
