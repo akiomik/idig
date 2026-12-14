@@ -37,8 +37,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the way to the output directory leads to. Someone who could write to a
   directory on the way could put a link there, and have files written, and
   files with the same names replaced, wherever it led. Such a link can now
-  only decide where the new output directory is made. With `--into-existing`,
-  that gap stays ([#210](https://github.com/akiomik/idig/pull/210)).
+  decide only where the new output directory is made, not what it replaces.
+  With `--into-existing`, that gap stays
+  ([#210](https://github.com/akiomik/idig/pull/210)).
 - By default, files that `extract` and `device pull` write no longer get
   access control entries that the directory above the output directory
   passes on, which could let others read them despite their permissions

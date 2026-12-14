@@ -335,14 +335,17 @@ impl Root {
     /// before it was opened. Known gap: the directory could still end up
     /// with permission bits that let others in. Entries that let others
     /// change its permissions or owner could be used in that instant, and
-    /// an empty directory of yours with such bits could be put in its place
-    /// (#209).
+    /// an empty directory of yours with such bits could be put in its place.
+    /// A descriptor that someone opened in that instant may also still list
+    /// the names in it (#209).
     ///
     /// The part of `path` that exists is opened as with
     /// [`Root::open_ambient`], following links, as it is your choice. A link
     /// that someone who can write to a directory on the way put there can
     /// still decide where the new directory is made, but not what it
-    /// replaces or who can read it. Each missing directory is created
+    /// replaces. Known gap: where it is made can include a volume whose
+    /// permissions do not keep it private, such as a disk image that they
+    /// attached, or a FAT or exFAT volume (#212). Each missing directory is created
     /// through the one above it and opened without following a link, also
     /// one that someone else created in the meantime. Anything at the output
     /// directory's own name is refused, even if it appears only after `path`
@@ -630,7 +633,6 @@ impl Root {
     }
 }
 
-/// Returns `path`, or `.` if it is empty, as the parent of a relative name is
 /// Splits `path` into the longest part of it that exists, following links,
 /// and the components after it, last first
 ///
@@ -702,6 +704,7 @@ fn has_no_access_control_lists(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP))
 }
 
+/// Returns `path`, or `.` if it is empty, as the parent of a relative name is
 fn or_current(path: &Path) -> &Path {
     if path.as_os_str().is_empty() {
         Path::new(".")
