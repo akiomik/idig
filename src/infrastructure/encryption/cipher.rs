@@ -100,6 +100,10 @@ pub(super) mod tests {
     use std::iter;
 
     /// Encrypts `plaintext` the way a backup does, with PKCS #7 padding
+    ///
+    /// Its block loop mirrors `decrypt`'s, so the tests that decrypt what it
+    /// makes cannot find a mistake made in both. The tests with fixed values
+    /// can (#195).
     pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
         let mut encryptor = cbc::Encryptor::<aes::Aes256>::new(
             GenericArray::from_slice(key),

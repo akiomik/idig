@@ -304,7 +304,8 @@ pub(super) mod tests {
         SecretString::from(text)
     }
 
-    /// Wraps `key` with `key_encryption_key` (RFC 3394)
+    /// Wraps `key` with `key_encryption_key` (RFC 3394), with the crate that
+    /// `unwrap` uses; `test_unwrap_fixed_key` checks that crate (#195)
     pub fn wrap(key_encryption_key: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
         let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key));
         let mut wrapped = vec![0; WRAPPED_KEY_LEN];
@@ -321,6 +322,9 @@ pub(super) mod tests {
     }
 
     /// The key that the test keybag derives from `PASSWORD`
+    ///
+    /// It mirrors `Keybag::unlock`, so `test_unlock_fixed_keybag` checks
+    /// both steps against fixed values (#195).
     fn password_key(first_step: bool) -> [u8; KEY_LEN] {
         let mut key = [0; KEY_LEN];
         if first_step {
