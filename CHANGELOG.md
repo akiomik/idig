@@ -170,12 +170,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   backups
   ([#176](https://github.com/akiomik/idig/pull/176)).
 - In `extract` and `device pull`, a new file that replaces an earlier copy has
-  its permissions narrowed through the open file instead of by its path, and
-  a link or named pipe in place of the temporary file is refused. Someone who
-  can write to the output directory could otherwise swap in a link to one of
-  your files at that moment, and have that file's permissions changed,
-  possibly so that others can write to it
-  ([#184](https://github.com/akiomik/idig/pull/184)).
+  its permissions narrowed through the open file instead of by its path.
+  Someone who can write to the output directory could otherwise swap in a
+  link to one of your files at that moment, and have that file's permissions
+  changed, possibly so that others can write to it. A link or named pipe in
+  place of the temporary file is now refused, but only where idig can tell
+  what it is: one whose attributes an access control list hides can still be
+  moved into place ([#184](https://github.com/akiomik/idig/pull/184)).
 - `device backup` replaces a file when the device copies an item onto it,
   instead of writing into it, so a hard link to it, for example in a
   snapshot of the backup made with `cp -al`, keeps what it held. A file
