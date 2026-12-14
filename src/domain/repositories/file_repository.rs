@@ -1,4 +1,4 @@
-use crate::domain::entities::FileListing;
+use crate::domain::entities::{File, FileListing};
 use crate::domain::queries::FileQuery;
 use anyhow::Result;
 
@@ -17,4 +17,13 @@ pub trait FileRepository: Send + Sync {
     /// # Errors
     /// Returns an error if the file list cannot be searched at all
     async fn search(&self, query: FileQuery) -> Result<FileListing>;
+
+    /// Returns the length that the backup records for `file`, in the
+    /// metadata that its row of the file list holds, or `None` if it records
+    /// none
+    ///
+    /// # Errors
+    /// Returns an error if the metadata cannot be read, as in a damaged or
+    /// crafted backup
+    fn recorded_size(&self, file: &File) -> Result<Option<u64>>;
 }

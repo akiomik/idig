@@ -145,9 +145,9 @@ async fn run(display_service: &DisplayService) -> Result<()> {
                 .display_extract_results(&mut stdout().context(STDOUT_FAILED)?, &result)
                 .context(STDOUT_FAILED)?;
             // As `device pull` does, so that a script can tell an incomplete
-            // extraction. Files skipped because the backup holds no data for
-            // them, such as directories, do not count (#151), even one listed
-            // with a size: see https://github.com/akiomik/idig/issues/178.
+            // extraction. Files skipped because the backup rightly holds no
+            // data for them, directories, links and empty files, do not count
+            // (#151). A file whose data is missing is an error (#178).
             if !result.errors.is_empty() {
                 return Err(anyhow::anyhow!(
                     "{} file(s) could not be extracted; see the errors above",
