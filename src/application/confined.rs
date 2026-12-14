@@ -541,7 +541,7 @@ impl<'dir> AtomicFile<'dir> {
     ///
     /// # Errors
     /// Returns an error if no temporary name is free, or the file cannot be
-    /// created or checked
+    /// created
     pub fn create(dir: &'dir Root, name: &Name, mode: Mode) -> Result<Self> {
         // `commit` narrows it again, as the file at `name` may change.
         let mode = dir
