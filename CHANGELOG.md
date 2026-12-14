@@ -53,6 +53,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   access control entries that the directory above the output directory
   passes on, which could let others read them despite their permissions
   ([#210](https://github.com/akiomik/idig/pull/210)).
+- By default, `extract` and `device pull` refuse to create their output
+  directory on a volume that someone else mounted, such as a disk image that
+  they attached, where they could read what is written. A link on the way to
+  the output directory could lead there. A volume that root or you mounted is
+  accepted. That alone does not keep the directory private: a FAT or exFAT
+  volume keeps no permissions. With `--into-existing`, the volume is not
+  checked ([#215](https://github.com/akiomik/idig/pull/215)).
 - A file that `device pull` writes in place of an earlier copy no longer
   takes that copy's permission bits. Where an access control list, not those
   bits, made the earlier copy private, others could read the new copy. An
