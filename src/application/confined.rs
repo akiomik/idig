@@ -692,7 +692,13 @@ impl<'dir> AtomicFile<'dir> {
     /// Fails if the temporary name is known to lead to something else than
     /// the new file, or the new file cannot be identified
     fn ensure_unreplaced(&self) -> Result<()> {
-        let written = self.identity().with_context(|| {
+        self.ensure_temp_leads_to(self.identity())
+    }
+
+    /// Fails if the temporary name is known to lead to something else than
+    /// the file whose identity is `written`, or that identity is not known
+    fn ensure_temp_leads_to(&self, written: io::Result<FileIdentity>) -> Result<()> {
+        let written = written.with_context(|| {
             format!(
                 "Failed to check the new file {}",
                 self.dir.path_of(&self.temp).display()
@@ -724,12 +730,24 @@ impl<'dir> AtomicFile<'dir> {
     /// # Errors
     /// Returns what was left behind, and why
     fn remove(&self) -> Result<(), String> {
+        self.remove_if_at_temp(|| self.identity())
+    }
+
+    /// Removes the file whose identity `written` reads if it is still at
+    /// the temporary name, or what is there if that cannot be checked
+    ///
+    /// # Errors
+    /// Returns what was left behind, and why
+    fn remove_if_at_temp(
+        &self,
+        written: impl FnOnce() -> io::Result<FileIdentity>,
+    ) -> Result<(), String> {
         let path = self.dir.path_of(&self.temp);
         match self.dir.stat_of(&self.temp) {
             Ok(None) => return Ok(()),
             // Without its identity, the new file could not be told from
             // something that replaced it, so what is there is left.
-            Ok(Some(stat)) => match self.identity() {
+            Ok(Some(stat)) => match written() {
                 Ok(written) if FileIdentity::from_stat(&stat) == written => {}
                 Ok(_) => {
                     return Err(format!(
@@ -1694,6 +1712,40 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&replaced)?, "someone else's");
         assert!(!temp.path().join("x").exists());
+        Ok(())
+    }
+
+    /// A new file that cannot be identified through its descriptor is not
+    /// moved into place, and is left rather than removed, as it cannot be
+    /// told from something that replaced it
+    #[test]
+    fn test_atomic_file_that_cannot_be_identified() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        let mut file = AtomicFile::create(&root, &name("file"), PRIVATE)?;
+        file.file().write_all(b"new")?;
+        let temp_path = file.temp_path();
+        let unknown = || -> io::Result<FileIdentity> { Err(io::Error::other("unknown")) };
+
+        assert_eq!(
+            message(file.ensure_temp_leads_to(unknown())),
+            Some(format!(
+                "Failed to check the new file {}: unknown",
+                temp_path.display()
+            ))
+        );
+        assert_eq!(
+            file.remove_if_at_temp(unknown),
+            Err(format!(
+                "the temporary file {} could not be checked, and is left there: unknown",
+                temp_path.display()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&temp_path)?, "new");
+
+        // With nothing at the temporary name, there is nothing to identify
+        fs::remove_file(&temp_path)?;
+        assert_eq!(file.remove_if_at_temp(unknown), Ok(()));
         Ok(())
     }
 
