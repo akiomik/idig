@@ -60,6 +60,10 @@ const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// # Errors
 /// Returns an error if a symbolic link or something other than a regular
 /// file is at `path`, or if it cannot be opened
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the backup moves onto `Root` in step 2 of #198"
+)]
 pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
     #[expect(
         clippy::disallowed_methods,
@@ -120,11 +124,7 @@ const COPY_MODE: u32 = 0o600;
 /// Returns an error if `path` is no longer a regular file, something is at
 /// `destination`, or copying fails
 pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
-    // `stored_file` checked what is at `path`, but it may have been replaced
-    // since, and `fs::copy` checked too.
-    let Some(mut source) = open_backup_file(path)? else {
-        bail!("{} is no longer there", path.display());
-    };
+    let mut source = reopen_stored_file(path)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "`create_new` refuses whatever is at the path, a link included"
@@ -138,6 +138,32 @@ pub fn copy_stored_file(path: &Path, destination: &Path) -> Result<()> {
     io::copy(&mut source, &mut copy)
         .with_context(|| format!("Failed to copy data to {}", destination.display()))?;
     Ok(())
+}
+
+/// Copies the data of the backup's file at `path`, which `stored_file`
+/// returned, into `destination`, a new file that the caller created
+///
+/// Only the data is copied, as with [`copy_stored_file`].
+///
+/// # Errors
+/// Returns an error if `path` is no longer a regular file, or copying fails
+pub fn copy_stored_file_to(path: &Path, destination: &mut File) -> Result<()> {
+    let mut source = reopen_stored_file(path)?;
+    io::copy(&mut source, destination)
+        .with_context(|| format!("Failed to copy {}", path.display()))?;
+    Ok(())
+}
+
+/// Opens the backup's file at `path`, which `stored_file` returned, again
+///
+/// `stored_file` checked what is at `path`, but it may have been replaced
+/// since.
+///
+/// # Errors
+/// Returns an error if `path` is no longer a regular file, or cannot be
+/// opened
+fn reopen_stored_file(path: &Path) -> Result<File> {
+    open_backup_file(path)?.with_context(|| format!("{} is no longer there", path.display()))
 }
 
 /// Returns whether something that is not a symbolic link is at `path`, to
@@ -180,6 +206,10 @@ fn is_real_dir(path: &Path) -> Result<bool> {
 ///
 /// # Errors
 /// Returns an error if `path` is a symbolic link or cannot be checked
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the backup moves onto `Root` in step 2 of #198"
+)]
 fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => bail!(

@@ -188,6 +188,10 @@ fn read_backup_file(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Returns whether nothing, not even a broken link, is at `path`
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the backup moves onto `Root` in step 2 of #198"
+)]
 async fn is_missing(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .await

@@ -1,29 +1,24 @@
-//! Writing files below an output directory without following links in it
+//! The output directory of a run, kept apart from the backup it reads
 //!
-//! `extract` and `device pull` write files at paths that a backup or a device
-//! chose. An output directory may be reused, or overlap the backup, so it may
-//! hold symbolic links or hard links that someone else placed there. These
-//! helpers keep the writes inside it:
+//! `extract` and `device pull` write below an output directory through
+//! [`Root`], which follows no links below it (#198). This module adds what is
+//! about the run as a whole:
 //!
-//! - Directories are created one at a time, and a symbolic link below the
-//!   output directory is refused rather than followed. So is the backup that
-//!   `extract` reads, when the output directory holds it.
-//! - Each file is written to a new file at a temporary name next to its
-//!   destination, which is then moved into place. A link or hard link at the
-//!   destination is replaced, not written through, and a failed write keeps
-//!   an earlier copy.
-//! - A file that would replace one written earlier in the same run, under a
-//!   name the volume does not tell apart, is refused, and so is one whose
-//!   destination holds something that cannot be identified.
+//! - [`SourceDir`] keeps `extract` from writing into the backup it reads,
+//!   which the output directory may hold, or be inside.
+//! - [`WrittenFiles`] refuses a file that would replace one written earlier
+//!   in the same run, under a name the volume does not tell apart, and one
+//!   whose destination holds something that cannot be identified.
+//! - [`unused_partial_path`] and [`discard_partial`] are what `device backup`
+//!   still writes its files with, by path, until it moves onto [`Root`] too.
 
+use super::confined::{FileIdentity, Name, Root, identity_through, open_dir, partial_name};
 use anyhow::{Context as _, Result};
-use rustix::fs::{CWD, Mode, OFlags, openat};
-use rustix::io::Errno;
+use rustix::fs::{CWD, OFlags};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -36,105 +31,13 @@ const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 /// system's `..` sends round in a circle.
 const MAX_LEVELS: usize = 1 << 16;
 
-/// How `open_dir` opens a directory: for reading, so that its attributes can
-/// be read through the descriptor even if an access control list denies
-/// reading them by its path
-const READ_DIR_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::CLOEXEC);
-
-/// How `open_dir` opens a directory that cannot be read, only searched
-#[cfg(target_os = "macos")]
-const SEARCH_DIR_FLAGS: OFlags =
-    OFlags::from_bits_retain((libc::O_SEARCH | libc::O_CLOEXEC).cast_unsigned());
-
-/// How `open_dir` opens a directory that cannot be read, only searched
-#[cfg(not(target_os = "macos"))]
-const SEARCH_DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
-
-/// How `FileIdentity::of` and `narrow_permissions` open a file: without
-/// following a link, and without waiting for a writer to open a pipe
-const IDENTITY_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-
-/// Creates `dir` and its missing parents below `output_dir`, one at a time
-///
-/// Symbolic links below `output_dir` are refused rather than followed, so a
-/// link placed in a reused output directory cannot redirect writes outside
-/// it. `output_dir` itself may be a link. A directory whose attributes cannot
-/// be read, for example because an access control list denies it, is refused
-/// too: whether it is a link cannot be checked. With `source`, so is that
-/// directory, so that nothing is created or written inside it.
-pub fn create_dirs_below(output_dir: &Path, dir: &Path, source: Option<&SourceDir>) -> Result<()> {
-    let relative = dir
-        .strip_prefix(output_dir)
-        .with_context(|| format!("{} is outside {}", dir.display(), output_dir.display()))?;
-    let mut current = output_dir.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure_writable_dir(&current, &metadata, source)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&current) {
-                Ok(()) => {}
-                // Another run into the same output created it in the meantime.
-                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
-                    let metadata = fs::symlink_metadata(&current)
-                        .with_context(|| format!("Failed to check {}", current.display()))?;
-                    ensure_writable_dir(&current, &metadata, source)?;
-                }
-                Err(create_error) => {
-                    return Err(create_error).with_context(|| {
-                        format!("Failed to create directory: {}", current.display())
-                    });
-                }
-            },
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to check {}", current.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Fails unless `metadata`, read without following links, is a directory's,
-/// and that directory is not `source`
-fn ensure_writable_dir(
-    path: &Path,
-    metadata: &fs::Metadata,
-    source: Option<&SourceDir>,
-) -> Result<()> {
-    ensure_real_dir(path, metadata)?;
-    if source.is_some_and(|source| source.identity == Some(FileIdentity::from_metadata(metadata))) {
-        anyhow::bail!(
-            "Refusing to write into the backup being read: {}",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Fails unless `metadata`, read without following links, is a directory's
-fn ensure_real_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if metadata.file_type().is_symlink() {
-        anyhow::bail!(
-            "Refusing to follow a symbolic link in the output directory: {}",
-            path.display()
-        );
-    }
-    if !metadata.is_dir() {
-        anyhow::bail!("Not a directory: {}", path.display());
-    }
-    Ok(())
-}
-
 /// Returns a temporary path next to `destination` that nothing has yet
 ///
 /// The caller creates a new file there, so that it never writes through
-/// something already there, then moves it into place with
-/// [`move_into_place`] or removes it with [`discard_partial`]. A name that
-/// something already has, such as a link that someone placed, is skipped,
-/// and the path is never `destination` itself, even if that is named like a
-/// temporary file.
+/// something already there, then moves it into place or removes it with
+/// [`discard_partial`]. A name that something already has, such as a link
+/// that someone placed, is skipped, and the path is never `destination`
+/// itself, even if that is named like a temporary file.
 pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
     let pid = process::id();
     for attempt in 0..PARTIAL_NAME_ATTEMPTS {
@@ -142,7 +45,12 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
         if path == destination {
             continue;
         }
-        match fs::symlink_metadata(&path) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`device backup` writes by path until step 3 of #198 moves it onto `Root`"
+        )]
+        let checked = fs::symlink_metadata(&path);
+        match checked {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
             Ok(_) => {}
             Err(error) => {
@@ -156,140 +64,18 @@ pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
     ))
 }
 
-/// Moves the finished temporary file `partial` to `destination`
-///
-/// The writer created `partial` as a regular file, so anything else there
-/// was swapped in, and is refused where its type can be read. `rename` replaces a symbolic link or hard
-/// link at `destination` instead of following it. If `destination` is a
-/// regular file, the new file gets at most its permissions: an earlier copy
-/// that its owner made private stays private, as it did when files were
-/// written in place.
-///
-/// This is best effort, like the collision checks of `device pull`. If the
-/// attributes of `destination` cannot be read, for example because an access
-/// control list denies it, the new file keeps its own permissions. If those
-/// of `partial` cannot be read by its path, they are read and narrowed
-/// through a descriptor where that is allowed, which also refuses a link or
-/// anything else that is not a regular file. Where it is not, the new file
-/// keeps its own permissions, as before, and its type is unknown, so it is
-/// moved whatever it is, also as before. Only someone who can write to the
-/// output directory can put such an entry there, and they could as well
-/// swap in anything just before the rename, which is done by path (#161).
-///
-/// # Errors
-/// Returns an error if `partial` is not a regular file, if its permissions,
-/// read by its path, need narrowing and that fails (see
-/// [`narrow_permissions`]), or if it cannot be moved
-pub fn move_into_place(partial: &Path, destination: &Path) -> Result<()> {
-    let new = fs::symlink_metadata(partial).ok();
-    if let Some(new) = &new {
-        anyhow::ensure!(
-            new.is_file(),
-            "{} is no longer a regular file",
-            partial.display()
-        );
-    }
-    if let Ok(earlier) = fs::symlink_metadata(destination)
-        && earlier.is_file()
-    {
-        let allowed = earlier.permissions().mode();
-        let fits = new.as_ref().is_some_and(|new| {
-            let mode = new.permissions().mode() & 0o7777;
-            mode & allowed == mode
-        });
-        if !fits {
-            let narrowed = narrow_permissions(partial, allowed)?;
-            // Where its mode was read by path and needs narrowing, it is not
-            // moved, rather than replace a private file with one that others
-            // can read. Where it is unknown, it is moved as it is, as before.
-            anyhow::ensure!(
-                narrowed || new.is_none(),
-                "Failed to narrow the permissions of {}: it can be opened neither for \
-                 reading nor for writing (#187)",
-                partial.display()
-            );
-        }
-    }
-    fs::rename(partial, destination)
-        .with_context(|| format!("Failed to move {} into place", destination.display()))
-}
-
-/// Removes the permission bits of `partial` that `allowed` does not have
-///
-/// The mode is read again and set through one descriptor, opened without
-/// following a link. Where another account can write to the output
-/// directory, it may swap `partial` between the steps, but whatever is there
-/// then only loses bits, and a link is refused (#183).
-///
-/// Returns `false`, changing nothing, if the attributes cannot be read
-/// through a descriptor: the file can be opened neither for reading nor for
-/// writing, as with a umask that leaves its owner no access, or an access
-/// control list denies them. Narrowing through the descriptor that wrote the
-/// file would avoid this (#187).
-///
-/// # Errors
-/// Returns an error if `partial` is a link or not a regular file, or if it
-/// cannot be opened or its permissions set for another reason
-fn narrow_permissions(partial: &Path, allowed: u32) -> Result<bool> {
-    let file = match open_without_following(partial) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to open {} to set its permissions",
-                    partial.display()
-                )
-            });
-        }
-    };
-    let Ok(metadata) = file.metadata() else {
-        return Ok(false);
-    };
-    anyhow::ensure!(
-        metadata.is_file(),
-        "{} is no longer a regular file",
-        partial.display()
-    );
-    let mode = metadata.permissions().mode() & 0o7777;
-    let narrowed = mode & allowed;
-    if narrowed != mode {
-        file.set_permissions(fs::Permissions::from_mode(narrowed))
-            .with_context(|| format!("Failed to set permissions on {}", partial.display()))?;
-    }
-    Ok(true)
-}
-
-/// Opens the file at `path` without following a link, for reading, or for
-/// writing if reading is denied
-///
-/// Through either, its owner can read and set its permissions, whatever its
-/// mode allows. Neither truncates it.
-fn open_without_following(path: &Path) -> io::Result<File> {
-    let open = |options: &mut OpenOptions| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
-        )]
-        let opened = options.custom_flags(IDENTITY_OPEN_FLAGS).open(path);
-        opened
-    };
-    open(OpenOptions::new().read(true)).or_else(|error| {
-        if error.kind() == ErrorKind::PermissionDenied {
-            open(OpenOptions::new().write(true))
-        } else {
-            Err(error)
-        }
-    })
-}
-
 /// Removes the temporary file `partial` after writing it failed with `error`
 ///
 /// The file may hold part of the data, decrypted, so a file that cannot be
 /// removed is added to the error rather than left behind silently. One being
 /// written when idig is stopped is still left behind (#139).
 pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
-    match fs::remove_file(partial) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`device backup` writes by path until step 3 of #198 moves it onto `AtomicFile`"
+    )]
+    let removed = fs::remove_file(partial);
+    match removed {
         Ok(()) => error,
         Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => error,
         Err(remove_error) => anyhow::anyhow!(
@@ -307,7 +93,7 @@ pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
 /// file. The second one must not silently replace the first, so a run checks
 /// each destination against the files it already wrote.
 ///
-/// A file is identified by its path or, when reading its attributes is
+/// A file is identified by its name or, when reading its attributes is
 /// denied, through a descriptor. Something at a destination that can be
 /// identified neither way may be a file from this run, so the file meant for
 /// that destination is refused. A file left there by an earlier run is then
@@ -331,29 +117,29 @@ pub struct WrittenFiles {
 }
 
 impl WrittenFiles {
-    /// Records that `local` now holds the file from `source`
+    /// Records that `name` in `dir` now holds the file from `source`
     ///
     /// Call this once the file is at its final name: some file systems, such
     /// as SMB shares without file IDs, derive the inode from the name. A file
     /// that cannot be identified is not recorded, and `written_to` then
-    /// refuses its path.
-    pub fn record(&mut self, local: &Path, source: &str) {
-        if let Ok(Some(identity)) = FileIdentity::of(local) {
+    /// refuses its name.
+    pub fn record(&mut self, dir: &Root, name: &Name, source: &str) {
+        if let Ok(Some(identity)) = dir.identity_of(name) {
             self.sources.insert(identity, source.to_owned());
         }
     }
 
-    /// Returns where the file this run already wrote to `local` came from,
-    /// if it wrote one
+    /// Returns where the file this run already wrote to `name` in `dir` came
+    /// from, if it wrote one
     ///
     /// # Errors
-    /// Returns an error if something at `local` cannot be identified, so that
+    /// Returns an error if something at `name` cannot be identified, so that
     /// it may be a file this run wrote
-    pub fn written_to(&self, local: &Path) -> Result<Option<&str>> {
-        let identity = FileIdentity::of(local).with_context(|| {
+    pub fn written_to(&self, dir: &Root, name: &Name) -> Result<Option<&str>> {
+        let identity = dir.identity_of(name).with_context(|| {
             format!(
                 "Failed to check whether {} holds a file written earlier in this run",
-                local.display()
+                dir.path_of(name).display()
             )
         })?;
         Ok(identity.and_then(|identity| self.sources.get(&identity).map(String::as_str)))
@@ -391,8 +177,9 @@ impl SourceDir {
     /// Returns an error if `dir` cannot be opened, or its attributes cannot
     /// be read for a reason other than a denial
     pub fn new(dir: &Path) -> Result<Self> {
-        let identity = open_dir(CWD, dir)
-            .and_then(|opened| identity_through(&opened))
+        let identity = open_dir(CWD, dir, OFlags::empty())
+            .map_err(io::Error::from)
+            .and_then(identity_through)
             .with_context(|| format!("Failed to check {}", dir.display()))?;
         Ok(Self {
             path: dir.to_path_buf(),
@@ -401,16 +188,18 @@ impl SourceDir {
     }
 
     /// Creates the output directory `output_dir` and its missing parents,
-    /// without creating anything inside this directory
+    /// without creating anything inside this directory, and opens it
     ///
     /// The longest part of `output_dir` that exists is checked first, and
     /// then each directory as it is created, before anything is created in
-    /// it. Links in `output_dir` are followed, as it is your choice.
+    /// it. Links in `output_dir` are followed, as it is your choice. The
+    /// directory that is opened is checked once more, through its
+    /// descriptor, so that nothing changed on the way to it in between.
     ///
     /// # Errors
     /// Returns an error if `output_dir` is this directory or inside it, or if
-    /// it cannot be created or checked
-    pub fn create_output_dir(&self, output_dir: &Path) -> Result<()> {
+    /// it cannot be created, checked or opened
+    pub fn create_output_dir(&self, output_dir: &Path) -> Result<Root> {
         let mut existing = output_dir;
         let mut missing = Vec::new();
         // Something whose attributes cannot be read, for example because an
@@ -438,7 +227,14 @@ impl SourceDir {
         let mut current = existing.to_path_buf();
         for component in missing.into_iter().rev() {
             current.push(component);
-            match fs::create_dir(&current) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the output directory is your choice, so links on the way to it are \
+                          followed; each directory is checked as it is created, but by \
+                          path (#200)"
+            )]
+            let created = fs::create_dir(&current);
+            match created {
                 Ok(()) => {}
                 // Created in the meantime, or `.` or `..`
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -453,10 +249,54 @@ impl SourceDir {
             }
             self.ensure_outside(&current, output_dir)?;
         }
-        Ok(())
+        let root = Root::open_ambient(output_dir)?;
+        let opened = root
+            .as_fd()
+            .try_clone_to_owned()
+            .with_context(|| format!("Failed to check {}", output_dir.display()))?;
+        self.ensure_outside_from(opened, output_dir)?;
+        Ok(root)
+    }
+
+    /// Fails if `dir`, a directory below the output directory, may be this
+    /// directory, so that nothing is created or written in it
+    ///
+    /// As in `ensure_outside`, a directory whose attributes cannot be read
+    /// through its descriptor is passed over: it is not this one, whose
+    /// attributes were read in the same way. If this one's could not be, it
+    /// may be this one, and is refused.
+    ///
+    /// # Errors
+    /// Returns an error if `dir` is or may be this directory, or its
+    /// attributes cannot be read for a reason other than a denial
+    pub fn ensure_not(&self, dir: &Root) -> Result<()> {
+        let identity = dir
+            .identity()
+            .with_context(|| format!("Failed to check {}", dir.path().display()))?;
+        match (self.identity, identity) {
+            (Some(source), Some(found)) if source == found => Err(anyhow::anyhow!(
+                "Refusing to write into the backup being read: {}",
+                dir.path().display()
+            )),
+            (None, None) => Err(anyhow::anyhow!(
+                "Failed to check whether {} is the backup being read: it denies reading its \
+                 attributes, like the backup",
+                dir.path().display()
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Fails if `dir`, or a directory above it, is this directory
+    fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
+        let opened = open_dir(CWD, or_current(dir), OFlags::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", dir.display()))?;
+        self.ensure_outside_from(opened, output_dir)
+    }
+
+    /// Fails if the directory open as `current`, or a directory above it, is
+    /// this directory
     ///
     /// The directories above are opened one at a time through `..`, which the
     /// system resolves from where each really is, after any links. No path is
@@ -466,18 +306,17 @@ impl SourceDir {
     /// A directory opened only to search it, as it cannot be read, may also
     /// deny reading its attributes. It is passed over: it is not this one,
     /// whose attributes were read in the same way. If this one's could not
-    /// be, it may be this one, and `dir` is refused. Nothing above a directory
-    /// that cannot be searched can be reached, so whether `dir` is inside this
-    /// directory is then not known, and it is refused.
-    fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
+    /// be, it may be this one, and `output_dir` is refused. Nothing above a
+    /// directory that cannot be searched can be reached, so whether
+    /// `output_dir` is inside this directory is then not known, and it is
+    /// refused.
+    fn ensure_outside_from(&self, mut current: OwnedFd, output_dir: &Path) -> Result<()> {
         let unknown = || {
             format!(
                 "Failed to check whether {} is inside the backup being read",
                 output_dir.display()
             )
         };
-        let mut current = open_dir(CWD, or_current(dir))
-            .with_context(|| format!("Failed to check {}", dir.display()))?;
         let mut below = None;
         for _ in 0..MAX_LEVELS {
             match identity_through(&current).with_context(unknown)? {
@@ -503,32 +342,12 @@ impl SourceDir {
                     );
                 }
             }
-            current = open_dir(&current, Path::new("..")).with_context(unknown)?;
+            current = open_dir(&current, "..", OFlags::empty())
+                .map_err(io::Error::from)
+                .with_context(unknown)?;
         }
         Err(anyhow::anyhow!(unknown()))
     }
-}
-
-/// The identity of the directory open as `dir`, or `None` if its attributes
-/// cannot be read even through it, as when it was opened only to search it
-fn identity_through(dir: &File) -> io::Result<Option<FileIdentity>> {
-    match dir.metadata() {
-        Ok(metadata) => Ok(Some(FileIdentity::from_metadata(&metadata))),
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Opens the directory at `path`, relative to the directory `at`, following
-/// links
-///
-/// It is opened for reading, or, if that is denied, only to search it.
-fn open_dir(at: impl AsFd, path: &Path) -> io::Result<File> {
-    let opened = match openat(&at, path, READ_DIR_FLAGS, Mode::empty()) {
-        Err(Errno::ACCESS) => openat(&at, path, SEARCH_DIR_FLAGS, Mode::empty()),
-        result => result,
-    }?;
-    Ok(File::from(opened))
 }
 
 /// Returns `path`, or `.` if it is empty, as the parent of a relative name is
@@ -540,60 +359,6 @@ fn or_current(path: &Path) -> &Path {
     }
 }
 
-/// Identifies a local file independently of the name used to reach it
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl FileIdentity {
-    /// The identity of the file at `path`, or `None` if nothing that this run
-    /// could have written is there
-    ///
-    /// An access control list can deny reading a file's attributes by its
-    /// path, but not through a descriptor for it, so the file is opened then.
-    /// A link is not followed: this run never writes one. Nor does a pipe
-    /// block the open.
-    ///
-    /// # Errors
-    /// Returns the error from reading the attributes if something is at
-    /// `path` but can be neither checked nor opened
-    fn of(path: &Path) -> io::Result<Option<Self>> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "`IDENTITY_OPEN_FLAGS` include `O_NOFOLLOW`"
-                )]
-                let opened = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(IDENTITY_OPEN_FLAGS)
-                    .open(path);
-                match opened {
-                    Ok(file) => file.metadata()?,
-                    // `O_NOFOLLOW` refuses a link with `ELOOP`.
-                    Err(open_error) if open_error.raw_os_error() == Some(libc::ELOOP) => {
-                        return Ok(None);
-                    }
-                    Err(_) => return Err(error),
-                }
-            }
-        };
-        Ok(Some(Self::from_metadata(&metadata)))
-    }
-
-    /// The identity of the file whose attributes are `metadata`
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-}
-
 /// Returns a temporary path next to `destination`, unique to process `pid`
 /// and `attempt`
 ///
@@ -601,7 +366,7 @@ impl FileIdentity {
 /// destination's name, though, and a path within about 20 bytes of macOS's
 /// 1024-byte limit then becomes too long (#142).
 pub fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
-    destination.with_file_name(format!(".idig-partial-{pid}-{attempt}"))
+    destination.with_file_name(partial_name(pid, attempt))
 }
 
 #[cfg(test)]
@@ -661,7 +426,7 @@ mod tests {
     }
 
     /// An output directory with a long path, near the limit on a path's
-    /// length, is checked and created (#159)
+    /// length, is checked, created and opened (#159)
     #[test]
     fn test_create_output_dir_accepts_a_long_path() -> Result<()> {
         let temp = TempDir::new()?;
@@ -676,90 +441,105 @@ mod tests {
         }
         fs::create_dir_all(&long)?;
 
-        source.create_output_dir(&long)?;
-        source.create_output_dir(&long.join("new"))?;
+        let existing = source.create_output_dir(&long)?;
+        let new = source.create_output_dir(&long.join("new"))?;
 
         assert!(long.join("new").is_dir());
+        assert_eq!(existing.path(), long);
+        assert_eq!(new.path(), long.join("new"));
         Ok(())
     }
 
-    /// Denies `rights`, which include reading attributes, on the file or link
-    /// at `path` itself, even to its owner
-    ///
-    /// `chmod` opens a pipe, which blocks, so a pipe is given the denial
-    /// through its directory instead.
-    #[cfg(target_os = "macos")]
-    fn deny(path: &Path, rights: &str) -> Result<()> {
-        use std::process::Command;
-        let status = Command::new("chmod")
-            .args(["-h", "+a", &format!("everyone deny {rights}")])
-            .arg(path)
-            .status()?;
-        anyhow::ensure!(status.success(), "chmod failed");
-        anyhow::ensure!(fs::symlink_metadata(path).is_err(), "still readable");
+    /// The directory that is opened is the one that was checked: one that
+    /// leads into the backup is refused even when it is opened, not only on
+    /// the way to it
+    #[cfg(unix)]
+    #[test]
+    fn test_create_output_dir_checks_what_it_opens() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let source = SourceDir::new(&backup)?;
+        let link = temp.path().join("link");
+        symlink(&backup, &link)?;
+
+        let result = source.create_output_dir(&link);
+
+        assert_eq!(
+            result.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Refusing to extract into the backup being read: {} is {} or inside it",
+                link.display(),
+                backup.display()
+            ))
+        );
         Ok(())
     }
 
-    /// Allows reading the attributes of everything in `dir` again
-    #[cfg(target_os = "macos")]
-    fn allow_attributes(dir: &Path) -> Result<()> {
-        use std::process::Command;
-        let status = Command::new("chmod").args(["-R", "-N"]).arg(dir).status()?;
-        anyhow::ensure!(status.success(), "chmod failed");
+    /// A directory below the output directory is refused where it is the
+    /// backup, and allowed elsewhere
+    #[test]
+    fn test_ensure_not_refuses_the_backup() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let other = temp.path().join("other");
+        fs::create_dir(&other)?;
+        let source = SourceDir::new(&backup)?;
+
+        let refused = source.ensure_not(&Root::open_ambient(&backup)?);
+        let allowed = source.ensure_not(&Root::open_ambient(&other)?);
+
+        assert_eq!(
+            refused.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Refusing to write into the backup being read: {}",
+                backup.display()
+            ))
+        );
+        assert!(allowed.is_ok(), "{allowed:?}");
         Ok(())
     }
 
-    /// Allows reading the attributes of everything in a directory again when
-    /// dropped, so that a test that fails or returns early leaves nothing that
-    /// cannot be removed
-    #[cfg(target_os = "macos")]
-    struct Denials<'a>(&'a Path);
-
-    #[cfg(target_os = "macos")]
-    impl Drop for Denials<'_> {
-        fn drop(&mut self) {
-            if let Err(error) = allow_attributes(self.0) {
-                eprintln!("{}: {error:#}", self.0.display());
-            }
-        }
-    }
-
-    /// A file whose attributes cannot be read is identified through a
-    /// descriptor, and a link whose attributes cannot be read is not
-    /// followed: it is not the file it leads to, and this run never writes a
-    /// link. A file that can be neither checked nor opened may be one from
-    /// this run, so it is an error, while nothing at all is not.
+    /// Where neither the backup nor a directory below the output directory
+    /// can be identified, the directory may be the backup, and is refused.
+    /// One that can be identified is not the backup, which cannot be.
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_identity_of_files_whose_attributes_are_denied() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        let dir = TempDir::new()?;
-        let file = dir.path().join("file.txt");
-        fs::write(&file, "data")?;
-        let expected = FileIdentity::of(&file)?;
-        let unreadable = dir.path().join("unreadable.txt");
-        fs::write(&unreadable, "data")?;
-        let link = dir.path().join("link.txt");
-        symlink(&file, &link)?;
-        let denials = Denials(dir.path());
-        deny(&file, "readattr")?;
-        deny(&unreadable, "read,readattr")?;
-        deny(&link, "readattr")?;
+    fn test_ensure_not_refuses_what_may_be_the_backup() -> Result<()> {
+        use crate::application::test_acl::{Denials, deny};
+        let temp = TempDir::new()?;
+        let backup = temp.path().join("backup");
+        fs::create_dir(&backup)?;
+        let hidden = temp.path().join("hidden");
+        fs::create_dir(&hidden)?;
+        let other = temp.path().join("other");
+        fs::create_dir(&other)?;
+        let denials = Denials(temp.path());
+        deny(&backup, "list,readattr")?;
+        deny(&hidden, "list,readattr")?;
 
-        let of_file = FileIdentity::of(&file);
-        let of_unreadable = FileIdentity::of(&unreadable);
-        let of_link = FileIdentity::of(&link);
-        let of_missing = FileIdentity::of(&dir.path().join("missing.txt"));
+        let checked = SourceDir::new(&backup).and_then(|source| {
+            Ok((
+                source.identity,
+                source.ensure_not(&Root::open_ambient(&hidden)?),
+                source.ensure_not(&Root::open_ambient(&other)?),
+            ))
+        });
         drop(denials);
 
-        assert!(expected.is_some());
-        assert_eq!(of_file?, expected);
+        let (identity, unknown, allowed) = checked?;
+        assert_eq!(identity, None);
         assert_eq!(
-            of_unreadable.map_err(|error| error.kind()),
-            Err(ErrorKind::PermissionDenied)
+            unknown.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Failed to check whether {} is the backup being read: it denies reading its \
+                 attributes, like the backup",
+                hidden.display()
+            ))
         );
-        assert_eq!(of_link?, None);
-        assert_eq!(of_missing?, None);
+        assert!(allowed.is_ok(), "{allowed:?}");
         Ok(())
     }
 
@@ -769,6 +549,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_create_output_dir_below_a_directory_whose_attributes_are_denied() -> Result<()> {
+        use crate::application::test_acl::{Denials, deny};
         let temp = TempDir::new()?;
         let root = fs::canonicalize(temp.path())?;
         let backup = root.join("backup");
@@ -829,6 +610,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_source_dir_whose_attributes_are_denied() -> Result<()> {
+        use crate::application::test_acl::{Denials, deny};
         let temp = TempDir::new()?;
         let backup = temp.path().join("backup");
         fs::create_dir(&backup)?;
@@ -838,10 +620,12 @@ mod tests {
         let source = SourceDir::new(&backup);
         let inside = source
             .as_ref()
-            .map(|source| source.create_output_dir(&backup.join("new")));
-        let outside = source
-            .as_ref()
-            .map(|source| source.create_output_dir(&temp.path().join("out")));
+            .map(|source| source.create_output_dir(&backup.join("new")).map(|_| ()));
+        let outside = source.as_ref().map(|source| {
+            source
+                .create_output_dir(&temp.path().join("out"))
+                .map(|_| ())
+        });
         drop(denials);
 
         assert_eq!(
@@ -866,6 +650,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_source_dir_that_cannot_be_identified() -> Result<()> {
+        use crate::application::test_acl::{Denials, deny};
         let temp = TempDir::new()?;
         let backup = temp.path().join("backup");
         fs::create_dir(&backup)?;
@@ -894,35 +679,6 @@ mod tests {
             );
         }
         assert!(!backup.join("new").exists());
-        Ok(())
-    }
-
-    /// Opening a pipe to identify it does not wait for a writer
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_identity_of_a_pipe_does_not_block() -> Result<()> {
-        use std::process::Command;
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-        let dir = TempDir::new()?;
-        // Files created in `dir` deny reading their attributes.
-        let denials = Denials(dir.path());
-        let denied = Command::new("chmod")
-            .args(["+a", "everyone deny readattr,file_inherit,only_inherit"])
-            .arg(dir.path())
-            .status()?;
-        anyhow::ensure!(denied.success(), "chmod failed");
-        let pipe = dir.path().join("pipe");
-        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
-        anyhow::ensure!(fs::symlink_metadata(&pipe).is_err(), "still readable");
-
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || sender.send(FileIdentity::of(&pipe)));
-        let identity = receiver.recv_timeout(Duration::from_secs(10));
-        drop(denials);
-
-        assert!(matches!(identity, Ok(Ok(Some(_)))), "{identity:?}");
         Ok(())
     }
 
@@ -966,225 +722,27 @@ mod tests {
         Ok(())
     }
 
-    /// Replacing an earlier file never lets more people read or write it
+    /// A temporary name that cannot be checked is reported, not taken
     #[cfg(unix)]
     #[test]
-    fn test_move_into_place_keeps_narrower_permissions() -> Result<()> {
+    fn test_unused_partial_path_reports_a_failed_check() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::fs::symlink;
         let output = TempDir::new()?;
-        let mode =
-            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
-        let new_file = |name: &str, permissions: u32| -> Result<PathBuf> {
-            let path = output.path().join(name);
-            fs::write(&path, name)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(permissions))?;
-            Ok(path)
-        };
+        // Without search permission, nothing in it can be checked.
+        let unsearchable = output.path().join("unsearchable");
+        fs::create_dir(&unsearchable)?;
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o600))?;
 
-        // An earlier copy that its owner made private stays private.
-        let private = new_file("private", 0o600)?;
-        move_into_place(&new_file("partial-1", 0o644)?, &private)?;
-        assert_eq!(mode(&private)?, 0o600);
-        assert_eq!(fs::read_to_string(&private)?, "partial-1");
+        let partial = unused_partial_path(&unsearchable.join("file"));
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o700))?;
 
-        // Otherwise the new file keeps its own permissions.
-        let open = new_file("open", 0o644)?;
-        move_into_place(&new_file("partial-2", 0o640)?, &open)?;
-        assert_eq!(mode(&open)?, 0o640);
-        let absent = output.path().join("absent");
-        move_into_place(&new_file("partial-3", 0o644)?, &absent)?;
-        assert_eq!(mode(&absent)?, 0o644);
-
-        // A link's own permissions say nothing about the file, and the file
-        // it points to is not the one being replaced.
-        let link = output.path().join("link");
-        symlink(&private, &link)?;
-        move_into_place(&new_file("partial-4", 0o666)?, &link)?;
-        assert_eq!(mode(&link)?, 0o666);
-        assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
-
-        // A new file that its owner cannot read is still narrowed, through
-        // a descriptor opened for writing.
-        let readable = new_file("readable", 0o600)?;
-        move_into_place(&new_file("partial-5", 0o244)?, &readable)?;
-        assert_eq!(mode(&readable)?, 0o200);
-
-        // One that can be opened neither way is not moved, rather than
-        // replacing a private file with one that others can read.
-        let private_again = new_file("private-again", 0o600)?;
-        let unopenable = new_file("partial-6", 0o044)?;
-        assert!(move_into_place(&unopenable, &private_again).is_err());
-        assert_eq!(fs::read_to_string(&private_again)?, "private-again");
-
-        // But one that needs no narrowing is not opened, so it is moved even
-        // if it cannot be opened, as with a umask that leaves its owner no
-        // access.
-        let private_too = new_file("private-too", 0o600)?;
-        move_into_place(&new_file("partial-7", 0o000)?, &private_too)?;
-        assert_eq!(mode(&private_too)?, 0o000);
-        Ok(())
-    }
-
-    /// The temporary file was created as a regular file, so anything else at
-    /// its path was swapped in, and is not moved into place, even where
-    /// nothing is replaced
-    #[cfg(unix)]
-    #[test]
-    fn test_move_into_place_refuses_anything_but_a_regular_file() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        use std::process::Command;
-        let output = TempDir::new()?;
-        let yours = output.path().join("yours");
-        fs::write(&yours, "yours")?;
-        let link = output.path().join("link");
-        symlink(&yours, &link)?;
-        let pipe = output.path().join("pipe");
-        anyhow::ensure!(Command::new("mkfifo").arg(&pipe).status()?.success());
-
-        for partial in [&link, &pipe] {
-            let destination = output.path().join("destination");
-
-            let result = move_into_place(partial, &destination);
-
-            assert!(result.is_err(), "{} was moved", partial.display());
-            assert!(fs::symlink_metadata(&destination).is_err());
-            assert!(fs::symlink_metadata(partial).is_ok());
-        }
-        Ok(())
-    }
-
-    /// A new file whose attributes cannot be read by its path, for example
-    /// because an access control list denies it, is still narrowed through a
-    /// descriptor where that is allowed. Where it is not, it is moved as it
-    /// is, as before.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_move_into_place_narrows_a_file_whose_attributes_are_denied() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::process::Command;
-        let output = TempDir::new()?;
-        let move_denied = |name: &str, permissions: u32| -> Result<(Result<()>, u32)> {
-            let destination = output.path().join(name);
-            fs::write(&destination, "earlier")?;
-            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-            let partial = output.path().join(format!("{name}.partial"));
-            fs::write(&partial, "new")?;
-            fs::set_permissions(&partial, fs::Permissions::from_mode(permissions))?;
-            let denied = Command::new("chmod")
-                .args(["+a", "everyone deny readattr"])
-                .arg(&partial)
-                .status()?;
-            anyhow::ensure!(denied.success(), "chmod failed");
-            anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
-
-            let result = move_into_place(&partial, &destination);
-            let allowed = Command::new("chmod").arg("-N").arg(&destination).status()?;
-            anyhow::ensure!(allowed.success(), "chmod failed");
-            let mode = fs::metadata(&destination)?.permissions().mode() & 0o777;
-            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-            anyhow::ensure!(fs::read_to_string(&destination)? == "new", "not moved");
-            Ok((result, mode))
-        };
-
-        for (name, permissions, expected) in [
-            // Readable, so its attributes can be read through a descriptor.
-            ("readable", 0o644, 0o600),
-            // Only writable, and macOS denies the attributes through a
-            // descriptor that is only open for writing.
-            ("writable", 0o200, 0o200),
-            // Neither readable nor writable, so it cannot be opened.
-            ("closed", 0o000, 0o000),
-        ] {
-            let (result, mode) = move_denied(name, permissions)?;
-            result?;
-            assert_eq!(mode, expected, "{name}");
-        }
-        Ok(())
-    }
-
-    /// A link whose own attributes cannot be read is not taken for a file
-    /// whose permissions are unknown: opening it refuses it, and the move
-    /// fails
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_move_into_place_refuses_a_link_whose_attributes_are_denied() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::fs::symlink;
-        use std::process::Command;
-        let output = TempDir::new()?;
-        let yours = output.path().join("yours");
-        fs::write(&yours, "yours")?;
-        let destination = output.path().join("destination");
-        fs::write(&destination, "earlier")?;
-        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-        let partial = output.path().join("partial");
-        symlink(&yours, &partial)?;
-        let denied = Command::new("chmod")
-            .args(["-h", "+a", "everyone deny readattr"])
-            .arg(&partial)
-            .status()?;
-        anyhow::ensure!(denied.success(), "chmod failed");
-        anyhow::ensure!(fs::symlink_metadata(&partial).is_err(), "still readable");
-
-        let result = move_into_place(&partial, &destination);
-        let allowed = Command::new("chmod")
-            .args(["-h", "-N"])
-            .arg(&partial)
-            .status()?;
-        anyhow::ensure!(allowed.success(), "chmod failed");
-
-        assert!(result.is_err());
-        assert!(fs::symlink_metadata(&destination)?.is_file());
-        assert_eq!(fs::read_to_string(&destination)?, "earlier");
-        Ok(())
-    }
-
-    /// `narrow_permissions` opens the file without following a link, so a
-    /// link swapped in after the check of the file's type is refused
-    #[cfg(unix)]
-    #[test]
-    fn test_narrow_permissions_refuses_a_link() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::fs::symlink;
-        let output = TempDir::new()?;
-        let yours = output.path().join("yours");
-        fs::write(&yours, "yours")?;
-        fs::set_permissions(&yours, fs::Permissions::from_mode(0o644))?;
-        let link = output.path().join("link");
-        symlink(&yours, &link)?;
-
-        let result = narrow_permissions(&link, 0o600);
-
-        assert!(result.is_err());
-        assert_eq!(fs::metadata(&yours)?.permissions().mode() & 0o777, 0o644);
-        Ok(())
-    }
-
-    /// Where another account can write to the output directory, it may swap
-    /// the temporary file for a link to one of your files. Its permissions are
-    /// read and set through one descriptor that does not follow the link, so
-    /// the file it leads to keeps its own (#183).
-    #[cfg(unix)]
-    #[test]
-    fn test_move_into_place_does_not_change_permissions_through_a_link() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::fs::symlink;
-        let output = TempDir::new()?;
-        let yours = output.path().join("yours");
-        fs::write(&yours, "yours")?;
-        fs::set_permissions(&yours, fs::Permissions::from_mode(0o644))?;
-        let destination = output.path().join("destination");
-        fs::write(&destination, "earlier")?;
-        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
-        let partial = output.path().join("partial");
-        symlink(&yours, &partial)?;
-
-        let result = move_into_place(&partial, &destination);
-
-        assert!(result.is_err());
-        assert_eq!(fs::metadata(&yours)?.permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::read_to_string(&destination)?, "earlier");
+        let partial = partial.err().map(|error| format!("{error:#}"));
+        assert!(
+            partial
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Failed to check")),
+            "{partial:?}"
+        );
         Ok(())
     }
 
@@ -1212,75 +770,6 @@ mod tests {
         // A file that is already gone needs no mention.
         let gone = discard_partial(&partial, anyhow::anyhow!("copy failed"));
         assert_eq!(format!("{gone:#}"), "copy failed");
-        Ok(())
-    }
-
-    /// Other errors than the expected "not found" and "already exists" are
-    /// reported, each saying which step failed
-    #[cfg(unix)]
-    #[test]
-    fn test_helpers_report_which_step_failed() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let output = TempDir::new()?;
-        // Without search permission, nothing in it can be checked.
-        let unsearchable = output.path().join("unsearchable");
-        fs::create_dir(&unsearchable)?;
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o600))?;
-        // Without write permission, nothing can be created in it.
-        let read_only = output.path().join("read-only");
-        fs::create_dir(&read_only)?;
-        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
-
-        let checked = create_dirs_below(output.path(), &unsearchable.join("a"), None);
-        let created = create_dirs_below(output.path(), &read_only.join("a"), None);
-        let partial = unused_partial_path(&unsearchable.join("file"));
-        for dir in [&unsearchable, &read_only] {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-
-        let message = |result: Result<_>| result.err().map(|error| format!("{error:#}"));
-        let checked = message(checked).unwrap_or_default();
-        assert!(checked.starts_with("Failed to check"), "{checked}");
-        let created = message(created).unwrap_or_default();
-        assert!(
-            created.starts_with("Failed to create directory"),
-            "{created}"
-        );
-        let partial = message(partial.map(|_| ())).unwrap_or_default();
-        assert!(partial.starts_with("Failed to check"), "{partial}");
-        Ok(())
-    }
-
-    /// Two runs into the same output may create the same new directory at
-    /// once; neither may fail because the other got there first
-    #[test]
-    fn test_create_dirs_below_tolerates_a_concurrent_creator() -> Result<()> {
-        use std::sync::{Arc, Barrier};
-        use std::thread;
-        let output = TempDir::new()?;
-        for round in 0..200 {
-            let dir = output.path().join(format!("round-{round}/DCIM/100APPLE"));
-            let barrier = Arc::new(Barrier::new(2));
-            let workers: Vec<_> = (0..2)
-                .map(|_| {
-                    let (output, dir, barrier) = (
-                        output.path().to_path_buf(),
-                        dir.clone(),
-                        Arc::clone(&barrier),
-                    );
-                    thread::spawn(move || {
-                        barrier.wait();
-                        create_dirs_below(&output, &dir, None).map_err(|error| format!("{error:#}"))
-                    })
-                })
-                .collect();
-            for worker in workers {
-                let created = worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("worker panicked"))?;
-                assert_eq!(created, Ok(()), "round {round}");
-            }
-        }
         Ok(())
     }
 }

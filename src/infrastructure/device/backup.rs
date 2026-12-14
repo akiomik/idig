@@ -144,6 +144,10 @@ fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
 /// # Errors
 /// Returns an error if the part that exists cannot be resolved by name (see
 /// [`resolve_existing`])
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = if path.is_absolute() {
         path.to_path_buf()
@@ -200,6 +204,10 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 /// # Errors
 /// Returns an error if `path` cannot be resolved, or if resolving it follows
 /// more than [`MAX_LINKS`] links that lead nowhere
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = absolute(path)?;
     for _ in 0..=MAX_LINKS {
@@ -494,6 +502,10 @@ fn device_dir(output_root: &Path, udid: &str) -> Result<PathBuf> {
 /// # Errors
 /// Returns an error if `backup_dir` cannot be created or made owner-only, or
 /// if the device may not back up into it
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) -> Result<()> {
     // The directories that do not exist yet, deepest first. Where another
     // error stops the walk, creating them fails too.
@@ -582,6 +594,10 @@ fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Resul
 /// link shares with a snapshot of the backup (#134, #180). As when the
 /// earlier file was written into, the new one keeps its nine permission
 /// bits, and is synced before it is reported written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 fn finalize_backup(
     backup_dir: &Path,
     device: &BackupDevice,
@@ -683,6 +699,10 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
 /// copied onto itself keeps its content. As in `extract`, only the data is
 /// copied, into a file only you can read and write: flags such as Finder's
 /// Locked would keep the new file from being renamed into place (#139).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
     let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = pending.pop() {
@@ -727,6 +747,10 @@ async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
 /// is a directory and `to` is not. Nothing is removed if `from` does not
 /// exist, or if `to` is `from` or holds it under any name. The delegate has
 /// already refused links at either end.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 async fn clear_move_destination(from: &Path, to: &Path) -> io::Result<()> {
     let source = fs::symlink_metadata(from).await?;
     let destination = match fs::symlink_metadata(to).await {
@@ -851,6 +875,10 @@ fn push_steps(pending: &mut Vec<Step>, path: &Path) {
 /// # Errors
 /// Returns an error if an entry cannot be read, or if resolving `path` follows
 /// more than [`MAX_LINKS`] links
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut pending = Vec::new();
     push_steps(&mut pending, &absolute(path)?);
@@ -905,6 +933,10 @@ fn entries_of(dir: &Path) -> io::Result<Vec<PathBuf>> {
 /// Each part of `path` that ends before its last name is a directory that
 /// resolving it passes through. Identities are compared rather than names, so
 /// names that differ only in case match on a case-insensitive volume.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+)]
 fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Result<bool> {
     for ancestor in path.ancestors().skip(usize::from(!including_itself)) {
         match std_fs::symlink_metadata(ancestor) {
@@ -959,6 +991,10 @@ impl BackupArea {
     /// Returns an error if the device's directory or Finder's backup
     /// directory, `protected_root`, cannot be read or listed, or if the device
     /// could change where either or one of Finder's backups leads
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    )]
     fn new(device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
         let device_target = identity(&std_fs::metadata(device_dir)?);
         for entry in visited_entries(device_dir)? {
@@ -1062,6 +1098,10 @@ impl BackupArea {
     }
 
     /// Walks up from `path` to the device's directory
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    )]
     fn check(&self, path: &Path, allow_device_dir: bool) -> io::Result<()> {
         let refuse =
             |why: String| io::Error::other(format!("Refusing to change {}: {why}", path.display()));

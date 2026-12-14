@@ -1,6 +1,7 @@
 //! Access to the contents of the files in a backup
 
 use anyhow::Result;
+use std::fs;
 use std::path::Path;
 
 use crate::domain::entities::File;
@@ -23,10 +24,14 @@ pub trait BackupFileSource {
     /// of your files
     fn has_data(&self, file: &File) -> Result<bool>;
 
-    /// Writes the contents of `file` to a new file at `destination`, where
-    /// nothing is yet
+    /// Writes the contents of `file` into `destination`, a new, empty file
+    /// open for writing
+    ///
+    /// The caller created `destination` where nothing was, with the
+    /// permissions it chose, and moves it into place once it is complete, or
+    /// removes it if this fails (#198).
     ///
     /// # Errors
     /// Returns an error if the data cannot be read, decoded, or written
-    fn write_file(&self, file: &File, destination: &Path) -> Result<()>;
+    fn write_file(&self, file: &File, destination: &mut fs::File) -> Result<()>;
 }

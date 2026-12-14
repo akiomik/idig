@@ -130,7 +130,7 @@ impl BackupFileSource for EncryptedBackup {
     }
 
     #[inline]
-    fn write_file(&self, file: &BackupFile, destination: &Path) -> Result<()> {
+    fn write_file(&self, file: &BackupFile, destination: &mut File) -> Result<()> {
         let file_key = FileKey::from_archive(file.metadata())?
             .context("The backup has no key for this file")?;
         let key = self
@@ -146,21 +146,9 @@ impl BackupFileSource for EncryptedBackup {
         let len = input.metadata()?.len();
         check_lengths(len, file_key.size)
             .with_context(|| format!("Failed to decrypt {}", source.display()))?;
-        // Only the current user can read decrypted data, as with the
-        // decrypted Manifest.db, also while it is being written.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`create_new` refuses whatever is at the path, a link included"
-        )]
-        let output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(destination)
-            .with_context(|| format!("Failed to create {}", destination.display()))?;
         decrypt(
             &mut BufReader::new(input),
-            &mut BufWriter::new(output),
+            &mut BufWriter::new(destination),
             &key,
             len,
             file_key.size,
@@ -294,6 +282,10 @@ impl Registry {
 }
 
 /// Removes a database and the journal files `SQLite` may have left next to it
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the decrypted copy of Manifest.db is kept by path in the temporary directory until step 4 of #198 changes how it is read"
+)]
 fn remove_database_files(path: &Path) {
     // Best effort: most of these files usually do not exist.
     for suffix in DATABASE_FILE_SUFFIXES {
@@ -353,6 +345,16 @@ mod tests {
         file_metadata(contents)
     }
 
+    /// Creates a new, empty file at `path`, as `extract` gives to
+    /// `write_file`
+    fn new_file(path: &Path) -> Result<File> {
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?)
+    }
+
     fn backup_file(id: &str, metadata: Vec<u8>) -> Result<BackupFile> {
         Ok(BackupFile::new(
             FileId::new(id)?,
@@ -374,7 +376,7 @@ mod tests {
         let manifest = backup.decrypt_manifest()?;
         let file = backup_file(id, metadata)?;
         let destination = temp.path().join("out.txt");
-        backup.write_file(&file, &destination)?;
+        backup.write_file(&file, &mut new_file(&destination)?)?;
 
         assert_eq!(read(manifest.path())?, manifest_db);
         assert!(backup.has_data(&file)?);
@@ -433,13 +435,13 @@ mod tests {
             let destination = temp.path().join("out.txt");
 
             let checked = backup.has_data(&file);
-            let written = backup.write_file(&file, &destination);
+            let written = backup.write_file(&file, &mut new_file(&destination)?);
 
             for result in [checked.map(|_| ()), written] {
                 let message = result.err().map_or_default(|e| format!("{e:#}"));
                 assert!(message.contains("symbolic link"), "{message}");
             }
-            assert!(!destination.exists());
+            assert_eq!(fs::metadata(&destination)?.len(), 0);
         }
         Ok(())
     }
@@ -470,52 +472,13 @@ mod tests {
         Ok(())
     }
 
-    /// The output is created with `create_new`, so whatever is already at its
-    /// path is refused rather than written, such as a file or link put there
-    /// after its path was chosen, even a link that leads nowhere (#119)
-    #[cfg(unix)]
-    #[test]
-    fn test_write_file_refuses_an_existing_destination() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        let temp = assert_fs::TempDir::new()?;
-        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
-        let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
-        let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
-        let file = backup_file(id, metadata)?;
-        let earlier = temp.path().join("earlier.txt");
-        fs::write(&earlier, "earlier")?;
-        let link = temp.path().join("link.txt");
-        symlink(&earlier, &link)?;
-        // A check that the path exists would follow this link and miss it.
-        let missing = temp.path().join("missing.txt");
-        let nowhere = temp.path().join("nowhere.txt");
-        symlink(&missing, &nowhere)?;
-
-        for destination in [&earlier, &link, &nowhere] {
-            let result = backup.write_file(&file, destination);
-
-            let message = result.err().map_or_default(|e| format!("{e:#}"));
-            assert!(
-                message.starts_with("Failed to create"),
-                "{}: {message}",
-                destination.display()
-            );
-            assert_eq!(fs::read_to_string(&earlier)?, "earlier");
-            assert!(!missing.try_exists()?);
-            assert_eq!(fs::read_link(&link)?, earlier);
-            assert_eq!(fs::read_link(&nowhere)?, missing);
-        }
-        Ok(())
-    }
-
-    /// A damaged file leaves no output behind (#119)
+    /// A damaged file writes nothing (#119)
     ///
-    /// The output is created with `create_new`, so an earlier file is never
-    /// emptied. Without the check of the lengths, a damaged file would leave
-    /// an empty or partial output behind. 32 bytes are whole AES blocks, so a
-    /// check for whole blocks alone would let them through, though they are
-    /// too long for the 15 bytes the backup lists. The intact file is written
-    /// first, so that the errors cannot come from a broken fixture.
+    /// Without the check of the lengths, a damaged file would write a partial
+    /// output. 32 bytes are whole AES blocks, so a check for whole blocks
+    /// alone would let them through, though they are too long for the 15
+    /// bytes the backup lists. The intact file is written first, so that the
+    /// errors cannot come from a broken fixture.
     #[test]
     fn test_damaged_file_creates_no_output() -> Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -524,7 +487,7 @@ mod tests {
         let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, metadata)?;
         let stored = temp.path().join(&id[..2]).join(id);
-        backup.write_file(&file, &temp.path().join("intact.txt"))?;
+        backup.write_file(&file, &mut new_file(&temp.path().join("intact.txt"))?)?;
 
         for len in [0, 15, 32] {
             fs::OpenOptions::new()
@@ -533,13 +496,13 @@ mod tests {
                 .set_len(len)?;
             let destination = temp.path().join(format!("out-{len}.txt"));
 
-            let result = backup.write_file(&file, &destination);
+            let result = backup.write_file(&file, &mut new_file(&destination)?);
 
             assert!(
                 result.is_err_and(|error| format!("{error:#}").contains("The encrypted data")),
                 "{len}"
             );
-            assert!(!destination.try_exists()?, "{len}");
+            assert_eq!(fs::metadata(&destination)?.len(), 0, "{len}");
         }
         Ok(())
     }
@@ -766,7 +729,11 @@ mod tests {
         let backup = EncryptedBackup::unlock(temp.path(), &secret(PASSWORD))?;
         let file = backup_file(id, archive(None, 1)?)?;
 
-        assert!(backup.write_file(&file, &temp.path().join("out")).is_err());
+        assert!(
+            backup
+                .write_file(&file, &mut new_file(&temp.path().join("out"))?)
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::path::Path;
+use std::fs::File;
 
 use crate::domain::value_objects::DeviceEntryKind;
 
@@ -28,8 +28,11 @@ pub trait DeviceFileSystem {
     )]
     async fn list_dir(&mut self, path: &str) -> Result<Vec<String>>;
 
-    /// Copies the file at `path` to a new file at `destination` on the host,
-    /// where nothing is yet, returning the number of bytes copied
+    /// Copies the file at `path` into `destination`, a new, empty file on the
+    /// host open for writing, returning the number of bytes copied
+    ///
+    /// The caller created `destination` where nothing was, and moves it into
+    /// place once it is complete, or removes it if this fails (#198).
     ///
     /// # Errors
     /// Returns an error if the file cannot be read or the destination cannot be written
@@ -37,5 +40,5 @@ pub trait DeviceFileSystem {
         async_fn_in_trait,
         reason = "This trait is only used internally and Send bounds are handled explicitly"
     )]
-    async fn copy_file(&mut self, path: &str, destination: &Path) -> Result<u64>;
+    async fn copy_file(&mut self, path: &str, destination: &mut File) -> Result<u64>;
 }

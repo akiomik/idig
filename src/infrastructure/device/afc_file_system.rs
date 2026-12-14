@@ -6,8 +6,8 @@ use idevice::afc::AfcClient;
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::house_arrest::HouseArrestClient;
 use idevice::provider::UsbmuxdProvider;
-use std::path::Path;
-use tokio::fs::OpenOptions;
+use std::fs::File;
+use tokio::fs::File as AsyncFile;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::domain::repositories::DeviceFileSystem;
@@ -98,7 +98,7 @@ impl DeviceFileSystem for AfcFileSystem {
     }
 
     #[inline]
-    async fn copy_file(&mut self, path: &str, destination: &Path) -> Result<u64> {
+    async fn copy_file(&mut self, path: &str, destination: &mut File) -> Result<u64> {
         let mut file = self
             .client
             .open(path, AfcFopenMode::RdOnly)
@@ -106,16 +106,11 @@ impl DeviceFileSystem for AfcFileSystem {
             .with_context(|| format!("Failed to open {path}"))?;
 
         let copied = async {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "`create_new` refuses whatever is at the path, a link included"
-            )]
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)
-                .await
-                .with_context(|| format!("Failed to create {}", destination.display()))?;
+            let mut output = AsyncFile::from_std(
+                destination
+                    .try_clone()
+                    .context("Failed to open the local copy for writing")?,
+            );
             let mut total: u64 = 0;
             loop {
                 let chunk = file
@@ -128,10 +123,13 @@ impl DeviceFileSystem for AfcFileSystem {
                 output
                     .write_all(&chunk)
                     .await
-                    .with_context(|| format!("Failed to write {}", destination.display()))?;
+                    .context("Failed to write the local copy")?;
                 total = total.saturating_add(u64::try_from(chunk.len())?);
             }
-            output.flush().await?;
+            output
+                .flush()
+                .await
+                .context("Failed to write the local copy")?;
             Ok::<u64, anyhow::Error>(total)
         }
         .await;
