@@ -12,7 +12,7 @@ use assert_fs::prelude::*;
 use rustix::fs::{OFlags, fcntl_setfl};
 use sea_orm::sqlx::sqlite::SqliteConnectOptions;
 use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
-use std::fs::read_to_string;
+use std::fs::{File, read_to_string};
 use std::io::{self, ErrorKind, PipeWriter, Write as _};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -235,7 +235,7 @@ async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Resu
 /// rest of the results is dropped and the search ends as it would have,
 /// rather than with a panic's 101 (#164)
 #[tokio::test]
-async fn test_search_exits_with_0_when_stdout_is_closed() -> Result<()> {
+async fn test_search_exits_with_0_when_the_reader_of_stdout_has_gone() -> Result<()> {
     let backup = TempDir::new()?;
     create_backup(backup.path()).await?;
 
@@ -351,6 +351,58 @@ fn test_list_exits_with_0_when_stderr_is_closed() -> Result<()> {
     Ok(())
 }
 
+/// Asserts that `output` is of a run that failed only because it could not
+/// write to stdout
+fn assert_stdout_failed(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("Error: Failed to write to stdout\n"),
+        "{stderr}"
+    );
+}
+
+/// With stdout closed, as by `>&-`, the results are thrown away and `list`
+/// exits with 0, as with `>/dev/null`
+///
+/// Rust opens `/dev/null` in place of a closed stdout before `main`, for
+/// reading and writing. idig cannot tell that from a stdout that a service
+/// has set to `/dev/null` on purpose, so it takes it as one (#172). Should
+/// Rust stop doing so, writing would fail with EBADF, and `list` with it.
+#[test]
+fn test_list_exits_with_0_when_stdout_is_closed() -> Result<()> {
+    let root = TempDir::new()?;
+
+    // The shell closes stdout for idig, which `Command` has no way to do.
+    let output = Command::new("/bin/sh")
+        .args(["-c", r#"exec "$0" list --backups-root "$1" >&-"#])
+        .arg(env!("CARGO_BIN_EXE_idig"))
+        .arg(root.path())
+        .output()?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    Ok(())
+}
+
+/// With stdout open only for reading, as by `1</dev/null`, the results are
+/// lost, so `list` fails rather than exit with 0 (#172)
+#[test]
+fn test_list_fails_when_stdout_is_read_only() -> Result<()> {
+    let root = TempDir::new()?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_idig"))
+        .arg("list")
+        .arg("--backups-root")
+        .arg(root.path())
+        .stdout(File::open("/dev/null")?)
+        .output()?;
+
+    assert_stdout_failed(&output);
+    Ok(())
+}
+
 /// Writes to `writer` until it is full, `size` bytes at a time
 fn fill(writer: &mut PipeWriter, size: usize) -> io::Result<()> {
     let bytes = vec![0; size];
@@ -384,11 +436,6 @@ fn test_list_fails_when_stdout_cannot_be_written() -> Result<()> {
         .output()?;
     drop(reader);
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.starts_with("Error: Failed to write to stdout\n"),
-        "{stderr}"
-    );
+    assert_stdout_failed(&output);
     Ok(())
 }
