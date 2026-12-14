@@ -306,6 +306,18 @@ impl Root {
         }
     }
 
+    /// The permission bits of the regular file at `name` in this directory,
+    /// or `None` if something else or nothing is there, or its attributes
+    /// cannot be read even through a descriptor
+    fn regular_file_mode(&self, name: &Name) -> Option<Mode> {
+        match self.stat_of(name) {
+            Ok(Some(stat)) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                Some(Mode::from_raw_mode(stat.st_mode))
+            }
+            _ => None,
+        }
+    }
+
     /// Opens the directories along `dirs` below this one, creating those that
     /// are missing, one at a time, and returns the last one
     ///
@@ -409,7 +421,11 @@ impl<'dir> AtomicFile<'dir> {
     /// Creates a new file at a temporary name in `dir`, to replace the file
     /// at `name` there
     ///
-    /// `mode` gives its permission bits, less those that the umask removes.
+    /// `mode` gives its permission bits, less those that the umask removes,
+    /// and less those that a regular file at `name` does not have. Such a
+    /// file's owner may have made it private, and the new file is then
+    /// private from the start, so that no one can open it while it is
+    /// written and keep reading it once it is in place (#201).
     /// A temporary name that something already has, such as a link that
     /// someone placed, is passed over, and so is `name` itself, even if it is
     /// named like a temporary file.
@@ -418,6 +434,10 @@ impl<'dir> AtomicFile<'dir> {
     /// Returns an error if no temporary name is free, or the file cannot be
     /// created or checked
     pub fn create(dir: &'dir Root, name: &Name, mode: Mode) -> Result<Self> {
+        // `commit` narrows it again, as the file at `name` may change.
+        let mode = dir
+            .regular_file_mode(name)
+            .map_or(mode, |earlier| mode.intersection(earlier));
         let pid = process::id();
         for attempt in 0..TEMP_NAME_ATTEMPTS {
             let temp = Name(partial_name(pid, attempt));
@@ -527,12 +547,9 @@ impl<'dir> AtomicFile<'dir> {
     /// Removes the bits of the new file's permissions that the file at its
     /// name, if a regular file is there, does not have
     fn narrow_permissions(&self) -> Result<()> {
-        let Ok(Some(earlier)) = self.dir.stat_of(&self.name) else {
+        let Some(earlier) = self.dir.regular_file_mode(&self.name) else {
             return Ok(());
         };
-        if FileType::from_raw_mode(earlier.st_mode) != FileType::RegularFile {
-            return Ok(());
-        }
         let context = || {
             format!(
                 "Failed to set the permissions of {}",
@@ -545,7 +562,7 @@ impl<'dir> AtomicFile<'dir> {
                 .with_context(context)?
                 .st_mode,
         );
-        let narrowed = mode.intersection(Mode::from_raw_mode(earlier.st_mode));
+        let narrowed = mode.intersection(earlier);
         if narrowed != mode {
             fchmod(&self.file, narrowed)
                 .map_err(io::Error::from)
@@ -1093,6 +1110,53 @@ mod tests {
                 temp.path().join("x").display()
             ))
         );
+        Ok(())
+    }
+
+    /// A new file that is to replace a regular file has at most its
+    /// permissions from the start, not only once it is moved into place.
+    /// Otherwise someone could open it while it is written, and keep reading
+    /// it after it is narrowed (#201).
+    #[test]
+    fn test_create_is_no_wider_than_the_file_it_replaces() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        let private = temp.path().join("private");
+        fs::write(&private, "earlier")?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+        symlink(&private, temp.path().join("link"))?;
+        let mode_when_created = |file_name: &str| -> Result<u32> {
+            let file = AtomicFile::create(&root, &name(file_name), Mode::from_raw_mode(0o666))?;
+            mode_of(&file.temp_path())
+        };
+
+        let reference = temp.path().join("reference");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&reference)?;
+        let unnarrowed = mode_of(&reference)?;
+
+        assert_eq!(mode_when_created("private")?, unnarrowed & 0o600);
+        // A link's own permissions say nothing about the file, and the file
+        // it points to is not the one being replaced.
+        assert_eq!(mode_when_created("link")?, unnarrowed);
+        assert_eq!(mode_when_created("absent")?, unnarrowed);
+
+        // A file whose owner cannot open it is still replaced, as the new
+        // file is written through the descriptor that created it.
+        let closed = temp.path().join("closed");
+        fs::write(&closed, "earlier")?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+        let mut file = AtomicFile::create(&root, &name("closed"), Mode::from_raw_mode(0o666))?;
+        assert_eq!(mode_of(&file.temp_path())?, 0o000);
+        file.file().write_all(b"new")?;
+        file.commit()?;
+        assert_eq!(mode_of(&closed)?, 0o000);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(fs::read_to_string(&closed)?, "new");
         Ok(())
     }
 
