@@ -1033,10 +1033,10 @@ const ASSUMED_FREE: u64 = 1 << 50;
 /// nothing out of its directory. Mode `0700` leaves that right to you,
 /// unless an access control list gives it to others, which idig leaves as it
 /// is and the README asks you to check. And whoever has it gains nothing by
-/// the move: what idig then changes is still only what is in that
-/// directory, as it never writes into a file that is there, nor follows a
-/// link. So it changes only what was in the device's directory, or what that
-/// someone could have put there while it still was.
+/// the move. idig then changes only what is in that directory, as it never
+/// writes into a file that is there, nor follows a link. And to move the
+/// directory, they must reach it inside the device's directory, so they
+/// could read what idig writes into it there as much as where they move it.
 #[derive(Debug)]
 struct DeviceDir {
     /// The device's directory, held open
