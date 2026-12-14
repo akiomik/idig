@@ -23,8 +23,8 @@
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fchmod, fstat, mkdirat, openat, renameat,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -93,8 +93,8 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
 /// (#200, #203). One written into with `--into-existing` passes on its own.
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
-/// The permission bits of a new output directory, less those the umask
-/// removes: open only to you (#200)
+/// The permission bits of a new output directory, whatever the umask: open
+/// only to you (#200)
 const NEW_OUTPUT_MODE: Mode = Mode::RWXU;
 
 /// The permission bits of a new directory, less those the umask removes
@@ -323,21 +323,21 @@ impl Root {
     /// This is the default for `extract` and `device pull` from 0.5.0
     /// (#200). Nothing that was there before is reached below the output
     /// directory, so no earlier file can be replaced, and nothing that
-    /// someone else put there is followed. The output directory gets the
-    /// permission bits `0700`, less the umask, and the access control
-    /// entries it inherited from the directory above are removed before
-    /// anything is created in it. So nothing created in it inherits any, and
-    /// only its permission bits decide who else can reach in (#203).
+    /// someone else put there is followed. The access control entries that
+    /// the output directory inherited from the directory above are removed
+    /// before anything is created in it, and it gets the permission bits
+    /// `0700`, whatever the umask. So nothing created in it inherits any
+    /// entries, and only its permission bits decide who else can reach in
+    /// (#203).
+    ///
     /// Until they are removed, those entries may let others in for an
-    /// instant. Anything they put in it then is refused, as the directory
-    /// must still be empty afterwards. So is a directory that is not yours,
-    /// which someone who can write to the directory above put in its place
-    /// before it was opened. Known gap: the directory could still end up
-    /// with permission bits that let others in. Entries that let others
-    /// change its permissions or owner could be used in that instant, and
-    /// an empty directory of yours with such bits could be put in its place.
-    /// A descriptor that someone opened in that instant may also still list
-    /// the names in it (#209).
+    /// instant, and someone who can write to the directory above can put
+    /// something else at its name before it is opened. So the directory
+    /// must still be empty afterwards, and yours. Its permission bits are
+    /// set afterwards, so whatever they were changed to in that instant does
+    /// not stay, and neither do those of an empty directory of yours that
+    /// was put in its place. Known gap: a descriptor that someone opened in
+    /// that instant may still list the names in it (#209).
     ///
     /// The part of `path` that exists is opened as with
     /// [`Root::open_ambient`], following links, as it is your choice. A link
@@ -401,7 +401,8 @@ impl Root {
             }
         }
         let output = current.open_new_dir(name)?;
-        output.ensure_yours()?;
+        // First, as an inherited entry may deny you reading the directory's
+        // attributes, or listing it, which the checks after need
         clear_access_control_list(output.fd.as_fd()).with_context(|| {
             format!(
                 "Failed to remove the access control entries that {} inherited, which is left \
@@ -409,6 +410,7 @@ impl Root {
                 path.display()
             )
         })?;
+        output.make_private()?;
         output.ensure_empty()?;
         check(&output)?;
         Ok(Self {
@@ -440,22 +442,34 @@ impl Root {
         Ok(Self { fd, path })
     }
 
-    /// Fails if this directory, which this run has just created, is not
-    /// yours, so that someone else put theirs in its place
-    fn ensure_yours(&self) -> Result<()> {
-        let owner = fstat(&self.fd)
+    /// Gives this directory, which this run has just created, the
+    /// permission bits `0700`, unless it has them, and fails if it is not
+    /// yours
+    ///
+    /// They are set whatever the umask, so that you can list the directory
+    /// even where the umask removes that, and whatever someone who could
+    /// change them before the inherited entries were removed set (#209). A
+    /// directory that is not yours was put in its place by someone else,
+    /// and is refused. Its access control entries may have been removed
+    /// already, where its owner let you do that.
+    fn make_private(&self) -> Result<()> {
+        let context = || format!("Failed to make {} private", self.path.display());
+        let stat = fstat(&self.fd)
             .map_err(io::Error::from)
-            .with_context(|| format!("Failed to check {}", self.path.display()))?
-            .st_uid;
-        if owner == geteuid().as_raw() {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
+            .with_context(context)?;
+        if stat.st_uid != geteuid().as_raw() {
+            return Err(anyhow::anyhow!(
                 "Someone else put a directory of theirs at {} in place of the new output \
                  directory; it is left there",
                 self.path.display()
-            ))
+            ));
         }
+        if Mode::from_raw_mode(stat.st_mode) != NEW_OUTPUT_MODE {
+            fchmod(&self.fd, NEW_OUTPUT_MODE)
+                .map_err(io::Error::from)
+                .with_context(context)?;
+        }
+        Ok(())
     }
 
     /// Fails if anything is in this directory, which this run has just
@@ -700,6 +714,9 @@ fn clear_access_control_list(fd: BorrowedFd<'_>) -> io::Result<()> {
 
 /// Whether `error`, from setting an access control list, means that the
 /// volume has none
+///
+/// Only for macOS, where the two codes differ, and the lists are removed.
+#[cfg(target_os = "macos")]
 fn has_no_access_control_lists(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP))
 }
@@ -1270,17 +1287,6 @@ mod tests {
         Ok(())
     }
 
-    /// The permission bits of a directory created with `0700` under the
-    /// current umask, from one created that way by the standard library
-    fn private_dir_mode(dir: &Path) -> Result<u32> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let reference = dir.join("reference-dir");
-        fs::DirBuilder::new().mode(0o700).create(&reference)?;
-        let mode = mode_of(&reference)?;
-        fs::remove_dir(&reference)?;
-        Ok(mode)
-    }
-
     /// A new output directory is created with the missing directories on
     /// the way to it, open only to you, and each is checked before anything
     /// is created in it
@@ -1296,7 +1302,7 @@ mod tests {
         })?;
 
         assert_eq!(root.path(), output);
-        assert_eq!(mode_of(&output)?, private_dir_mode(temp.path())?);
+        assert_eq!(mode_of(&output)?, 0o700);
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         assert_eq!(root.identity()?, Root::open_ambient(&output)?.identity()?);
         assert_eq!(
@@ -1383,18 +1389,32 @@ mod tests {
         Ok(())
     }
 
+    /// A new output directory gets the permission bits `0700`, whatever
+    /// they were, such as without reading it where the umask removes that
+    #[test]
+    fn test_make_private_sets_the_permission_bits() -> Result<()> {
+        let temp = TempDir::new()?;
+        for mode in [0o300, 0o755, 0o700] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode))?;
+            let root = Root::open_ambient(temp.path())?;
+            root.make_private()?;
+            assert_eq!(mode_of(temp.path())?, 0o700, "{mode:o}");
+            root.ensure_empty()?;
+        }
+        Ok(())
+    }
+
     /// A new output directory that is not yours is refused: someone else
     /// put theirs in its place
     #[test]
-    fn test_ensure_yours_refuses_a_directory_of_someone_else() -> Result<()> {
-        let temp = TempDir::new()?;
-        Root::open_ambient(temp.path())?.ensure_yours()?;
-        // The root directory is the system's, unless the tests run as root
+    fn test_make_private_refuses_a_directory_of_someone_else() -> Result<()> {
+        // The root directory is the system's, unless the tests run as root,
+        // when it is not to be changed
         if geteuid().is_root() {
             return Ok(());
         }
         assert_eq!(
-            message(Root::open_ambient(Path::new("/"))?.ensure_yours()),
+            message(Root::open_ambient(Path::new("/"))?.make_private()),
             Some(
                 "Someone else put a directory of theirs at / in place of the new output \
                  directory; it is left there"
@@ -1474,9 +1494,9 @@ mod tests {
         Ok(())
     }
 
-    /// An inherited entry that denies listing the new output directory,
-    /// even to you, is removed before the directory is checked to be empty,
-    /// which needs listing it
+    /// An inherited entry that denies listing the new output directory, and
+    /// reading its attributes, even to you, is removed before the directory
+    /// is checked, which needs both
     #[cfg(target_os = "macos")]
     #[test]
     fn test_create_new_ambient_where_listing_it_is_denied() -> Result<()> {
@@ -1485,7 +1505,10 @@ mod tests {
         let shared = temp.path().join("shared");
         fs::create_dir(&shared)?;
         let denied = Command::new("chmod")
-            .args(["+a", "everyone deny list,directory_inherit,only_inherit"])
+            .args([
+                "+a",
+                "everyone deny list,readattr,directory_inherit,only_inherit",
+            ])
             .arg(&shared)
             .status()?;
         anyhow::ensure!(denied.success(), "chmod failed");
@@ -1528,6 +1551,7 @@ mod tests {
 
     /// Only a volume without access control lists may fail to have one
     /// removed, as it has nothing to remove
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_only_a_volume_without_access_control_lists_has_none_to_remove() {
         for (errno, none) in [

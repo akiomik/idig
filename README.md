@@ -53,9 +53,8 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
    without the access control entries that the directory above it passes on,
    and refuses one that already exists. So nothing that was there before is
    replaced, and nothing that someone else put there is followed. Extracted
-   files are created with the permissions `0600`, whatever the backup stored.
-   Both are less your umask. To share a file, change its permissions
-   afterwards.
+   files are created with the permissions `0600`, less your umask, whatever
+   the backup stored. To share a file, change its permissions afterwards.
 
    To add files to an earlier extraction, pass `--into-existing`. Files with
    the same names are then replaced, also by files with the permissions

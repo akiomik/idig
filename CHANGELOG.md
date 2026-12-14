@@ -17,8 +17,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - **Breaking:** `extract` and `device pull` create their output directory,
   and refuse one that already exists unless `--into-existing` is given. The
-  new directory gets the permissions `0700`, less the umask, and none of the
-  access control entries that the directory above it passes on. `extract`
+  new directory gets the permissions `0700`, whatever the umask, and none of
+  the access control entries that the directory above it passes on. `extract`
   does this also when no file matches. Before, they wrote into an existing
   directory, and created a missing one with the usual permissions, which
   `extract` did only when a file matched
