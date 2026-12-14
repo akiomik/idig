@@ -8,20 +8,52 @@ use crate::{
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io::{self, LineWriter, Write as _};
+use std::os::fd::AsFd as _;
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-/// Writes `text` and a newline to `out`, which is stdout outside tests
+/// Returns a writer to stdout that reports every failure, for results
+///
+/// It writes through a duplicate of descriptor 1. Rust's own stdout takes
+/// EBADF for success, so results written to a stdout open only for reading,
+/// as with `1</dev/null`, would be lost while the command still exits with 0
+/// (#172). Writing to the duplicate fails with EBADF instead, which
+/// `write_line` returns.
+///
+/// It is made only when the results are about to be written. So `extract`,
+/// `device pull` and `device backup` still do their work, and only the
+/// summary is lost, as with `ls`, which fails when it writes.
+///
+/// A closed stdout, as with `>&-`, is not caught. Rust opens `/dev/null` in
+/// its place before `main`, for reading and writing, so results are thrown
+/// away as with `>/dev/null`. That cannot be told apart from a stdout that a
+/// service has set to `/dev/null` in the same way on purpose.
+///
+/// Each line is written when it ends, as Rust's stdout does.
+///
+/// # Errors
+///
+/// Returns a failure to duplicate descriptor 1, such as EMFILE when idig
+/// has too many files open
+#[inline]
+pub fn stdout() -> io::Result<LineWriter<fs::File>> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the one place that reaches stdout, to duplicate it"
+    )]
+    let stdout = io::stdout();
+    let duplicate = stdout.as_fd().try_clone_to_owned()?;
+    Ok(LineWriter::new(fs::File::from(duplicate)))
+}
+
+/// Writes `text` and a newline to `out`, which is `stdout()` outside tests
 ///
 /// Rust ignores SIGPIPE, so once the reader of stdout has gone, as `head`
 /// does when it has the lines it wants, writing fails with EPIPE instead of
 /// ending idig, and `println!` would panic (#164). The rest of the output is
 /// then dropped and the command goes on, so that it ends as it would have.
-///
-/// Rust's stdout turns EBADF, from a closed or read-only stdout, into
-/// success before this sees it, so such output is lost without an error
-/// (#172).
 ///
 /// # Errors
 ///
@@ -40,7 +72,12 @@ fn write_line(out: &mut impl io::Write, text: &impl Display) -> io::Result<()> {
 /// not stop it (#164). `println!` and `eprintln!` would panic instead.
 #[inline]
 pub fn print_message(text: &impl Display) {
-    let _ = write!(io::stderr(), "{text}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the one place that writes to stderr"
+    )]
+    let mut stderr = io::stderr();
+    let _ = write!(stderr, "{text}");
 }
 
 /// Returns `text` with the characters that could control a terminal, or

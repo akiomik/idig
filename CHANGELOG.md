@@ -41,6 +41,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Results written to a stdout that is open only for reading, as with
+  `1</dev/null`, are no longer lost while the command exits with 0. idig now
+  stops with "Failed to write to stdout" and exits with 1, as it already did
+  for other failures to write. `extract`, `device pull` and `device backup`
+  still do their work first; only the summary is lost. A closed stdout, as
+  with `>&-`, still throws the results away, as `>/dev/null` does: Rust opens
+  `/dev/null` in its place before idig starts
+  ([#172](https://github.com/akiomik/idig/issues/172),
+  [#220](https://github.com/akiomik/idig/pull/220)).
 - `extract` reports a file that the backup holds no data for as an error,
   unless the backup records the file as empty. Before, such a file was
   skipped like an empty file, so an extraction of a backup that lost the
