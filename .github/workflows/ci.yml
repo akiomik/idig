@@ -66,7 +66,7 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@v2.90.15
         with:
           tool: cargo-mutants@27.1.0
       # HEAD is the pull request merged into the base, and HEAD^1 is that
@@ -155,7 +155,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install zizmor
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@v2.90.15
         with:
           tool: zizmor@1.33.1
       # By default, zizmor skips files that a .gitignore excludes, and warns
@@ -178,7 +178,7 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.12
+        uses: taiki-e/install-action@v2.90.15
         with:
           tool: cargo-llvm-cov
       - name: Generate code coverage
