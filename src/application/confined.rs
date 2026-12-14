@@ -23,7 +23,8 @@
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat,
+    unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -326,6 +327,11 @@ impl Root {
     /// entries it inherited from the directory above are removed before
     /// anything is created in it. So nothing created in it inherits any, and
     /// only its permission bits decide who else can reach in (#203).
+    /// Until they are removed, those entries may let others in for an
+    /// instant. Anything they put in it then is refused, as the directory
+    /// must still be empty afterwards. Known gap: entries that let others
+    /// change its permissions or owner could be used in that instant too
+    /// (#209).
     ///
     /// The part of `path` that exists is opened as with
     /// [`Root::open_ambient`], following links, as it is your choice. A link
@@ -394,6 +400,7 @@ impl Root {
                 path.display()
             )
         })?;
+        output.ensure_empty()?;
         check(&output)?;
         Ok(Self {
             fd: output.fd,
@@ -422,6 +429,33 @@ impl Root {
             .map_err(io::Error::from)
             .with_context(|| format!("Failed to check {}", path.display()))?;
         Ok(Self { fd, path })
+    }
+
+    /// Fails if anything is in this directory, which this run has just
+    /// created, so that someone else put it there
+    fn ensure_empty(&self) -> Result<()> {
+        let context = || {
+            format!(
+                "Failed to check that the new output directory {} is empty",
+                self.path.display()
+            )
+        };
+        let entries = Dir::read_from(&self.fd)
+            .map_err(io::Error::from)
+            .with_context(context)?;
+        for entry in entries {
+            let entry = entry.map_err(io::Error::from).with_context(context)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                return Err(anyhow::anyhow!(
+                    "Someone else put {} in the new output directory {} before the access \
+                     control entries it inherited were removed; both are left there",
+                    String::from_utf8_lossy(name),
+                    self.path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Opens the directory `name` that this run has just created in this
@@ -1314,6 +1348,39 @@ mod tests {
             ))
         );
         assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
+        Ok(())
+    }
+
+    /// A new output directory that is not empty once its inherited access
+    /// control entries are removed is refused: someone else put something
+    /// in it
+    #[test]
+    fn test_ensure_empty_refuses_what_someone_else_put_there() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        root.ensure_empty()?;
+
+        for (planted, is_dir) in [(".hidden", false), ("dir", true)] {
+            let path = temp.path().join(planted);
+            if is_dir {
+                fs::create_dir(&path)?;
+            } else {
+                fs::write(&path, "")?;
+            }
+            assert_eq!(
+                message(Root::open_ambient(temp.path())?.ensure_empty()),
+                Some(format!(
+                    "Someone else put {planted} in the new output directory {} before the \
+                     access control entries it inherited were removed; both are left there",
+                    temp.path().display()
+                ))
+            );
+            if is_dir {
+                fs::remove_dir(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
         Ok(())
     }
 
