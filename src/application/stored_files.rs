@@ -15,7 +15,11 @@
 //! could be outdated by then (#198).
 
 use anyhow::{Context as _, Result, bail};
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+#[cfg(target_os = "macos")]
+use rustix::fs::openat;
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat};
+#[cfg(not(target_os = "macos"))]
+use rustix::fs::{ResolveFlags, openat2};
 use rustix::io::Errno;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -53,12 +57,12 @@ fn open_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno>
         Mode::empty(),
     );
     #[cfg(not(target_os = "macos"))]
-    let opened = rustix::fs::openat2(
+    let opened = openat2(
         dir,
         path,
         READ_FLAGS,
         Mode::empty(),
-        rustix::fs::ResolveFlags::NO_SYMLINKS,
+        ResolveFlags::NO_SYMLINKS,
     );
     opened
 }
@@ -115,19 +119,29 @@ impl BackupDir {
     /// Opens the backup's file at `name`, such as `Manifest.db`, for
     /// reading, or returns `None` if nothing is there
     ///
-    /// `name` is one that idig chose, not one from the backup. Finder stores
-    /// only regular files there, in real directories, so a symbolic link at
-    /// `name` or at a directory on the way is refused rather than followed,
-    /// and so is anything else at `name`. The file is checked through the
-    /// opened descriptor, which works even where reading its attributes by
-    /// its path is denied, and is what is then read.
+    /// Finder stores only regular files there, in real directories, so a
+    /// symbolic link at `name` or at a directory on the way is refused rather
+    /// than followed, and so is anything else at `name`. The file is checked
+    /// through the opened descriptor, which works even where reading its
+    /// attributes by its path is denied, and is what is then read.
+    ///
+    /// `name` is written in idig, not taken from the backup, which the
+    /// `'static` lifetime ensures: such a name could hold `..`, which leads
+    /// out of the backup without a link.
     ///
     /// # Errors
     /// Returns an error if a symbolic link or something other than a regular
     /// file is at `name`, a link or something other than a directory is on
     /// the way, or it cannot be opened
     #[inline]
-    pub fn open_file(&self, name: &str) -> Result<Option<File>> {
+    pub fn open_file(&self, name: &'static str) -> Result<Option<File>> {
+        self.open_below(name)
+    }
+
+    /// Opens the file at `name` below the backup as [`BackupDir::open_file`]
+    /// does, where `name` holds only names that idig made: never `..`, and
+    /// not starting with `/`
+    fn open_below(&self, name: &str) -> Result<Option<File>> {
         let path = self.path.join(name);
         let fd = match open_without_links(self.fd.as_fd(), name) {
             Ok(fd) => fd,
@@ -169,7 +183,8 @@ impl BackupDir {
     /// opened, for example because permission is denied
     #[inline]
     pub fn stored_file(&self, id: &FileId) -> Result<Option<File>> {
-        self.open_file(&stored_name(id))
+        // A `FileId` holds 40 hexadecimal digits only
+        self.open_below(&stored_name(id))
     }
 }
 

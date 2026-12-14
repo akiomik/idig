@@ -44,4 +44,9 @@ exclude_re = [
     # functions, whose mutants name no function, are matched.
     '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/stored_files\.rs:\d+:\d+: replace \| with \^$',
+    # Equivalent mutant: on the macOS that runs the tests, the check passes,
+    # so a stand-in that always passes cannot be told apart. What decides
+    # is `check`, which is tested with the answers of each older kernel
+    # (#198).
+    '^src/application/system\.rs:\d+:\d+: replace ensure_supported -> Result<\(\)> with Ok\(\(\)\)$',
 ]

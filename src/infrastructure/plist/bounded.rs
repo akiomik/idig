@@ -303,7 +303,7 @@ pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 /// grow with it: a crafted list of this size may hold a billion values and
 /// 4 GiB of strings and data. Read into a type of the fields it needs,
 /// rather than a `plist::Value`, so that only those are kept.
-pub const FILE_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+pub const FILE_SIZE_LIMIT: u64 = 256 << 20;
 
 /// Reads the property list that `file` holds as `T`, as [`from_bytes`] does,
 /// once it is read into memory, where seeking costs nothing (#175)
