@@ -44,4 +44,8 @@ exclude_re = [
     # functions, whose mutants name no function, are matched.
     '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/stored_files\.rs:\d+:\d+: replace \| with \^$',
+    # The stand-in for `Volume::of` on systems other than macOS is not built
+    # where mutants run, so its mutant is always missed. The same mutant of
+    # the macOS version does not build, as a `Volume` has no default (#212).
+    '^src/application/confined\.rs:\d+:\d+: replace Volume::of -> io::Result<Option<Self>> with Ok\(Some\(Default::default\(\)\)\)$',
 ]
