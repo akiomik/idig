@@ -231,9 +231,12 @@ async fn run_device_command(
                 })
                 .await;
             print_message(&"\n");
+            // A failed backup is reported as such, even where stdout could
+            // not be reached either.
+            let summary = summary?;
 
             display_service
-                .display_backup_summary(&mut stdout().context(STDOUT_FAILED)?, &summary?)
+                .display_backup_summary(&mut stdout().context(STDOUT_FAILED)?, &summary)
                 .context(STDOUT_FAILED)?;
         }
     }
