@@ -25,7 +25,7 @@ use std::process;
 /// How many temporary names to try before giving up on a file
 const PARTIAL_NAME_ATTEMPTS: u32 = 100;
 
-/// How many directories `SourceDir::ensure_outside` walks up, at most
+/// How many directories `SourceDir::ensure_outside_from` walks up, at most
 ///
 /// No directory is nearly this deep. The limit only ends a walk that a file
 /// system's `..` sends round in a circle.
@@ -211,7 +211,7 @@ impl SourceDir {
     /// Fails if `dir`, a directory below the output directory, may be this
     /// directory, so that nothing is created or written in it
     ///
-    /// As in `ensure_outside`, a directory whose attributes cannot be read
+    /// As in `ensure_outside_from`, a directory whose attributes cannot be read
     /// through its descriptor is passed over: it is not this one, whose
     /// attributes were read in the same way. If this one's could not be, it
     /// may be this one, and is refused.

@@ -35,6 +35,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   copy is not carried over, which
   [#203](https://github.com/akiomik/idig/issues/203) tracks
   ([#202](https://github.com/akiomik/idig/pull/202)).
+- `extract` and `device pull` create the directories missing on the way to
+  the output directory through the one above each, and open each one they
+  created without following a link. Before, they created them by path. So
+  someone who could swap a directory on the way for a link at that moment
+  could make them create directories where the link led, and `extract` could
+  create an empty directory inside the backup it reads before refusing it.
+  Links that are already on the way to the output directory are still
+  followed, which [#200](https://github.com/akiomik/idig/issues/200) tracks
+  ([#TBD](https://github.com/akiomik/idig/pull/TBD)).
 - `extract` and `device pull` open each directory below the output directory
   through the one above it, refusing a symbolic link, and create, check,
   replace and remove files through it by name. Before, they checked a path and
