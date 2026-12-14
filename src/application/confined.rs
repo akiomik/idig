@@ -724,8 +724,8 @@ fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
 ///   refuse most of them.
 /// - The server of a network share can read whatever is written to it.
 ///
-/// A drive attached while someone else was logged in is refused too.
-/// `--into-existing` can still write there.
+/// A drive that someone else attached is refused too. `--into-existing`
+/// can still write there.
 #[derive(Debug)]
 #[cfg_attr(
     all(not(target_os = "macos"), not(test)),

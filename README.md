@@ -58,9 +58,9 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
 
    idig also refuses to create the output directory on a volume that someone
    else mounted, such as a disk image that they attached, as they could read
-   what is written there. A drive that someone else attached while they were
-   logged in counts as theirs. To write there anyway, create the directory
-   yourself and pass `--into-existing`. On a volume that keeps no
+   what is written there. A drive that someone else attached counts as
+   theirs too. To write there anyway, create the directory yourself and pass
+   `--into-existing`. On a volume that keeps no
    permissions, such as a FAT or exFAT drive, anyone who can reach the volume
    can read the output directory, whoever attached it.
 
