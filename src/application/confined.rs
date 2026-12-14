@@ -22,6 +22,8 @@
 //! works, even one longer than the system allows for a path (#142).
 
 use anyhow::{Context as _, Result};
+#[cfg(target_os = "macos")]
+use rustix::fs::fstatfs;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, chmodat, fstat, mkdirat, openat, renameat,
     statat, unlinkat,
@@ -30,9 +32,13 @@ use rustix::io::Errno;
 use rustix::path::Arg;
 use rustix::process::geteuid;
 use std::ffi::OsStr;
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
@@ -102,11 +108,27 @@ const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
 
 /// One name in a directory: not empty, `.` or `..`, and without `/` or NUL
 ///
-/// Only [`RelPath`] and [`AtomicFile`] make one.
+/// Only [`Name::parse`], [`RelPath`] and [`AtomicFile`] make one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name(String);
 
 impl Name {
+    /// Returns `text` as one name in a directory
+    ///
+    /// # Errors
+    /// Returns an error if `text` is empty, `.` or `..`, or holds `/` or NUL
+    pub fn parse(text: &str) -> Result<Self> {
+        anyhow::ensure!(
+            !matches!(text, "" | "." | ".."),
+            "Refusing \"{text}\" as a name in a directory"
+        );
+        anyhow::ensure!(
+            !text.contains(['/', '\0']),
+            "Refusing a name with / or a NUL character: {text}"
+        );
+        Ok(Self(text.to_owned()))
+    }
+
     /// The name as text
     pub fn as_str(&self) -> &str {
         &self.0
@@ -144,6 +166,13 @@ impl RelPath {
             .map(|part| Name(part.to_owned()))
             .collect();
         Ok(Self { names })
+    }
+
+    /// This path, below the directory `name` instead
+    #[must_use]
+    pub fn below(mut self, name: Name) -> Self {
+        self.names.insert(0, name);
+        self
     }
 
     /// Returns `path`, the path of a file below a directory, as the path of
@@ -343,20 +372,35 @@ impl Root {
     /// [`Root::open_ambient`], following links, as it is your choice. A link
     /// that someone who can write to a directory on the way put there can
     /// still decide where the new directory is made, but not what it
-    /// replaces. Known gap: where it is made can include a volume whose
-    /// permissions do not keep it private, such as a disk image that they
-    /// attached, or a FAT or exFAT volume (#212). Each missing directory is created
-    /// through the one above it and opened without following a link, also
-    /// one that someone else created in the meantime. Anything at the output
-    /// directory's own name is refused, even if it appears only after `path`
-    /// was looked at. `check` is called with each directory before anything
-    /// is created in it, and with the last.
+    /// replaces. Each missing directory is created through the one above it
+    /// and opened without following a link, also one that someone else
+    /// created in the meantime. Anything at the output directory's own name
+    /// is refused, even if it appears only after `path` was looked at.
+    /// `check` is called with each directory before anything is created in
+    /// it, and with the last.
+    ///
+    /// Such a link could also lead to a volume that someone else mounted,
+    /// such as a disk image that they attached, where they can read whatever
+    /// is written. So each directory's volume is checked before anything is
+    /// created in it, and so is that of the new directory itself, which
+    /// covers a volume mounted at its name (#212). See [`Volume`] for what
+    /// passes.
     ///
     /// # Errors
     /// Returns an error if anything is at `path`, `path` ends in `..`, a
-    /// directory cannot be created, opened or checked, its inherited access
-    /// control entries cannot be removed, or `check` fails
+    /// directory cannot be created, opened or checked, a directory is on a
+    /// volume that someone else mounted, its inherited access control
+    /// entries cannot be removed, or `check` fails
     pub fn create_new_ambient(path: &Path, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
+        Self::create_new_ambient_for(geteuid().as_raw(), path, check)
+    }
+
+    /// [`Root::create_new_ambient`] for the user `you`, which tests vary
+    fn create_new_ambient_for(
+        you: u32,
+        path: &Path,
+        check: impl Fn(&Self) -> Result<()>,
+    ) -> Result<Self> {
         let already_exists = || {
             anyhow::anyhow!(
                 "Output directory already exists: {}; name a new one, or pass \
@@ -372,6 +416,7 @@ impl Root {
             return Err(already_exists());
         };
         let mut current = Self::open_ambient(existing)?;
+        current.ensure_on_a_volume_of(you)?;
         check(&current)?;
         for component in missing.into_iter().rev() {
             current = match component {
@@ -389,6 +434,7 @@ impl Root {
                 // really is
                 other => current.open_ambient_dir(other.as_os_str())?,
             };
+            current.ensure_on_a_volume_of(you)?;
             check(&current)?;
         }
         match mkdirat(&current.fd, name, NEW_OUTPUT_MODE) {
@@ -401,7 +447,13 @@ impl Root {
             }
         }
         let output = current.open_new_dir(name)?;
-        // First, as an inherited entry may deny you reading the directory's
+        output.ensure_on_a_volume_of(you).with_context(|| {
+            format!(
+                "Refusing the new output directory {}, which is left there",
+                path.display()
+            )
+        })?;
+        // Then, as an inherited entry may deny you reading the directory's
         // attributes, or listing it, which the checks after need
         clear_access_control_list(output.fd.as_fd()).with_context(|| {
             format!(
@@ -442,6 +494,14 @@ impl Root {
         Ok(Self { fd, path })
     }
 
+    /// Fails if this directory is on a volume that someone other than root
+    /// or `you` mounted (#212)
+    fn ensure_on_a_volume_of(&self, you: u32) -> Result<()> {
+        let volume = Volume::of(self.fd.as_fd())
+            .with_context(|| format!("Failed to check the volume of {}", self.path.display()))?;
+        volume.map_or(Ok(()), |volume| volume.ensure_mounted_by(you, &self.path))
+    }
+
     /// Gives this directory, which this run has just created, the
     /// permission bits `0700`, unless it has them, and fails if it is not
     /// yours
@@ -451,7 +511,9 @@ impl Root {
     /// change them before the inherited entries were removed set (#209). A
     /// directory that is not yours was put in its place by someone else,
     /// and is refused. Its access control entries may have been removed
-    /// already, where its owner let you do that.
+    /// already, where its owner let you do that. On a volume that ignores
+    /// ownership, everything is reported as yours, so this check finds
+    /// nothing there (#212).
     fn make_private(&self) -> Result<()> {
         let context = || format!("Failed to make {} private", self.path.display());
         let stat = fstat(&self.fd)
@@ -668,6 +730,85 @@ fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
         existing = parent;
     }
     (existing, missing)
+}
+
+/// The volume that a directory is on, as `fstatfs` reports it (#212)
+///
+/// A new output directory is refused on a volume that someone other than
+/// root or you mounted, such as a disk image that they attached: they can
+/// read whatever is written there, through the image file or by attaching
+/// it again with ownership ignored. A volume that root or you mounted
+/// passes: the system's own, and the drives that you attach. That does not
+/// make such a volume keep the directory private:
+///
+/// - A FAT or exFAT volume keeps no permissions or access control lists.
+/// - A volume that ignores ownership, as external drives often do, reports
+///   everything on it as yours. It is not refused for that, as that would
+///   refuse most of them.
+/// - The server of a network share can read whatever is written to it.
+/// - Root's volumes pass because root can read everything anyway. That
+///   says nothing of who can read the image, drive or share behind such a
+///   volume, such as a network share that the automounter mounted.
+///
+/// A drive that someone else attached is refused too. `--into-existing`
+/// can still write there.
+///
+/// The check is made while the output directory is created, not later. A
+/// volume mounted below the output directory afterwards is not checked:
+/// mounting one there takes reaching into the output directory, which its
+/// permissions refuse to others on a volume that keeps them. Where they do
+/// not, as above, whoever can mount there can read the output anyway.
+#[derive(Debug)]
+struct Volume {
+    /// The user who mounted it: root for the system's own volumes
+    owner: u32,
+    /// Where it is mounted, for messages
+    mount_point: PathBuf,
+}
+
+impl Volume {
+    /// The volume of the directory open as `fd`, or `None` on a system that
+    /// does not say who mounted a volume, as Linux, where only tests run
+    #[cfg(target_os = "macos")]
+    fn of(fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
+        let stat = fstatfs(fd)?;
+        let mount_point = stat
+            .f_mntonname
+            .iter()
+            .map(|&byte| u8::from_ne_bytes(byte.to_ne_bytes()))
+            .take_while(|&byte| byte != 0)
+            .collect();
+        Ok(Some(Self {
+            owner: stat.f_owner,
+            mount_point: PathBuf::from(OsString::from_vec(mount_point)),
+        }))
+    }
+
+    /// The volume of the directory open as `fd`, or `None` on a system that
+    /// does not say who mounted a volume, as Linux, where only tests run
+    #[cfg(not(target_os = "macos"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the same signature as on macOS, where it can fail"
+    )]
+    fn of(_fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    /// Fails unless root or `you` mounted this volume, which `dir` is on
+    fn ensure_mounted_by(&self, you: u32, dir: &Path) -> Result<()> {
+        if self.owner == 0 || self.owner == you {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!(
+            "{} is on a volume that someone else (user ID {}) mounted at {}, who could read \
+             whatever is written there; name an output directory on a volume that you or the \
+             system mounted",
+            dir.display(),
+            self.owner,
+            self.mount_point.display()
+        ))
+    }
 }
 
 /// Removes every entry from the access control list of the file or
@@ -1083,6 +1224,58 @@ mod tests {
         Ok(())
     }
 
+    /// A name such as a domain's is taken as it is, with spaces, dots or
+    /// backslashes, but only if it is one name in a directory (#152)
+    #[test]
+    fn test_name_parse_takes_one_name_only() -> Result<()> {
+        for text in [
+            "HomeDomain",
+            "AppDomain-com.example",
+            "with space",
+            " ",
+            "...",
+            ".hidden",
+            "a\\b",
+            "\u{e9}",
+        ] {
+            assert_eq!(Name::parse(text)?, name(text), "{text:?}");
+        }
+        for text in ["", ".", ".."] {
+            assert_eq!(
+                message(Name::parse(text)),
+                Some(format!("Refusing \"{text}\" as a name in a directory")),
+                "{text:?}"
+            );
+        }
+        for text in ["a/b", "/", "/a", "a/", "../a", "a\0b", "\0"] {
+            assert_eq!(
+                message(Name::parse(text)),
+                Some(format!("Refusing a name with / or a NUL character: {text}")),
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `below` puts a path below a directory, as the first of its names, and
+    /// keeps the rest in order (#152)
+    #[test]
+    fn test_rel_path_below_a_name() -> Result<()> {
+        assert_eq!(
+            RelPath::parse("Library/Preferences")?.below(name("HomeDomain")),
+            RelPath::parse("HomeDomain/Library/Preferences")?
+        );
+        assert_eq!(
+            RelPath::default().below(name("HomeDomain")),
+            RelPath::parse("HomeDomain")?
+        );
+        assert_eq!(
+            RelPath::parse("b")?.below(name("a")).below(name("top")),
+            RelPath::parse("top/a/b")?
+        );
+        Ok(())
+    }
+
     /// A file's identity is its device and inode as the system reports them
     /// elsewhere, so that files on different volumes are told apart
     #[test]
@@ -1467,6 +1660,142 @@ mod tests {
                     .to_owned()
             )
         );
+        Ok(())
+    }
+
+    /// A volume that root or you mounted passes, and one that someone else
+    /// mounted is refused (#212)
+    #[test]
+    fn test_ensure_mounted_by_refuses_a_volume_of_someone_else() {
+        let volume = |owner| Volume {
+            owner,
+            mount_point: PathBuf::from("/Volumes/Theirs"),
+        };
+        let dir = Path::new("/Volumes/Theirs/way");
+
+        assert!(volume(0).ensure_mounted_by(501, dir).is_ok());
+        assert!(volume(501).ensure_mounted_by(501, dir).is_ok());
+        assert_eq!(
+            message(volume(502).ensure_mounted_by(501, dir)),
+            Some(
+                "/Volumes/Theirs/way is on a volume that someone else (user ID 502) mounted at \
+                 /Volumes/Theirs, who could read whatever is written there; name an output \
+                 directory on a volume that you or the system mounted"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// The system's own volumes, which root mounted, pass whoever asks (#212)
+    #[test]
+    fn test_ensure_on_a_volume_of_passes_the_systems_volumes() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+
+        root.ensure_on_a_volume_of(geteuid().as_raw().saturating_add(1))
+    }
+
+    /// A new output directory is not made on a volume that someone else
+    /// mounted, such as a disk image that they attached, even through a
+    /// link, and nothing is created there. On one that you mounted, it is
+    /// (#212).
+    ///
+    /// The images are attached by you, so someone else is a user ID one
+    /// more than yours.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_refuses_a_volume_someone_else_mounted() -> Result<()> {
+        let you = geteuid().as_raw();
+        // The images would be root's, which pass whoever asks
+        if you == 0 {
+            return Ok(());
+        }
+        let someone_else = you.saturating_add(1);
+        for file_system in ["APFS", "MS-DOS"] {
+            let image = DiskImage::attach(file_system)?;
+            let temp = TempDir::new()?;
+            let link = temp.path().join("link");
+            symlink(&image.mount, &link)?;
+            let output = link.join("way").join("out");
+
+            let refused = Root::create_new_ambient_for(someone_else, &output, |_| Ok(()));
+
+            assert_eq!(
+                message(refused),
+                Some(format!(
+                    "{} is on a volume that someone else (user ID {you}) mounted at {}, who \
+                     could read whatever is written there; name an output directory on a \
+                     volume that you or the system mounted",
+                    link.display(),
+                    fs::canonicalize(&image.mount)?.display()
+                )),
+                "{file_system}"
+            );
+            assert!(!image.mount.join("way").try_exists()?, "{file_system}");
+            // A volume mounted at a directory's own name is found through
+            // the directory, as for the new output directory itself
+            assert!(
+                Root::open_ambient(&image.mount)?
+                    .ensure_on_a_volume_of(someone_else)
+                    .is_err(),
+                "{file_system}"
+            );
+            Root::create_new_ambient_for(you, &output, |_| Ok(()))?;
+            assert!(
+                fs::symlink_metadata(image.mount.join("way").join("out"))?.is_dir(),
+                "{file_system}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A volume that someone else mounts, while the run goes on, where a
+    /// missing directory on the way is to be made is refused once that
+    /// directory is opened, and nothing is created on it (#212)
+    ///
+    /// `check` attaches the image when it is called with the directory
+    /// above, which comes before the missing one is made. The image is
+    /// attached by you, so someone else is a user ID one more than yours.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_refuses_a_volume_mounted_on_the_way() -> Result<()> {
+        let you = geteuid().as_raw();
+        // The image would be root's, which passes whoever asks
+        if you == 0 {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let way = temp.path().join("way");
+        let image = RefCell::new(None);
+        let attach_on_the_way = |dir: &Root| {
+            if dir.path() == temp.path() && image.borrow().is_none() {
+                image.replace(Some(DiskImage::attach_at(
+                    "APFS",
+                    way.clone(),
+                    TempDir::new()?,
+                )?));
+            }
+            Ok(())
+        };
+
+        let refused = Root::create_new_ambient_for(
+            you.saturating_add(1),
+            &way.join("out"),
+            attach_on_the_way,
+        );
+
+        assert_eq!(
+            message(refused),
+            Some(format!(
+                "{} is on a volume that someone else (user ID {you}) mounted at {}, who could \
+                 read whatever is written there; name an output directory on a volume that you \
+                 or the system mounted",
+                way.display(),
+                fs::canonicalize(&way)?.display()
+            ))
+        );
+        assert!(image.borrow().is_some(), "the image was attached");
+        assert!(!way.join("out").try_exists()?);
         Ok(())
     }
 
@@ -2174,8 +2503,13 @@ mod tests {
     impl DiskImage {
         fn attach(fs: &str) -> Result<Self> {
             let temp = TempDir::new()?;
-            let image = temp.path().join("volume.dmg");
             let mount = temp.path().join("mount");
+            Self::attach_at(fs, mount, temp)
+        }
+
+        /// Attaches a new image at `mount`, keeping it in `temp`
+        fn attach_at(fs: &str, mount: PathBuf, temp: TempDir) -> Result<Self> {
+            let image = temp.path().join("volume.dmg");
             let created = Command::new("hdiutil")
                 .args([
                     "create", "-quiet", "-size", "16m", "-fs", fs, "-volname", "IDIGTEST",
