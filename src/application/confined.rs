@@ -306,15 +306,21 @@ impl Root {
         }
     }
 
-    /// The permission bits of the regular file at `name` in this directory,
-    /// or `None` if something else or nothing is there, or its attributes
-    /// cannot be read even through a descriptor
-    fn regular_file_mode(&self, name: &Name) -> Option<Mode> {
+    /// The most permission bits that a new file which replaces what is at
+    /// `name` in this directory may have, or `None` if it may keep its own
+    ///
+    /// A regular file there allows its own bits. So does something whose
+    /// attributes cannot be read even through a descriptor, which may be a
+    /// file that its owner made private, so only the owner's bits are
+    /// allowed then (#201). Nothing, a link or anything else that is not a
+    /// regular file gives `None`.
+    fn allowed_mode(&self, name: &Name) -> Option<Mode> {
         match self.stat_of(name) {
             Ok(Some(stat)) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
                 Some(Mode::from_raw_mode(stat.st_mode))
             }
-            _ => None,
+            Ok(_) => None,
+            Err(_) => Some(Mode::RWXU),
         }
     }
 
@@ -425,7 +431,9 @@ impl<'dir> AtomicFile<'dir> {
     /// and less those that a regular file at `name` does not have. Such a
     /// file's owner may have made it private, and the new file is then
     /// private from the start, so that no one can open it while it is
-    /// written and keep reading it once it is in place (#201).
+    /// written and keep reading it once it is in place (#201). Where the
+    /// permissions of what is at `name` cannot be read, only its owner's
+    /// bits are kept.
     /// A temporary name that something already has, such as a link that
     /// someone placed, is passed over, and so is `name` itself, even if it is
     /// named like a temporary file.
@@ -436,7 +444,7 @@ impl<'dir> AtomicFile<'dir> {
     pub fn create(dir: &'dir Root, name: &Name, mode: Mode) -> Result<Self> {
         // `commit` narrows it again, as the file at `name` may change.
         let mode = dir
-            .regular_file_mode(name)
+            .allowed_mode(name)
             .map_or(mode, |earlier| mode.intersection(earlier));
         let pid = process::id();
         for attempt in 0..TEMP_NAME_ATTEMPTS {
@@ -490,8 +498,9 @@ impl<'dir> AtomicFile<'dir> {
     /// permissions: an earlier copy that its owner made private stays
     /// private. They are read and narrowed through the descriptor that wrote
     /// the file, which works whatever the new file's own permissions are
-    /// (#187). This is best effort: if the attributes of the earlier file
-    /// cannot be read even through a descriptor, the new file keeps its own.
+    /// (#187). If the attributes of what is there cannot be read even
+    /// through a descriptor, it may be such a copy, and the new file keeps
+    /// only its owner's permissions (#201).
     ///
     /// The temporary name must still lead to this file. Something else that
     /// someone swapped in, where they can write to the directory, is refused
@@ -547,7 +556,7 @@ impl<'dir> AtomicFile<'dir> {
     /// Removes the bits of the new file's permissions that the file at its
     /// name, if a regular file is there, does not have
     fn narrow_permissions(&self) -> Result<()> {
-        let Some(earlier) = self.dir.regular_file_mode(&self.name) else {
+        let Some(earlier) = self.dir.allowed_mode(&self.name) else {
             return Ok(());
         };
         let context = || {
@@ -1131,6 +1140,10 @@ mod tests {
             mode_of(&file.temp_path())
         };
 
+        // Compared with a file created the same way, so that the test holds
+        // under any umask. One that already takes every bit from group and
+        // others leaves nothing to narrow, and the test then cannot tell the
+        // difference, but nor can anyone else read the file.
         let reference = temp.path().join("reference");
         fs::OpenOptions::new()
             .write(true)
@@ -1157,6 +1170,37 @@ mod tests {
         assert_eq!(mode_of(&closed)?, 0o000);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o600))?;
         assert_eq!(fs::read_to_string(&closed)?, "new");
+        Ok(())
+    }
+
+    /// An earlier file whose permissions cannot be read at all, as when an
+    /// access control list denies reading both its attributes and its data,
+    /// may be private, so the new file that replaces it is only for its
+    /// owner, from the start and once in place
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_is_private_when_the_earlier_file_cannot_be_read() -> Result<()> {
+        use crate::application::test_acl::{Denials, allow_attributes, deny};
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        let _denials = Denials(temp.path());
+        let hidden = temp.path().join("hidden");
+        fs::write(&hidden, "earlier")?;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o600))?;
+        deny(&hidden, "read,readattr")?;
+
+        let mut file = AtomicFile::create(&root, &name("hidden"), Mode::from_raw_mode(0o666))?;
+        let created = mode_of(&file.temp_path())?;
+        file.file().write_all(b"new")?;
+        file.file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        let result = file.commit();
+        allow_attributes(temp.path())?;
+
+        assert_eq!(created & 0o077, 0);
+        result?;
+        assert_eq!(mode_of(&hidden)?, 0o600);
+        assert_eq!(fs::read_to_string(&hidden)?, "new");
         Ok(())
     }
 

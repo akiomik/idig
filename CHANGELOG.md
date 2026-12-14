@@ -27,9 +27,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `device pull` gives a file that replaces an earlier copy no more than that
   copy's permissions from the moment it creates the file, not only once the
-  file is complete. Before, another account could open the new copy of a file
-  that you had made private while it was being written, and keep reading it
-  afterwards ([#202](https://github.com/akiomik/idig/pull/202)).
+  file is complete, and only your own where that copy's permissions cannot be
+  read. Before, another account could open the new copy of a file that you had
+  made private while it was being written, and keep reading it afterwards.
+  Someone who can rename files in the output directory can still move the
+  earlier copy away first ([#202](https://github.com/akiomik/idig/pull/202)).
 - `extract` and `device pull` open each directory below the output directory
   through the one above it, refusing a symbolic link, and create, check,
   replace and remove files through it by name. Before, they checked a path and
