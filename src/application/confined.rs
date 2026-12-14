@@ -511,11 +511,11 @@ fn refuse_link(path: &Path) -> anyhow::Error {
 /// placed there. Its permission bits let only you read and write it from the
 /// start ([`FILE_MODE`]), so that no one else can open it while it is
 /// written, unless its directory passes on an access control list that
-/// allows them. [`AtomicFile::commit`] renames it into place: a link or hard link at the
-/// destination is replaced, not written through, and until then an earlier
-/// copy is kept. A file that is not committed is removed, unless something
-/// else has taken its name (#188). One being written when idig is stopped
-/// is still left behind (#139).
+/// allows them. [`AtomicFile::commit`] renames it into place: a link or hard
+/// link at the destination is replaced, not written through, and until then
+/// an earlier copy is kept. A file that is not committed is removed, unless
+/// something else has taken its name (#188). One being written when idig is
+/// stopped is still left behind (#139).
 #[derive(Debug)]
 pub struct AtomicFile<'dir> {
     dir: &'dir Root,
