@@ -223,11 +223,6 @@ impl RelPath {
             ))),
         }
     }
-
-    /// Whether this is the directory itself, with no names
-    pub const fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
 }
 
 /// Identifies a file independently of the name used to reach it

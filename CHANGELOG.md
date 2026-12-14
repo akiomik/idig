@@ -34,6 +34,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   otherwise. Before, the release binaries ran on macOS 10.12 and later on
   Intel, and on macOS 11 and later on Apple silicon
   ([#217](https://github.com/akiomik/idig/pull/217)).
+- `device backup` creates a new `Info.plist` with the permissions `0600`, less
+  the umask, as `extract` creates files. Before, it got the usual permissions, such as
+  `0644`. An `Info.plist` that replaces an earlier one still keeps that one's
+  permission bits. Only you can open `<UDID>` either way
+  ([#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Fixed
 

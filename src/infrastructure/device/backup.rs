@@ -19,7 +19,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf, absolute};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::sync_lock::SyncLock;
@@ -433,13 +433,13 @@ impl DeviceBackup {
         let root = prepare_backup_dir(backup_dir, finder_backup_root().as_deref())?;
         let dir = DeviceDir::new(root, output_root, &device.udid);
         let (dir, failed_request) = Self::transfer(provider, device, dir, on_progress).await?;
-        finalize_backup(
+        finish_backup(
             &dir.root,
             device,
             whole_seconds(SystemTime::now()),
             finder_backup_root().as_deref(),
-        )?;
-        Ok(failed_request)
+            failed_request,
+        )
     }
 
     /// Runs the mobilebackup2 exchange that copies the backup to the host
@@ -611,6 +611,24 @@ fn with_failure(error: anyhow::Error, failure: Option<&str>) -> anyhow::Error {
     }
 }
 
+/// [`finalize_backup`], adding `failed_request`, the first request from the
+/// device that failed, to its error
+///
+/// Returns `failed_request` otherwise, which the device reported the backup
+/// as complete despite.
+fn finish_backup(
+    dir: &Root,
+    device: &BackupDevice,
+    date: SystemTime,
+    protected_root: Option<&Path>,
+    failed_request: Option<String>,
+) -> Result<Option<String>> {
+    match finalize_backup(dir, device, date, protected_root) {
+        Ok(()) => Ok(failed_request),
+        Err(error) => Err(with_failure(error, failed_request.as_deref())),
+    }
+}
+
 /// Writes Info.plist into the device's directory, held open as `dir`, once
 /// the device has finished the backup
 ///
@@ -622,7 +640,8 @@ fn with_failure(error: anyhow::Error, failure: Option<&str>) -> anyhow::Error {
 /// link shares with a snapshot of the backup (#134, #180). A link at
 /// Info.plist is refused, as a backup never holds one. As when the earlier
 /// file was written into, the new one keeps its nine permission bits, and is
-/// synced before it is moved into place. Finder's backups are checked again,
+/// synced before it is moved into place. Without an earlier one, it gets
+/// `AtomicFile`'s `0600`. Finder's backups are checked again,
 /// in case one has come to lead into the device's directory since the backup
 /// started.
 fn finalize_backup(
@@ -1006,6 +1025,14 @@ const ASSUMED_FREE: u64 = 1 << 50;
 /// followed, and only a name, not a whole path, has to fit the system's
 /// limit (#142, #198). What the device names outside its directory is
 /// refused, reads included (#126).
+///
+/// A directory below it is held open only during one request, or during one
+/// copy or removal of a tree. Someone who can change the device's directory
+/// could move such a directory elsewhere in the meantime, and the request
+/// would then go on there. That is left as it is: moving a directory needs
+/// write access to the device's directory, which only you have (`0700`), and
+/// to where it is moved, which lets that someone write there directly.
+/// The device itself can move nothing out of its directory.
 #[derive(Debug)]
 struct DeviceDir {
     /// The device's directory, held open
@@ -1261,14 +1288,12 @@ impl DeviceDir {
         reason = "the types of the fields differ between systems"
     )]
     fn free_space(&self) -> u64 {
-        fstatfs(&self.root)
-            .ok()
-            .and_then(|stat| {
-                u64::try_from(stat.f_bavail)
-                    .ok()?
-                    .checked_mul(u64::try_from(stat.f_bsize).ok()?)
-            })
-            .unwrap_or(ASSUMED_FREE)
+        available(fstatfs(&self.root).ok().and_then(|stat| {
+            Some((
+                u64::try_from(stat.f_bavail).ok()?,
+                u64::try_from(stat.f_bsize).ok()?,
+            ))
+        }))
     }
 }
 
@@ -1344,6 +1369,18 @@ fn read_in(dir: &Root, name: &Name) -> Result<Option<File>> {
     BackupDir::of(dir)?.open_file(name.as_str())
 }
 
+/// How many bytes `blocks`, a count of blocks and their size, hold, or
+/// [`ASSUMED_FREE`] if that is unknown or more than fits
+const fn available(blocks: Option<(u64, u64)>) -> u64 {
+    match blocks {
+        Some((count, size)) => match count.checked_mul(size) {
+            Some(bytes) => bytes,
+            None => ASSUMED_FREE,
+        },
+        None => ASSUMED_FREE,
+    }
+}
+
 /// One file or directory left to copy in [`DeviceDir::copy`]
 struct Copy {
     /// The directory it is in, and its name there
@@ -1391,18 +1428,19 @@ struct ProgressDelegate<F> {
     last_report: Mutex<Option<Instant>>,
     /// The first request refused, which fails the backup
     refusal: OnceLock<String>,
-    /// The first request that failed for another reason
-    failure: OnceLock<String>,
+    /// The first request that failed for another reason, shared with the
+    /// files the device reads and writes (see [`Recorded`])
+    failure: Arc<OnceLock<String>>,
 }
 
 impl<F> ProgressDelegate<F> {
-    const fn new(on_progress: F, dir: DeviceDir) -> Self {
+    fn new(on_progress: F, dir: DeviceDir) -> Self {
         Self {
             dir,
             on_progress,
             last_report: Mutex::new(None),
             refusal: OnceLock::new(),
-            failure: OnceLock::new(),
+            failure: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1428,11 +1466,65 @@ impl<F> ProgressDelegate<F> {
             let first = if Refusal::is_in(&error) {
                 &self.refusal
             } else {
-                &self.failure
+                &*self.failure
             };
             first.get_or_init(|| message.clone());
             IdeviceError::InternalError(message)
         })
+    }
+}
+
+/// A file that the device reads or uploads into, which keeps why reading or
+/// writing it failed, if it does
+///
+/// idevice reads and writes the file after the request that opened it was
+/// carried out, and drops why that fails, as it drops why a request failed
+/// (#191). A full disk shows up here. The first failure is kept with the
+/// failures of requests, naming the file. A read or write that a signal
+/// interrupted is not a failure: it is tried again.
+struct Recorded<T> {
+    inner: T,
+    path: PathBuf,
+    failure: Arc<OnceLock<String>>,
+}
+
+impl<T> Recorded<T> {
+    fn new(inner: T, path: &Path, failure: &Arc<OnceLock<String>>) -> Self {
+        Self {
+            inner,
+            path: path.to_path_buf(),
+            failure: Arc::clone(failure),
+        }
+    }
+
+    /// Keeps `error`, from trying to `verb` the file, if it is the first
+    fn keep<R>(&self, verb: &str, result: io::Result<R>) -> io::Result<R> {
+        if let Err(error) = &result
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            self.failure
+                .get_or_init(|| format!("Failed to {verb} {}: {error}", self.path.display()));
+        }
+        result
+    }
+}
+
+impl<T: Read> Read for Recorded<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        self.keep("read", result)
+    }
+}
+
+impl<T: Write> Write for Recorded<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.keep("write", result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.keep("write", result)
     }
 }
 
@@ -1452,7 +1544,9 @@ where
     ) -> BoxFuture<'a, Result<Box<dyn Read + Send>, IdeviceError>> {
         Box::pin(async move {
             match self.dir.read(path) {
-                Ok(Some(file)) => Ok(Box::new(file) as Box<dyn Read + Send>),
+                Ok(Some(file)) => {
+                    Ok(Box::new(Recorded::new(file, path, &self.failure)) as Box<dyn Read + Send>)
+                }
                 // The device reads a missing file as having no previous
                 // backup.
                 Ok(None) => Err(IdeviceError::NotFound),
@@ -1466,8 +1560,9 @@ where
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
         Box::pin(async move {
-            self.report(self.dir.create_file(path))
-                .map(|file| Box::new(file) as Box<dyn Write + Send>)
+            self.report(self.dir.create_file(path)).map(|file| {
+                Box::new(Recorded::new(file, path, &self.failure)) as Box<dyn Write + Send>
+            })
         })
     }
 
@@ -1491,12 +1586,17 @@ where
         Box::pin(async move { self.report(self.dir.copy(src, dst)) })
     }
 
+    // idevice takes an error for `false`, and then skips the request that it
+    // checked for, such as removing what is there. A refusal is kept all the
+    // same, so that it fails the backup.
     fn exists<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.dir.kind_of(path).ok().flatten().is_some() })
+        Box::pin(async move { self.report(self.dir.kind_of(path)).ok().flatten().is_some() })
     }
 
     fn is_dir<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.dir.kind_of(path).ok().flatten() == Some(FileType::Directory) })
+        Box::pin(async move {
+            self.report(self.dir.kind_of(path)).ok().flatten() == Some(FileType::Directory)
+        })
     }
 
     fn list_dir<'a>(
@@ -2462,6 +2562,11 @@ mod tests {
         }
         assert_eq!(read_to_string(dir.join("Snapshot/aa/new"))?, "new");
         assert_eq!(read_to_string(dir.join("target/old"))?, "old");
+        let refusal = delegate.refusal().unwrap_or_default();
+        assert!(
+            refusal.ends_with("it is a symbolic link, which a backup never holds"),
+            "{refusal}"
+        );
         Ok(())
     }
 
@@ -2995,6 +3100,23 @@ mod tests {
         Ok(())
     }
 
+    /// A file moved onto a directory replaces it, with what is in it
+    #[tokio::test]
+    async fn test_delegate_rename_replaces_directory_with_file() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("file"), "new")?;
+        create_dir_all(dir.join("aa/inner"))?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        delegate.rename(&dir.join("file"), &dir.join("aa")).await?;
+
+        assert_eq!(read_to_string(dir.join("aa"))?, "new");
+        Ok(())
+    }
+
+    /// As libimobiledevice does, a move onto a directory removes it first,
+    /// whatever is moved
     #[tokio::test]
     async fn test_delegate_rename_replaces_file_with_directory() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -3318,6 +3440,7 @@ mod tests {
         let ws = workspace()?;
         let dir = &ws.device_dir;
         write(dir.join("Manifest.db"), "manifest")?;
+        create_dir_all(dir.join("Snapshot"))?;
         write(ws.output.join("other"), "other")?;
         let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
         let outside = [
@@ -3340,7 +3463,8 @@ mod tests {
             .open_file_read(&dir.join("Manifest.db"))
             .await?
             .read_to_string(&mut manifest)?;
-        let listed = delegate.list_dir(dir).await?;
+        let mut listed = delegate.list_dir(dir).await?;
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
 
         assert_eq!(manifest, "manifest");
         assert!(delegate.exists(dir).await);
@@ -3350,16 +3474,37 @@ mod tests {
         assert_eq!(
             listed
                 .iter()
-                .map(|entry| (entry.name.as_str(), entry.is_file, entry.size))
+                .map(|entry| (entry.name.as_str(), entry.is_file, entry.is_dir))
                 .collect::<Vec<_>>(),
-            [("Manifest.db", true, 8)]
+            [("Manifest.db", true, false), ("Snapshot", false, true)]
         );
-        // A refused read fails the backup.
+        assert_eq!(listed.first().map(|entry| entry.size), Some(8));
+        assert_eq!(
+            listed.first().and_then(|entry| entry.modified),
+            Some(metadata(dir.join("Manifest.db"))?.modified()?)
+        );
+        // A refused read fails the backup, and so does a refused check,
+        // which idevice makes before it removes something.
         assert!(
             delegate
                 .refusal()
                 .is_some_and(|refusal| refusal.contains("other"))
         );
+        for probe in [true, false] {
+            let checking = ProgressDelegate::open(|_| {}, dir, None)?;
+            let found = if probe {
+                checking.exists(&ws.output.join("other")).await
+            } else {
+                checking.is_dir(&ws.output.join("other")).await
+            };
+            assert!(!found);
+            assert!(
+                checking
+                    .refusal()
+                    .is_some_and(|refusal| refusal.contains("other")),
+                "{probe}"
+            );
+        }
         Ok(())
     }
 
@@ -3469,12 +3614,21 @@ mod tests {
         delegate
             .rename(&dir.join("copy"), &dir.join("moved"))
             .await?;
+        delegate
+            .rename(
+                &dir.join("moved").join(&deep).join("file"),
+                &dir.join("moved").join(&deep).join("renamed"),
+            )
+            .await?;
+        delegate
+            .rename(&dir.join("moved").join(&deep), &dir.join("moved/up"))
+            .await?;
         let mut copied = String::new();
         delegate
-            .open_file_read(&dir.join("moved").join(&deep).join("file"))
+            .open_file_read(&dir.join("moved/up/renamed"))
             .await?
             .read_to_string(&mut copied)?;
-        let listed = delegate.list_dir(&dir.join("moved").join(&deep)).await?;
+        let listed = delegate.list_dir(&dir.join("moved/up")).await?;
         delegate.remove(&dir.join("src")).await?;
         delegate.remove(&dir.join("moved")).await?;
 
@@ -3485,10 +3639,115 @@ mod tests {
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
-            ["file"]
+            ["renamed"]
         );
         assert_eq!(read_dir(dir)?.count(), 0);
         assert_eq!(delegate.failure(), None);
+        Ok(())
+    }
+
+    /// A read or write that fails after the request was carried out is kept
+    /// too, naming the file, as idevice drops why it failed (#191)
+    #[test]
+    fn test_recorded_keeps_the_first_failure() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("unreadable"))
+            }
+        }
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("not flushed"))
+            }
+        }
+        struct Interrupted;
+        impl Write for Interrupted {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let failure = Arc::new(OnceLock::new());
+        let mut retried = Recorded::new(Interrupted, Path::new("/out/u/retried"), &failure);
+        let mut written = Recorded::new(Failing, Path::new("/out/u/written"), &failure);
+        let mut read = Recorded::new(Failing, Path::new("/out/u/read"), &failure);
+        let read_failure = Arc::new(OnceLock::new());
+        let mut read_first = Recorded::new(Failing, Path::new("/out/u/read"), &read_failure);
+        let flush_failure = Arc::new(OnceLock::new());
+        let mut flushed = Recorded::new(Failing, Path::new("/out/u/flushed"), &flush_failure);
+
+        // `write_all` retries a write that a signal interrupted.
+        assert!(retried.write(b"data").is_err());
+        let after_retry = failure.get().cloned();
+        assert!(written.write_all(b"data").is_err());
+        assert!(read.read(&mut [0; 4]).is_err());
+        assert!(read_first.read(&mut [0; 4]).is_err());
+        assert!(flushed.flush().is_err());
+
+        assert_eq!(after_retry, None);
+        assert_eq!(
+            failure.get().map(String::as_str),
+            Some("Failed to write /out/u/written: no space left")
+        );
+        assert_eq!(
+            read_failure.get().map(String::as_str),
+            Some("Failed to read /out/u/read: unreadable")
+        );
+        assert_eq!(
+            flush_failure.get().map(String::as_str),
+            Some("Failed to write /out/u/flushed: not flushed")
+        );
+    }
+
+    /// The first request that failed is added to the error when finishing
+    /// the backup fails, and is returned otherwise, to show (#191)
+    #[test]
+    fn test_finish_backup_keeps_the_failed_request() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        let dir = Root::open_ambient(&device_dir)?;
+        let failed = || Some("Failed to move x".to_owned());
+        write_status(&device_dir, "new")?;
+
+        let unfinished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed());
+        write_status(&device_dir, "finished")?;
+        let finished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed())?;
+        let clean = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), None)?;
+
+        let unfinished = unfinished.err().map(|error| format!("{error:#}"));
+        assert!(
+            unfinished.as_deref().is_some_and(|error| error
+                .starts_with("The backup did not finish")
+                && error.ends_with(
+                    "\n\nThe first request from the device that failed: Failed to move x"
+                )),
+            "{unfinished:?}"
+        );
+        assert_eq!(finished, failed());
+        assert_eq!(clean, None);
+        Ok(())
+    }
+
+    /// The device is told the space left where its directory is, and what
+    /// idevice tells it when that cannot be read, 1 PiB, so that the backup
+    /// is not refused for want of space
+    #[tokio::test]
+    async fn test_delegate_reports_free_space() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let delegate = ProgressDelegate::open(|_| {}, &ws.device_dir, None)?;
+
+        let free = delegate.get_free_disk_space(&ws.output);
+
+        assert!(free > 1, "{free}");
+        assert_ne!(free, 1 << 50);
+        assert_eq!(available(Some((3, 4096))), 12_288);
+        assert_eq!(available(None), 1 << 50);
+        assert_eq!(available(Some((u64::MAX, 2))), 1 << 50);
         Ok(())
     }
 
@@ -3518,6 +3777,14 @@ mod tests {
 
         let info: BackupInfo = plist::from_file(device_dir.join("Info.plist"))?;
         assert_eq!(info.device_name, "My iPhone");
+        // A new one is created as `extract` creates files.
+        assert_eq!(
+            metadata(device_dir.join("Info.plist"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         Ok(())
     }
 
