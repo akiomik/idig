@@ -16,5 +16,6 @@ pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;
 pub use extract_service::{ExtractError, ExtractResult, ExtractService};
 pub use list_service::ListService;
+pub use output_dir::Output;
 pub use pull_service::{PullError, PullResult, PullService};
 pub use search_service::{SearchParams, SearchService};

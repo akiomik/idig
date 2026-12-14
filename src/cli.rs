@@ -59,9 +59,13 @@ pub enum Commands {
         #[arg(short = 'b', long, value_hint = ValueHint::DirPath)]
         backup_dir: PathBuf,
 
-        /// Output directory for extracted files
+        /// Output directory to create for extracted files
         #[arg(short, long, value_hint = ValueHint::DirPath)]
         output: String,
+
+        /// Write into an existing output directory, replacing files
+        #[arg(long)]
+        into_existing: bool,
 
         /// Exact domain match
         #[arg(long)]
@@ -106,9 +110,13 @@ pub enum DeviceCommands {
         /// Path on the device, such as /DCIM or /Downloads (with --app, such as /Documents)
         path: String,
 
-        /// Output directory for pulled files
+        /// Output directory to create for pulled files
         #[arg(short, long, value_hint = ValueHint::DirPath)]
         output: PathBuf,
+
+        /// Write into an existing output directory, replacing files
+        #[arg(long)]
+        into_existing: bool,
 
         /// Pull from the documents of the app with this bundle ID instead of the media directory
         #[arg(long)]

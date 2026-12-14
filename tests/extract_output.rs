@@ -46,14 +46,16 @@ async fn create_backup(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs `idig extract` from the current directory `cwd`, into `.`
-fn extract_here(backup: &Path, cwd: &Path) -> Result<Output> {
+/// Runs `idig extract` from the current directory `cwd`, into `output`
+/// relative to it, with the options `extra`
+fn extract_from(backup: &Path, cwd: &Path, output: &str, extra: &[&str]) -> Result<Output> {
     Ok(Command::new(env!("CARGO_BIN_EXE_idig"))
         .current_dir(cwd)
         .arg("extract")
         .arg("--backup-dir")
         .arg(backup)
-        .args(["--output", ".", "--domain-exact", "HomeDomain"])
+        .args(["--output", output, "--domain-exact", "HomeDomain"])
+        .args(extra)
         .output()?)
 }
 
@@ -77,9 +79,10 @@ impl Drop for Denials<'_> {
     }
 }
 
-/// `-o .` is refused in the backup and extracts outside it, even when a
-/// directory above the current directory denies reading its attributes,
-/// which resolving `.` by its path would need (#159)
+/// `-o . --into-existing` is refused in the backup and extracts outside it,
+/// even when a directory above the current directory denies reading its
+/// attributes, which resolving `.` by its path would need (#159). So is a
+/// new output directory, which is not created in the backup.
 #[tokio::test]
 async fn test_extract_into_the_current_directory_below_a_denied_directory() -> Result<()> {
     let temp = TempDir::new()?;
@@ -99,8 +102,10 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
         );
     }
 
-    let refused = extract_here(&backup, &inside);
-    let extracted = extract_here(&backup, &outside);
+    let refused = extract_from(&backup, &inside, ".", &["--into-existing"]);
+    let extracted = extract_from(&backup, &outside, ".", &["--into-existing"]);
+    let refused_new = extract_from(&backup, &inside, "new", &[]);
+    let extracted_new = extract_from(&backup, &outside, "new", &[]);
     drop(denials);
 
     let refused = refused?;
@@ -122,5 +127,25 @@ async fn test_extract_into_the_current_directory_below_a_denied_directory() -> R
         String::from_utf8_lossy(&extracted.stderr)
     );
     assert_eq!(fs::read_to_string(outside.join("notes.txt"))?, "hello");
+
+    let refused_new = refused_new?;
+    assert_eq!(refused_new.status.code(), Some(1));
+    let refused_stderr = String::from_utf8_lossy(&refused_new.stderr);
+    assert!(
+        refused_stderr.contains(&format!(
+            "Refusing to extract into the backup being read: new is {} or inside it",
+            backup.display()
+        )),
+        "{refused_stderr}"
+    );
+    assert_eq!(fs::read_dir(&inside)?.count(), 0);
+    let extracted_new = extracted_new?;
+    assert_eq!(
+        extracted_new.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&extracted_new.stderr)
+    );
+    assert_eq!(fs::read_to_string(outside.join("new/notes.txt"))?, "hello");
     Ok(())
 }

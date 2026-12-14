@@ -21,7 +21,7 @@ use idig::infrastructure::plist::entities::BackupManifest;
 use idig::{
     AfcFileSystem, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
-    ListService, MetadataRepositoryImpl, PullService, SearchParams, SearchService,
+    ListService, MetadataRepositoryImpl, Output, PullService, SearchParams, SearchService,
 };
 use libc::c_int;
 use secrecy::SecretString;
@@ -108,6 +108,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
         Commands::Extract {
             backup_dir,
             output,
+            into_existing,
             domain_exact,
             domain_contains,
             path_exact,
@@ -120,16 +121,17 @@ async fn run(display_service: &DisplayService) -> Result<()> {
 
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
+            let output = output_dir(Path::new(&output), into_existing);
 
             let result = match &backup.encryption {
                 Some((encrypted, _)) => {
                     extract_service
-                        .extract_from(&file_repo, encrypted, &output, params)
+                        .extract_from(&file_repo, encrypted, output, params)
                         .await?
                 }
                 None => {
                     extract_service
-                        .extract(&file_repo, &backup.path, &output, params)
+                        .extract(&file_repo, &backup.path, output, params)
                         .await?
                 }
             };
@@ -154,6 +156,16 @@ async fn run(display_service: &DisplayService) -> Result<()> {
     Ok(())
 }
 
+/// The output directory `path` of `extract` or `device pull`: a new one,
+/// unless `--into-existing` was given (#200)
+const fn output_dir(path: &Path, into_existing: bool) -> Output<'_> {
+    if into_existing {
+        Output::Existing(path)
+    } else {
+        Output::New(path)
+    }
+}
+
 async fn run_device_command(
     command: DeviceCommands,
     display_service: &DisplayService,
@@ -169,6 +181,7 @@ async fn run_device_command(
         DeviceCommands::Pull {
             path,
             output,
+            into_existing,
             app,
             udid,
         } => {
@@ -180,8 +193,9 @@ async fn run_device_command(
                 None => AfcFileSystem::connect_media(&provider).await?,
             };
 
+            let output = expand_tilde(&output);
             let result = PullService::new()
-                .pull(&mut file_system, &path, expand_tilde(&output))
+                .pull(&mut file_system, &path, output_dir(&output, into_existing))
                 .await?;
             display_service
                 .display_pull_results(&mut io::stdout().lock(), &result)

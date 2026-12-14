@@ -49,11 +49,21 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
              --output extracted-files
 ```
 
-   Extracted files are created with the permissions `0600`, less your umask,
-   whatever the backup stored, and also when they replace an earlier copy.
-   These permission bits give others no access, but an access control list
-   that the output directory passes on to new files still applies, and can.
-   To share a file, change its permissions afterwards.
+   idig creates the output directory itself, with the permissions `0700` and
+   without the access control entries that the directory above it passes on,
+   and refuses one that already exists. On a volume that keeps no
+   permissions, such as a FAT or exFAT drive, anyone who can reach the volume
+   can read it. So nothing that was there before is
+   replaced, and nothing that someone else put there is followed. Extracted
+   files are created with the permissions `0600`, less your umask, whatever
+   the backup stored. To share a file, change its permissions afterwards.
+
+   To add files to an earlier extraction, pass `--into-existing`. Files with
+   the same names are then replaced, also by files with the permissions
+   `0600`. Use it only for a directory that no one else can write to, nor to
+   any directory on the way to it. Someone who can could put a link there and
+   make files go elsewhere. New files also get the access control entries
+   that the existing directory passes on, which can let others read them.
 
 ### Encrypted Backups
 
@@ -93,7 +103,9 @@ idig device ls
    only in Unicode form (such as a composed and a decomposed `é`), cannot both
    be kept on a volume that does not tell such names apart, as macOS volumes
    by default do not. idig keeps the first and reports the second as an error.
-   Pulled files are created with the permissions `0600` too.
+   As with `extract`, idig creates the output directory, refuses one that
+   already exists unless you pass `--into-existing`, and creates files with
+   the permissions `0600`.
 
 ```bash
 idig device pull /DCIM/100APPLE --output pulled-files
@@ -197,13 +209,14 @@ Usage: idig extract [OPTIONS] --backup-dir <BACKUP_DIR> --output <OUTPUT>
 
 Options:
   -b, --backup-dir <BACKUP_DIR>            iPhone backup directory path (containing Manifest.db)
-  -o, --output <OUTPUT>                    Output directory for extracted files
+  -o, --output <OUTPUT>                    Output directory to create for extracted files
+      --into-existing                      Write into an existing output directory, replacing files
       --domain-exact <DOMAIN_EXACT>        Exact domain match
       --domain-contains <DOMAIN_CONTAINS>  Partial domain match
       --path-exact <PATH_EXACT>            Exact path match
       --path-contains <PATH_CONTAINS>      Partial path match
       --or                                 Use OR logic instead of AND (default is AND)
-  -h, --help
+  -h, --help                               Print help
 ```
 
 #### Device Commands
@@ -229,7 +242,8 @@ Arguments:
   <PATH>  Path on the device, such as /DCIM or /Downloads (with --app, such as /Documents)
 
 Options:
-  -o, --output <OUTPUT>  Output directory for pulled files
+  -o, --output <OUTPUT>  Output directory to create for pulled files
+      --into-existing    Write into an existing output directory, replacing files
       --app <APP>        Pull from the documents of the app with this bundle ID instead of the media directory
   -u, --udid <UDID>      UDID of the device (required when several devices are connected)
   -h, --help             Print help

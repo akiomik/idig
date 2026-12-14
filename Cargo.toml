@@ -36,7 +36,7 @@ libsqlite3-sys = { version = "0.40", default-features = false }
 plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ring = "0.17"
 rpassword = "7"
-rustix = { version = "1.1", features = ["fs", "time"] }
+rustix = { version = "1.1", features = ["fs", "process", "time"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "stream"] }
 secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }

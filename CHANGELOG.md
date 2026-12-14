@@ -7,8 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `extract` and `device pull` take `--into-existing`, to write into an output
+  directory that already exists, as they did before
+  ([#210](https://github.com/akiomik/idig/pull/210)).
+
 ### Changed
 
+- **Breaking:** `extract` and `device pull` create their output directory, and
+  refuse one that already exists unless `--into-existing` is given. The new
+  directory is given the permissions `0700`, whatever the umask, and none of
+  the access control entries that the directory above it passes on, which
+  keeps it private on volumes that keep permissions. `extract` does this also
+  when no file matches. Before, they wrote into an existing directory, and
+  created a missing one with the usual permissions, which `extract` did only
+  when a file matched ([#210](https://github.com/akiomik/idig/pull/210)).
 - **Breaking:** `device pull` creates files with the permissions `0600`, less
   the umask, as `extract` does. Before, they got the usual permissions, such
   as `0644`. Neither command keeps an earlier copy's permission bits any more:
@@ -18,6 +32,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
+- By default, `extract` and `device pull` no longer write into a directory
+  that was there before them, so they no longer replace files that a link on
+  the way to the output directory leads to. Someone who could write to a
+  directory on the way could put a link there, and have files written, and
+  files with the same names replaced, wherever it led. Such a link can now
+  decide only where the new output directory is made, not what it replaces.
+  With `--into-existing`, that gap stays
+  ([#210](https://github.com/akiomik/idig/pull/210)).
+- By default, files that `extract` and `device pull` write no longer get
+  access control entries that the directory above the output directory
+  passes on, which could let others read them despite their permissions
+  ([#210](https://github.com/akiomik/idig/pull/210)).
 - A file that `device pull` writes in place of an earlier copy no longer
   takes that copy's permission bits. Where an access control list, not those
   bits, made the earlier copy private, others could read the new copy. An

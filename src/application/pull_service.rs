@@ -1,11 +1,10 @@
 //! Pull service for copying files from a connected device
 
 use super::confined::{AtomicFile, RelPath, Root};
-use super::output_dir::WrittenFiles;
+use super::output_dir::{Output, WrittenFiles};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
-use std::path::Path;
 
 /// Service for copying files and directories from a device to the host
 #[non_exhaustive]
@@ -19,11 +18,11 @@ impl PullService {
         Self
     }
 
-    /// Copies `remote_path` from the device into `output_dir`
+    /// Copies `remote_path` from the device into the output directory
     ///
     /// Directories are copied recursively. Each file lands at its device path
-    /// under `output_dir`, so pulling `/DCIM/100APPLE` writes
-    /// `<output_dir>/DCIM/100APPLE/...`. Symbolic links and special files are
+    /// under the output directory, so pulling `/DCIM/100APPLE` writes
+    /// `<output>/DCIM/100APPLE/...`. Symbolic links and special files are
     /// skipped. A failure on one entry is recorded and the rest are still copied.
     /// A file that fails part way leaves any earlier local copy untouched.
     ///
@@ -32,7 +31,8 @@ impl PullService {
     /// Returns an error if:
     /// - `remote_path` contains a `..` component
     /// - `remote_path` does not exist on the device
-    /// - The output directory cannot be created or opened
+    /// - The output directory cannot be created or opened, or, for a new
+    ///   one, something is already there
     #[allow(
         clippy::future_not_send,
         reason = "DeviceFileSystem trait doesn't guarantee Send futures"
@@ -42,16 +42,15 @@ impl PullService {
         &self,
         file_system: &mut F,
         remote_path: &str,
-        output_dir: impl AsRef<Path>,
+        output: Output<'_>,
     ) -> Result<PullResult> {
-        let output_dir = output_dir.as_ref();
         let root = normalize_remote_path(remote_path)?;
         let root_kind = file_system
             .entry_kind(&root)
             .await
             .with_context(|| format!("Failed to access {root} on the device"))?;
 
-        let output = Root::create_ambient(output_dir, |_| Ok(()))?;
+        let output = output.open(|_| Ok(()))?;
 
         let mut result = PullResult::default();
         let mut written = WrittenFiles::default();
@@ -268,6 +267,7 @@ mod tests {
     use std::io::ErrorKind;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::path::Path;
     use std::process;
 
     enum MockEntry {
@@ -414,7 +414,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/DCIM", output.path())
+            .pull(&mut file_system, "/DCIM", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 3);
@@ -436,7 +436,11 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "Downloads/report.pdf", output.path())
+            .pull(
+                &mut file_system,
+                "Downloads/report.pdf",
+                Output::Existing(output.path()),
+            )
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -469,7 +473,11 @@ mod tests {
         for _ in 0..2 {
             results.push(
                 PullService::new()
-                    .pull(&mut file_system, "Downloads/report.pdf", output.path())
+                    .pull(
+                        &mut file_system,
+                        "Downloads/report.pdf",
+                        Output::Existing(output.path()),
+                    )
                     .await,
             );
         }
@@ -497,7 +505,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/", output.path())
+            .pull(&mut file_system, "/", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 2);
@@ -512,7 +520,11 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Recordings", output.path())
+            .pull(
+                &mut file_system,
+                "/Recordings",
+                Output::Existing(output.path()),
+            )
             .await?;
 
         assert_eq!(result.pulled_count, 0);
@@ -529,7 +541,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -548,7 +560,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -575,7 +587,7 @@ mod tests {
         output.child("Media/movie.mov").write_str("old contents")?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 0);
@@ -598,7 +610,7 @@ mod tests {
         output.child("Media/movie.mov").write_str("old contents")?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -633,7 +645,7 @@ mod tests {
         }
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 3);
@@ -672,13 +684,48 @@ mod tests {
         anyhow::ensure!(denied.success(), "chmod failed");
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
         earlier.assert("new contents");
         let mode = fs::metadata(earlier.path())?.permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    /// By default, `device pull` creates its output directory, and refuses
+    /// one that exists, before writing anything into it (#200)
+    #[tokio::test]
+    async fn test_pull_into_a_new_output_directory() -> Result<()> {
+        let mut file_system = MockFileSystem::new()
+            .dir("/Media")
+            .file("/Media/movie.mov", "new contents");
+        let temp = TempDir::new()?;
+        let output = temp.path().join("pulled");
+
+        let result = PullService::new()
+            .pull(&mut file_system, "/Media", Output::New(&output))
+            .await?;
+
+        assert_eq!(result.pulled_count, 1);
+        assert_eq!(
+            fs::read_to_string(output.join("Media/movie.mov"))?,
+            "new contents"
+        );
+
+        let again = PullService::new()
+            .pull(&mut file_system, "/Media", Output::New(&output))
+            .await;
+
+        assert_eq!(
+            again.err().map(|error| format!("{error:#}")),
+            Some(format!(
+                "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                output.display()
+            ))
+        );
         Ok(())
     }
 
@@ -695,7 +742,7 @@ mod tests {
         fs::write(&taken, "unrelated")?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -719,7 +766,7 @@ mod tests {
         symlink(target.path(), output.path().join("Media/a.txt"))?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -742,7 +789,7 @@ mod tests {
         symlink(real.path(), &output)?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", &output)
+            .pull(&mut file_system, "/Media", Output::Existing(&output))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -759,7 +806,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -790,7 +837,11 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Container", output.path())
+            .pull(
+                &mut file_system,
+                "/Container",
+                Output::Existing(output.path()),
+            )
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -815,7 +866,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -865,7 +916,7 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", output.path())
+            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 2);
@@ -902,7 +953,11 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/NoSuchDir", output.path())
+            .pull(
+                &mut file_system,
+                "/NoSuchDir",
+                Output::Existing(output.path()),
+            )
             .await;
 
         assert!(result.is_err());
@@ -918,7 +973,11 @@ mod tests {
         let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/DCIM/../..", output.path())
+            .pull(
+                &mut file_system,
+                "/DCIM/../..",
+                Output::Existing(output.path()),
+            )
             .await;
 
         assert!(result.is_err());
@@ -964,7 +1023,7 @@ mod tests {
         symlink(elsewhere.path(), output.path().join("DCIM"))?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/", output.path())
+            .pull(&mut file_system, "/", Output::Existing(output.path()))
             .await?;
 
         assert_eq!(result.pulled_count, 1);
@@ -991,7 +1050,7 @@ mod tests {
             .pull(
                 &mut file_system,
                 "/DCIM/100APPLE/IMG_0001.HEIC",
-                output.path(),
+                Output::Existing(output.path()),
             )
             .await?;
 
@@ -1030,7 +1089,7 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound);
 
             let result = PullService::new()
-                .pull(&mut file_system, "/Docs", output.path())
+                .pull(&mut file_system, "/Docs", Output::Existing(output.path()))
                 .await?;
 
             let entries = fs::read_dir(output.path().join("Docs"))?.count();

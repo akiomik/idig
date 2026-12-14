@@ -23,10 +23,12 @@
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, chmodat, fstat, mkdirat, openat, renameat,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
+use rustix::process::geteuid;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
@@ -87,9 +89,13 @@ const CREATE_FLAGS: OFlags = OFlags::RDWR
 ///
 /// Only the bits are set here. A new file also gets the access control
 /// entries that its directory passes on to new files, which can still let
-/// others read it. An output directory that passes on none is planned in
-/// #200.
+/// others read it. A new output directory, the default, passes on none
+/// (#200, #203). One written into with `--into-existing` passes on its own.
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+
+/// The permission bits of a new output directory, whatever the umask: open
+/// only to you, on a volume that keeps them (#200, #212)
+const NEW_OUTPUT_MODE: Mode = Mode::RWXU;
 
 /// The permission bits of a new directory, less those the umask removes
 const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
@@ -274,28 +280,17 @@ impl Root {
     /// (#200). `..` is resolved as the system would. `check` is called with
     /// each directory before anything is created in it, and with the last.
     ///
-    /// Known gap: a link that someone who can write to a directory on the
-    /// way puts there before it is opened, or before a missing directory is
-    /// created at its name, is followed, as before (#200).
+    /// This is what `--into-existing` does. It keeps a known gap: a link
+    /// that someone who can write to a directory on the way puts there
+    /// before it is opened, or before a missing directory is created at its
+    /// name, is followed, as before (#200). [`Root::create_new_ambient`],
+    /// the default, closes it.
     ///
     /// # Errors
     /// Returns an error if something other than a directory is at `path`, a
     /// directory cannot be created, opened or checked, or `check` fails
     pub fn create_ambient(path: &Path, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
-        let mut existing = path;
-        let mut missing = Vec::new();
-        // Something whose attributes cannot be read, for example because an
-        // access control list denies it, is there, and is opened below.
-        while fs::metadata(or_current(existing))
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            let (Some(parent), Some(last)) = (existing.parent(), existing.components().next_back())
-            else {
-                break;
-            };
-            missing.push(last);
-            existing = parent;
-        }
+        let (existing, missing) = split_existing(path);
         if missing.is_empty()
             && fs::metadata(or_current(existing)).is_ok_and(|metadata| !metadata.is_dir())
         {
@@ -322,6 +317,108 @@ impl Root {
         })
     }
 
+    /// Creates the output directory at `path`, which must not exist yet,
+    /// and the directories on the way to it that are missing, and opens it
+    ///
+    /// This is the default for `extract` and `device pull` from 0.5.0
+    /// (#200). Nothing that was there before is reached below the output
+    /// directory, so no earlier file can be replaced, and nothing that
+    /// someone else put there is followed. The access control entries that
+    /// the output directory inherited from the directory above are removed
+    /// before anything is created in it, and it is given the permission
+    /// bits `0700`, whatever the umask. So nothing created in it inherits
+    /// any entries, and only its permission bits decide who else can reach
+    /// in (#203), on a volume that keeps them (#212).
+    ///
+    /// Until they are removed, those entries may let others in for an
+    /// instant, and someone who can write to the directory above can put
+    /// something else at its name before it is opened. So the directory
+    /// must still be empty afterwards, and yours. Its permission bits are
+    /// set afterwards, so whatever they were changed to in that instant does
+    /// not stay, and neither do those of an empty directory of yours that
+    /// was put in its place. Known gap: a descriptor that someone opened in
+    /// that instant may still list the names in it (#209).
+    ///
+    /// The part of `path` that exists is opened as with
+    /// [`Root::open_ambient`], following links, as it is your choice. A link
+    /// that someone who can write to a directory on the way put there can
+    /// still decide where the new directory is made, but not what it
+    /// replaces. Known gap: where it is made can include a volume whose
+    /// permissions do not keep it private, such as a disk image that they
+    /// attached, or a FAT or exFAT volume (#212). Each missing directory is created
+    /// through the one above it and opened without following a link, also
+    /// one that someone else created in the meantime. Anything at the output
+    /// directory's own name is refused, even if it appears only after `path`
+    /// was looked at. `check` is called with each directory before anything
+    /// is created in it, and with the last.
+    ///
+    /// # Errors
+    /// Returns an error if anything is at `path`, `path` ends in `..`, a
+    /// directory cannot be created, opened or checked, its inherited access
+    /// control entries cannot be removed, or `check` fails
+    pub fn create_new_ambient(path: &Path, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
+        let already_exists = || {
+            anyhow::anyhow!(
+                "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                path.display()
+            )
+        };
+        let (existing, mut missing) = split_existing(path);
+        // `missing` is from the end of `path`, so its first entry is the
+        // output directory's own name. A path that ends in `..` names a
+        // directory that exists.
+        let Some(Component::Normal(name)) = (!missing.is_empty()).then(|| missing.remove(0)) else {
+            return Err(already_exists());
+        };
+        let mut current = Self::open_ambient(existing)?;
+        check(&current)?;
+        for component in missing.into_iter().rev() {
+            current = match component {
+                Component::Normal(on_the_way) => match mkdirat(&current.fd, on_the_way, DIR_MODE) {
+                    // Created in the meantime: opened only if it is a
+                    // directory, not followed if it is a link
+                    Ok(()) | Err(Errno::EXIST) => current.open_new_dir(on_the_way)?,
+                    Err(error) => {
+                        return Err(io::Error::from(error)).with_context(|| {
+                            format!("Failed to create output directory: {}", path.display())
+                        });
+                    }
+                },
+                // `..`, which the system resolves from where the directory
+                // really is
+                other => current.open_ambient_dir(other.as_os_str())?,
+            };
+            check(&current)?;
+        }
+        match mkdirat(&current.fd, name, NEW_OUTPUT_MODE) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return Err(already_exists()),
+            Err(error) => {
+                return Err(io::Error::from(error)).with_context(|| {
+                    format!("Failed to create output directory: {}", path.display())
+                });
+            }
+        }
+        let output = current.open_new_dir(name)?;
+        // First, as an inherited entry may deny you reading the directory's
+        // attributes, or listing it, which the checks after need
+        clear_access_control_list(output.fd.as_fd()).with_context(|| {
+            format!(
+                "Failed to remove the access control entries that {} inherited, which is left \
+                 there, empty",
+                path.display()
+            )
+        })?;
+        output.make_private()?;
+        output.ensure_empty()?;
+        check(&output)?;
+        Ok(Self {
+            fd: output.fd,
+            path: path.to_path_buf(),
+        })
+    }
+
     /// Creates the directory `name` in this one, on the way to the output
     /// directory `output`, and opens it
     fn create_ambient_dir(&self, name: &OsStr, output: &Path) -> Result<Self> {
@@ -343,6 +440,70 @@ impl Root {
             .map_err(io::Error::from)
             .with_context(|| format!("Failed to check {}", path.display()))?;
         Ok(Self { fd, path })
+    }
+
+    /// Gives this directory, which this run has just created, the
+    /// permission bits `0700`, unless it has them, and fails if it is not
+    /// yours
+    ///
+    /// They are set whatever the umask, so that you can list the directory
+    /// even where the umask removes that, and whatever someone who could
+    /// change them before the inherited entries were removed set (#209). A
+    /// directory that is not yours was put in its place by someone else,
+    /// and is refused. Its access control entries may have been removed
+    /// already, where its owner let you do that.
+    fn make_private(&self) -> Result<()> {
+        let context = || format!("Failed to make {} private", self.path.display());
+        let stat = fstat(&self.fd)
+            .map_err(io::Error::from)
+            .with_context(context)?;
+        if stat.st_uid != geteuid().as_raw() {
+            return Err(anyhow::anyhow!(
+                "Someone else put a directory of theirs at {} in place of the new output \
+                 directory; it is left there",
+                self.path.display()
+            ));
+        }
+        // Through `.`, as `fchmod` refuses a descriptor that is open only
+        // for searching on Linux, where tests run too
+        if Mode::from_raw_mode(stat.st_mode) != NEW_OUTPUT_MODE {
+            chmodat(&self.fd, ".", NEW_OUTPUT_MODE, AtFlags::empty())
+                .map_err(io::Error::from)
+                .with_context(context)?;
+        }
+        Ok(())
+    }
+
+    /// Fails if anything is in this directory, which this run has just
+    /// created, so that someone else put it there
+    ///
+    /// It is listed through a descriptor opened for reading it now. The one
+    /// this run holds may be open only for searching it, where an inherited
+    /// entry denied listing it when it was opened (`open_dir`).
+    fn ensure_empty(&self) -> Result<()> {
+        let context = || {
+            format!(
+                "Failed to check that the new output directory {} is empty",
+                self.path.display()
+            )
+        };
+        let entries = openat(&self.fd, ".", READ_DIR_FLAGS, Mode::empty())
+            .and_then(Dir::new)
+            .map_err(io::Error::from)
+            .with_context(context)?;
+        for entry in entries {
+            let entry = entry.map_err(io::Error::from).with_context(context)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                return Err(anyhow::anyhow!(
+                    "Someone else put {} in the new output directory {} before the access \
+                     control entries it inherited were removed; both are left there",
+                    String::from_utf8_lossy(name),
+                    self.path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Opens the directory `name` that this run has just created in this
@@ -486,6 +647,80 @@ impl Root {
     fn open_subdir(&self, name: &Name) -> Result<OwnedFd, Errno> {
         open_dir(&self.fd, name.as_str(), OFlags::NOFOLLOW)
     }
+}
+
+/// Splits `path` into the longest part of it that exists, following links,
+/// and the components after it, last first
+///
+/// Something whose attributes cannot be read, for example because an access
+/// control list denies it, is taken to be there.
+fn split_existing(path: &Path) -> (&Path, Vec<Component<'_>>) {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    while fs::metadata(or_current(existing))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        let (Some(parent), Some(last)) = (existing.parent(), existing.components().next_back())
+        else {
+            break;
+        };
+        missing.push(last);
+        existing = parent;
+    }
+    (existing, missing)
+}
+
+/// Removes every entry from the access control list of the file or
+/// directory open as `fd`, such as those it inherited when it was created
+///
+/// Lookups through a directory are checked against its list as it is then,
+/// so someone who opened the directory before the entries were removed
+/// cannot use them to reach into it afterwards.
+///
+/// # Errors
+/// Returns the error from setting the list, unless the volume has no access
+/// control lists, and so nothing to remove
+fn clear_access_control_list(fd: BorrowedFd<'_>) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::AsRawFd as _;
+        // From `<sys/acl.h>`, in the system library, which the `libc`
+        // crate does not declare for macOS
+        unsafe extern "C" {
+            fn acl_init(count: c_int) -> *mut c_void;
+            fn acl_set_fd(fd: c_int, acl: *mut c_void) -> c_int;
+            fn acl_free(object: *mut c_void) -> c_int;
+        }
+        // SAFETY: `acl_init` takes no pointer, and returns a new, empty list
+        // or null.
+        let acl = unsafe { acl_init(0) };
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `acl` is the list just made, and `fd` stays open for the
+        // call.
+        let set = unsafe { acl_set_fd(fd.as_raw_fd(), acl) };
+        let error = (set != 0).then(io::Error::last_os_error);
+        // SAFETY: `acl` came from `acl_init`, and is freed once, after its
+        // last use.
+        unsafe { acl_free(acl) };
+        if let Some(error) = error.filter(|error| !has_no_access_control_lists(error)) {
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = fd;
+    Ok(())
+}
+
+/// Whether `error`, from setting an access control list, means that the
+/// volume has none
+///
+/// Only for macOS, where the two codes differ, and the lists are removed.
+#[cfg(target_os = "macos")]
+fn has_no_access_control_lists(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP))
 }
 
 /// Returns `path`, or `.` if it is empty, as the parent of a relative name is
@@ -1096,6 +1331,287 @@ mod tests {
         let existing = Root::create_ambient(&temp.path().join("link"), |_| Ok(()))?;
         assert_eq!(existing.identity()?, Root::open_ambient(&real)?.identity()?);
         Ok(())
+    }
+
+    /// A new output directory is created with the missing directories on
+    /// the way to it, open only to you, and each is checked before anything
+    /// is created in it
+    #[test]
+    fn test_create_new_ambient_makes_a_private_directory() -> Result<()> {
+        let temp = TempDir::new()?;
+        let output = temp.path().join("a/b/out");
+        let checked = RefCell::new(Vec::new());
+
+        let root = Root::create_new_ambient(&output, |dir| {
+            checked.borrow_mut().push(dir.path().to_path_buf());
+            Ok(())
+        })?;
+
+        assert_eq!(root.path(), output);
+        assert_eq!(mode_of(&output)?, 0o700);
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        assert_eq!(root.identity()?, Root::open_ambient(&output)?.identity()?);
+        assert_eq!(
+            checked.into_inner(),
+            [
+                temp.path().to_path_buf(),
+                temp.path().join("a"),
+                temp.path().join("a/b"),
+                output
+            ]
+        );
+        Ok(())
+    }
+
+    /// Anything already at the output directory's name is refused, a
+    /// directory, a link to one, a link that leads nowhere or a file, and so
+    /// is a path that ends in `..`, so nothing that was there before is
+    /// reached (#200)
+    #[test]
+    fn test_create_new_ambient_refuses_what_is_there() -> Result<()> {
+        let temp = TempDir::new()?;
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir)?;
+        symlink(&dir, temp.path().join("link"))?;
+        symlink(temp.path().join("nowhere"), temp.path().join("dangling"))?;
+        fs::write(temp.path().join("file"), "")?;
+
+        for name in ["dir", "link", "dangling", "file", "dir/..", "new/.."] {
+            let path = temp.path().join(name);
+            assert_eq!(
+                message(Root::create_new_ambient(&path, |_| Ok(()))),
+                Some(format!(
+                    "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                    path.display()
+                )),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert!(!temp.path().join("nowhere").exists());
+        assert!(!temp.path().join("new").exists());
+        Ok(())
+    }
+
+    /// A name that something takes after the path was looked at is refused
+    /// too: a directory or link at the output directory's name, and a link
+    /// at a missing directory on the way, which is not followed (#200)
+    #[test]
+    fn test_create_new_ambient_refuses_names_taken_in_the_meantime() -> Result<()> {
+        let temp = TempDir::new()?;
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere)?;
+        // Puts a link at `name` once the directory above it is checked
+        let take = |name: &str| {
+            let taken = temp.path().join(name);
+            let target = elsewhere.clone();
+            move |dir: &Root| -> Result<()> {
+                if Some(dir.path()) == taken.parent() && !taken.exists() {
+                    symlink(&target, &taken)?;
+                }
+                Ok(())
+            }
+        };
+
+        let output = temp.path().join("out");
+        assert_eq!(
+            message(Root::create_new_ambient(&output, take("out"))),
+            Some(format!(
+                "Output directory already exists: {}; name a new one, or pass \
+                 --into-existing to write into it",
+                output.display()
+            ))
+        );
+        let on_the_way = temp.path().join("way/out");
+        assert_eq!(
+            message(Root::create_new_ambient(&on_the_way, take("way"))),
+            Some(format!(
+                "Refusing to follow a symbolic link in the output directory: {}",
+                temp.path().join("way").display()
+            ))
+        );
+        assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
+        Ok(())
+    }
+
+    /// A new output directory gets the permission bits `0700`, whatever
+    /// they were, such as without reading it where the umask removes that
+    #[test]
+    fn test_make_private_sets_the_permission_bits() -> Result<()> {
+        let temp = TempDir::new()?;
+        for mode in [0o300, 0o755, 0o700] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode))?;
+            let root = Root::open_ambient(temp.path())?;
+            root.make_private()?;
+            assert_eq!(mode_of(temp.path())?, 0o700, "{mode:o}");
+            root.ensure_empty()?;
+        }
+        Ok(())
+    }
+
+    /// A new output directory that is not yours is refused: someone else
+    /// put theirs in its place
+    #[test]
+    fn test_make_private_refuses_a_directory_of_someone_else() -> Result<()> {
+        // The root directory is the system's, unless the tests run as root,
+        // when it is not to be changed
+        if geteuid().is_root() {
+            return Ok(());
+        }
+        assert_eq!(
+            message(Root::open_ambient(Path::new("/"))?.make_private()),
+            Some(
+                "Someone else put a directory of theirs at / in place of the new output \
+                 directory; it is left there"
+                    .to_owned()
+            )
+        );
+        Ok(())
+    }
+
+    /// A new output directory that is not empty once its inherited access
+    /// control entries are removed is refused: someone else put something
+    /// in it
+    #[test]
+    fn test_ensure_empty_refuses_what_someone_else_put_there() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        root.ensure_empty()?;
+
+        for (planted, is_dir) in [(".hidden", false), ("dir", true)] {
+            let path = temp.path().join(planted);
+            if is_dir {
+                fs::create_dir(&path)?;
+            } else {
+                fs::write(&path, "")?;
+            }
+            assert_eq!(
+                message(Root::open_ambient(temp.path())?.ensure_empty()),
+                Some(format!(
+                    "Someone else put {planted} in the new output directory {} before the \
+                     access control entries it inherited were removed; both are left there",
+                    temp.path().display()
+                ))
+            );
+            if is_dir {
+                fs::remove_dir(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The new output directory gets none of the access control entries
+    /// that the directory above it passes on, so neither does anything
+    /// created in it, and only its permission bits decide who can reach it
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_removes_inherited_access_controls() -> Result<()> {
+        use std::process::Command;
+        let entries = |path: &Path| -> Result<usize> {
+            let listed = Command::new("ls").arg("-led").arg(path).output()?;
+            anyhow::ensure!(listed.status.success(), "ls failed");
+            Ok(String::from_utf8(listed.stdout)?.lines().skip(1).count())
+        };
+        let temp = TempDir::new()?;
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared)?;
+        let allowed = Command::new("chmod")
+            .args([
+                "+a",
+                "everyone allow list,search,read,file_inherit,directory_inherit",
+            ])
+            .arg(&shared)
+            .status()?;
+        anyhow::ensure!(allowed.success(), "chmod failed");
+        fs::create_dir(shared.join("plain"))?;
+        anyhow::ensure!(entries(&shared.join("plain"))? == 1, "not inherited");
+
+        let output = shared.join("out");
+        let root = Root::create_new_ambient(&output, |_| Ok(()))?;
+        let dir = root.create_dirs(&RelPath::parse("sub")?, |_| Ok(()))?;
+        write_file(&dir, "file", "new")?;
+
+        assert_eq!(entries(&output)?, 0);
+        assert_eq!(entries(&output.join("sub"))?, 0);
+        assert_eq!(entries(&output.join("sub/file"))?, 0);
+        Ok(())
+    }
+
+    /// An inherited entry that denies listing the new output directory, and
+    /// reading its attributes, even to you, is removed before the directory
+    /// is checked, which needs both
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_create_new_ambient_where_listing_it_is_denied() -> Result<()> {
+        use std::process::Command;
+        let temp = TempDir::new()?;
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared)?;
+        let denied = Command::new("chmod")
+            .args([
+                "+a",
+                "everyone deny list,readattr,directory_inherit,only_inherit",
+            ])
+            .arg(&shared)
+            .status()?;
+        anyhow::ensure!(denied.success(), "chmod failed");
+        fs::create_dir(shared.join("plain"))?;
+        anyhow::ensure!(
+            fs::read_dir(shared.join("plain")).is_err(),
+            "listing is not denied"
+        );
+        fs::remove_dir(shared.join("plain"))?;
+
+        let output = shared.join("out");
+        let root = Root::create_new_ambient(&output, |_| Ok(()))?;
+        write_file(&root, "file", "new")?;
+
+        assert_eq!(
+            fs::read_dir(&output)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?,
+            ["file"]
+        );
+        Ok(())
+    }
+
+    /// Other errors from removing access control entries are reported, such
+    /// as for a directory on the system volume, which is read-only and not
+    /// yours, so nothing is changed there
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_clear_access_control_list_reports_other_errors() -> Result<()> {
+        let system = File::open("/System")?;
+        let error = clear_access_control_list(system.as_fd()).err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| !has_no_access_control_lists(error)),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    /// Only a volume without access control lists may fail to have one
+    /// removed, as it has nothing to remove
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_only_a_volume_without_access_control_lists_has_none_to_remove() {
+        for (errno, none) in [
+            (libc::ENOTSUP, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EPERM, false),
+            (libc::EACCES, false),
+        ] {
+            assert_eq!(
+                has_no_access_control_lists(&io::Error::from_raw_os_error(errno)),
+                none,
+                "{errno}"
+            );
+        }
     }
 
     /// A directory that this run has just created, and that is a link by
