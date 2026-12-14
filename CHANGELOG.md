@@ -25,9 +25,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `search` and `extract` open backups in folders whose path contains `?` or
   `%`, instead of failing with a connection error
   ([#121](https://github.com/akiomik/idig/pull/121)).
-- `device pull` refuses to follow symbolic links inside the output directory,
-  which could redirect writes outside it
-  ([#123](https://github.com/akiomik/idig/pull/123)).
 - `device pull` reports a device file whose name differs from an earlier one
   only in case or in Unicode form, instead of overwriting the earlier file on
   a volume that does not tell such names apart and counting both as pulled
@@ -58,6 +55,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   them, as `device pull` does, instead of with 0. Files skipped because the
   backup holds no data for them still do not count
   ([#177](https://github.com/akiomik/idig/pull/177)).
+- `device backup` replaces a directory when the device moves an item onto it,
+  as libimobiledevice does, instead of failing the backup when the directory
+  is not empty ([#124](https://github.com/akiomik/idig/pull/124)).
+
+### Security
+
+- `extract` refuses paths from the backup's file list that contain `..`, which
+  a crafted backup could use to write outside the output directory
+  ([#120](https://github.com/akiomik/idig/pull/120)).
+- `device pull` refuses to follow symbolic links inside the output directory,
+  which could redirect writes outside it
+  ([#123](https://github.com/akiomik/idig/pull/123)).
 - `device backup` refuses any change the device asks for outside its own
   directory, `<OUTPUT>/<UDID>`, or through a symbolic link or special file
   inside it, which a backup never holds. A refused change fails the backup,
@@ -77,15 +86,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   another volume and linked back, for example, can no longer be changed by
   backing up into the directory it was moved to
   ([#124](https://github.com/akiomik/idig/pull/124)).
-- `device backup` replaces a directory when the device moves an item onto it,
-  as libimobiledevice does, instead of failing the backup when the directory
-  is not empty ([#124](https://github.com/akiomik/idig/pull/124)).
-
-### Security
-
-- `extract` refuses paths from the backup's file list that contain `..`, which
-  a crafted backup could use to write outside the output directory
-  ([#120](https://github.com/akiomik/idig/pull/120)).
 - `extract` refuses to follow symbolic links inside the output directory, and
   replaces a link or hard link where a file goes instead of writing through
   it. A backup extracted into its own directory could otherwise write outside
@@ -102,12 +102,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   and one put there after idig checked is replaced instead of written through
   ([#189](https://github.com/akiomik/idig/pull/189)).
 - `search` and `extract` open a backup's `Manifest.db` read-only, so reading a
-  backup no longer changes it. Before, SQLite rolled back a journal beside
-  `Manifest.db`, which in a crafted backup could delete any file you can
-  delete, and applied a write-ahead log to it. A backup whose
-  `Manifest.db-journal` may hold an unfinished change, or whose `Manifest.db`
-  is empty, is now reported instead
-  ([#140](https://github.com/akiomik/idig/pull/140)).
+  backup no longer changes `Manifest.db` or deletes files. Before, SQLite
+  rolled back a journal beside `Manifest.db`, which in a crafted backup could
+  delete any file you can delete, and applied a write-ahead log to it. A
+  backup whose `Manifest.db-journal` may hold an unfinished change, or whose
+  `Manifest.db` is empty, is now reported instead. For a `Manifest.db` in
+  write-ahead log mode, SQLite still adds `Manifest.db-shm` and an empty
+  `Manifest.db-wal` beside it if they are missing, rebuilds a stale
+  `Manifest.db-shm`, and gives an empty `Manifest.db-wal` the permissions of
+  `Manifest.db` ([#140](https://github.com/akiomik/idig/pull/140)).
 - `extract` refuses a symbolic link where a backup stores a file's data, or in
   place of the directory that holds it, and anything else that Finder does not
   store there. A crafted backup could otherwise have another of your files,
