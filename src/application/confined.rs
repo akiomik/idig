@@ -1141,9 +1141,9 @@ mod tests {
         };
 
         // Compared with a file created the same way, so that the test holds
-        // under any umask. One that already takes every bit from group and
-        // others leaves nothing to narrow, and the test then cannot tell the
-        // difference, but nor can anyone else read the file.
+        // under any umask. Under one that already takes every bit from group
+        // and others, only the earlier file without any permissions below
+        // still tells whether the new file was narrowed.
         let reference = temp.path().join("reference");
         fs::OpenOptions::new()
             .write(true)
