@@ -190,72 +190,22 @@ impl SourceDir {
     /// Creates the output directory `output_dir` and its missing parents,
     /// without creating anything inside this directory, and opens it
     ///
-    /// The longest part of `output_dir` that exists is checked first, and
-    /// then each directory as it is created, before anything is created in
-    /// it. Links in `output_dir` are followed, as it is your choice. The
-    /// directory that is opened is checked once more, through its
-    /// descriptor, so that nothing changed on the way to it in between.
+    /// Links in `output_dir` are followed, as it is your choice. The longest
+    /// part of it that exists is checked once it is opened, and each missing
+    /// directory once it is created through the one above it, before
+    /// anything is created in it (see [`Root::create_ambient`]).
     ///
     /// # Errors
     /// Returns an error if `output_dir` is this directory or inside it, or if
     /// it cannot be created, checked or opened
     pub fn create_output_dir(&self, output_dir: &Path) -> Result<Root> {
-        let mut existing = output_dir;
-        let mut missing = Vec::new();
-        // Something whose attributes cannot be read, for example because an
-        // access control list denies it, is there, and is checked below.
-        while fs::metadata(or_current(existing))
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        {
-            let (Some(parent), Some(last)) = (existing.parent(), existing.components().next_back())
-            else {
-                break;
-            };
-            missing.push(last);
-            existing = parent;
-        }
-        if missing.is_empty()
-            && fs::metadata(or_current(existing)).is_ok_and(|metadata| !metadata.is_dir())
-        {
-            anyhow::bail!(
-                "Failed to create output directory: {}: something other than a directory is \
-                 there",
-                output_dir.display()
-            );
-        }
-        self.ensure_outside(existing, output_dir)?;
-        let mut current = existing.to_path_buf();
-        for component in missing.into_iter().rev() {
-            current.push(component);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the output directory is your choice, so links on the way to it are \
-                          followed; each directory is checked as it is created, but by \
-                          path (#200)"
-            )]
-            let created = fs::create_dir(&current);
-            match created {
-                Ok(()) => {}
-                // Created in the meantime, or `.` or `..`
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Failed to create output directory: {}",
-                            output_dir.display()
-                        )
-                    });
-                }
-            }
-            self.ensure_outside(&current, output_dir)?;
-        }
-        let root = Root::open_ambient(output_dir)?;
-        let opened = root
-            .as_fd()
-            .try_clone_to_owned()
-            .with_context(|| format!("Failed to check {}", output_dir.display()))?;
-        self.ensure_outside_from(opened, output_dir)?;
-        Ok(root)
+        Root::create_ambient(output_dir, |dir| {
+            let opened = dir
+                .as_fd()
+                .try_clone_to_owned()
+                .with_context(|| format!("Failed to check {}", dir.path().display()))?;
+            self.ensure_outside_from(opened, output_dir)
+        })
     }
 
     /// Fails if `dir`, a directory below the output directory, may be this
@@ -285,14 +235,6 @@ impl SourceDir {
             )),
             _ => Ok(()),
         }
-    }
-
-    /// Fails if `dir`, or a directory above it, is this directory
-    fn ensure_outside(&self, dir: &Path, output_dir: &Path) -> Result<()> {
-        let opened = open_dir(CWD, or_current(dir), OFlags::empty())
-            .map_err(io::Error::from)
-            .with_context(|| format!("Failed to check {}", dir.display()))?;
-        self.ensure_outside_from(opened, output_dir)
     }
 
     /// Fails if the directory open as `current`, or a directory above it, is
@@ -347,15 +289,6 @@ impl SourceDir {
                 .with_context(unknown)?;
         }
         Err(anyhow::anyhow!(unknown()))
-    }
-}
-
-/// Returns `path`, or `.` if it is empty, as the parent of a relative name is
-fn or_current(path: &Path) -> &Path {
-    if path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        path
     }
 }
 
