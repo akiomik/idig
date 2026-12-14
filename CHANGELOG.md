@@ -41,12 +41,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   limit of 1024 bytes, as only each name has to fit. Before, a copy failed
   within about 20 bytes of that limit, and so did writing `Info.plist` at the
   end, because of the temporary name next to it
-  ([#142](https://github.com/akiomik/idig/issues/142), [#PR](https://github.com/akiomik/idig/pull/PR)).
+  ([#142](https://github.com/akiomik/idig/issues/142), [#219](https://github.com/akiomik/idig/pull/219)).
 - When a request from the device fails, `device backup` names the first one
   that failed, and why: in the error when the backup fails, and in a warning
   when the device reports the backup as complete all the same. Before, the
   reason was lost, as idevice does not pass it on
-  ([#191](https://github.com/akiomik/idig/issues/191), [#PR](https://github.com/akiomik/idig/pull/PR)).
+  ([#191](https://github.com/akiomik/idig/issues/191), [#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Security
 
@@ -71,22 +71,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   links and then let idevice use the path again, so what it checked could be
   replaced in between. This includes the temporary files of copies, which
   are now created and removed in the directory held open
-  ([#198](https://github.com/akiomik/idig/issues/198), [#PR](https://github.com/akiomik/idig/pull/PR)).
+  ([#198](https://github.com/akiomik/idig/issues/198), [#219](https://github.com/akiomik/idig/pull/219)).
 - The device can no longer read files outside its directory. Before, it
   could read, list and check any file under the output directory, such as
   another device's backup, and wherever a link there led
-  ([#126](https://github.com/akiomik/idig/issues/126), [#PR](https://github.com/akiomik/idig/pull/PR)).
+  ([#126](https://github.com/akiomik/idig/issues/126), [#219](https://github.com/akiomik/idig/pull/219)).
 - An upload from the device no longer writes into a file that is already at
   its name, nor through a hard link into another file, also where idevice
   failed to remove that file first, which it ignores. Part of
-  [#134](https://github.com/akiomik/idig/issues/134) ([#PR](https://github.com/akiomik/idig/pull/PR)).
+  [#134](https://github.com/akiomik/idig/issues/134) ([#219](https://github.com/akiomik/idig/pull/219)).
 - A path that spells the device's UDID in another case is taken as the
   device's directory, held open. Before, idig recognized that directory by
   its identity, which an SMB share may give to another directory too. Part
-  of [#185](https://github.com/akiomik/idig/issues/185) ([#PR](https://github.com/akiomik/idig/pull/PR)).
+  of [#185](https://github.com/akiomik/idig/issues/185) ([#219](https://github.com/akiomik/idig/pull/219)).
 - `device backup` refuses a `Status.plist` larger than 256 MiB, and keeps
   only the state it checks. Part of
-  [#175](https://github.com/akiomik/idig/issues/175) ([#PR](https://github.com/akiomik/idig/pull/PR)).
+  [#175](https://github.com/akiomik/idig/issues/175) ([#219](https://github.com/akiomik/idig/pull/219)).
 
 - By default, `extract` and `device pull` no longer write into a directory
   that was there before them, so they no longer replace files that a link on
