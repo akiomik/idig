@@ -1,0 +1,8 @@
+# The oldest macOS that idig runs on. macOS 12.3 is the first to enforce
+# `AT_SYMLINK_NOFOLLOW_ANY` and `RENAME_NOFOLLOW_ANY`, which ask the kernel
+# not to follow a symbolic link anywhere in a path (#198). An older kernel
+# ignores or refuses them, so idig also checks when it starts that they are
+# enforced (src/application/system.rs). This records the version in the
+# binaries too. A variable already set in the environment takes precedence.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.3"

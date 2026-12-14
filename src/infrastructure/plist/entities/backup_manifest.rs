@@ -1,9 +1,7 @@
-use crate::application::stored_files::open_backup_file;
+use crate::application::stored_files::BackupDir;
 use crate::infrastructure::plist::bounded;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
-use std::io::BufReader;
-use std::path::Path;
 
 /// Represents the parts of a backup's `Manifest.plist` that idig uses
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -16,20 +14,24 @@ pub struct BackupManifest {
 }
 
 impl BackupManifest {
-    /// Loads `Manifest.plist` from `backup_dir`, or returns `None` if the
-    /// backup has none
+    /// Loads `Manifest.plist` from `backup`, or returns `None` if the backup
+    /// has none
     ///
     /// # Errors
     /// Returns an error if `Manifest.plist` is a symbolic link or not a
-    /// regular file, or cannot be opened, read or parsed
+    /// regular file, or cannot be opened, read or parsed, or is larger than
+    /// [`bounded::FILE_SIZE_LIMIT`]
     #[inline]
-    pub fn load(backup_dir: &Path) -> Result<Option<Self>> {
-        let path = backup_dir.join("Manifest.plist");
-        let Some(file) = open_backup_file(&path)? else {
+    pub fn load(backup: &BackupDir) -> Result<Option<Self>> {
+        let Some(file) = backup.open_file("Manifest.plist")? else {
             return Ok(None);
         };
-        let manifest = bounded::from_reader(BufReader::new(file))
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let manifest = bounded::from_file(file).with_context(|| {
+            format!(
+                "Failed to read {}",
+                backup.path().join("Manifest.plist").display()
+            )
+        })?;
         Ok(Some(manifest))
     }
 }
@@ -42,8 +44,14 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use pretty_assertions::assert_eq;
+    use std::path::Path;
     #[cfg(unix)]
     use std::process::Command;
+
+    /// Loads `Manifest.plist` from the backup in `dir`
+    fn load(dir: &Path) -> Result<Option<BackupManifest>> {
+        BackupManifest::load(&BackupDir::open(dir)?)
+    }
 
     fn manifest_plist(body: &str) -> String {
         format!(
@@ -59,7 +67,7 @@ mod tests {
         dir.child("Manifest.plist")
             .write_str(&manifest_plist("<key>IsEncrypted</key><true/>"))?;
 
-        let manifest = BackupManifest::load(dir.path())?;
+        let manifest = load(dir.path())?;
 
         assert_eq!(manifest.map(|m| m.is_encrypted), Some(true));
         Ok(())
@@ -71,7 +79,7 @@ mod tests {
         dir.child("Manifest.plist")
             .write_str(&manifest_plist("<key>IsEncrypted</key><false/>"))?;
 
-        let manifest = BackupManifest::load(dir.path())?;
+        let manifest = load(dir.path())?;
 
         assert_eq!(manifest.map(|m| m.is_encrypted), Some(false));
         Ok(())
@@ -83,7 +91,7 @@ mod tests {
         dir.child("Manifest.plist")
             .write_str(&manifest_plist("<key>Version</key><string>10.0</string>"))?;
 
-        let manifest = BackupManifest::load(dir.path())?;
+        let manifest = load(dir.path())?;
 
         assert_eq!(manifest.map(|m| m.is_encrypted), Some(false));
         Ok(())
@@ -93,7 +101,7 @@ mod tests {
     fn test_load_missing_file() -> Result<()> {
         let dir = TempDir::new()?;
 
-        assert_eq!(BackupManifest::load(dir.path())?, None);
+        assert_eq!(load(dir.path())?, None);
         Ok(())
     }
 
@@ -105,7 +113,7 @@ mod tests {
         let not_a_directory = dir.child("backup");
         not_a_directory.write_str("not a directory")?;
 
-        assert!(BackupManifest::load(not_a_directory.path()).is_err());
+        assert!(load(not_a_directory.path()).is_err());
         Ok(())
     }
 
@@ -114,7 +122,7 @@ mod tests {
         let dir = TempDir::new()?;
         dir.child("Manifest.plist").create_dir_all()?;
 
-        assert!(BackupManifest::load(dir.path()).is_err());
+        assert!(load(dir.path()).is_err());
         Ok(())
     }
 
@@ -127,9 +135,7 @@ mod tests {
 
         // Opening a pipe without a writer would block forever.
         let backup_dir = dir.path().to_path_buf();
-        assert!(without_blocking(
-            move || BackupManifest::load(&backup_dir).is_err()
-        )?);
+        assert!(without_blocking(move || load(&backup_dir).is_err())?);
         Ok(())
     }
 
@@ -149,7 +155,7 @@ mod tests {
             backup.path().join("Manifest.plist"),
         )?;
 
-        let message = BackupManifest::load(backup.path())
+        let message = load(backup.path())
             .err()
             .map_or_default(|error| format!("{error:#}"));
         assert!(message.contains("is a symbolic link"), "{message}");
@@ -161,7 +167,7 @@ mod tests {
         let dir = TempDir::new()?;
         dir.child("Manifest.plist").write_str("not a plist")?;
 
-        assert!(BackupManifest::load(dir.path()).is_err());
+        assert!(load(dir.path()).is_err());
         Ok(())
     }
 
@@ -172,7 +178,7 @@ mod tests {
         let dir = TempDir::new()?;
         dir.child("Manifest.plist").write_binary(&expanding(20)?)?;
 
-        let error = BackupManifest::load(dir.path()).err();
+        let error = load(dir.path()).err();
 
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())

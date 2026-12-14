@@ -8,7 +8,9 @@ A tool for extracting files from iPhone backups.
 
 ## Limitations
 
-* macOS only
+* macOS 12.3 or later. idig asks macOS not to follow a symbolic link anywhere
+  in a path below a backup, which older versions cannot do, so it checks this
+  when it starts and stops on an older version.
 
 ## Installation
 

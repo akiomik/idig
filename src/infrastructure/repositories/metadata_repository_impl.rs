@@ -1,4 +1,4 @@
-use crate::application::stored_files::open_backup_file;
+use crate::application::stored_files::BackupDir;
 use crate::domain::entities::{Metadata, MetadataListing, MetadataLoadFailure};
 use crate::domain::repositories::MetadataRepository;
 use crate::domain::value_objects::MetadataId;
@@ -6,7 +6,7 @@ use crate::infrastructure::plist::bounded;
 use crate::infrastructure::plist::entities::BackupInfo;
 use anyhow::{Context as _, Result};
 use std::ffi::OsStr;
-use std::io::{self, Read as _};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -31,11 +31,13 @@ impl MetadataRepositoryImpl {
         }
     }
 
-    /// Loads the metadata of the backup identified by `id` from a plist file content
-    fn load_from_plist_content(plist_content: &[u8], id: MetadataId) -> Result<Metadata> {
-        // Parse the plist content
+    /// Loads the metadata of the backup identified by `id` from the
+    /// property list that `plist` holds, its Info.plist
+    fn load_from_plist(plist: impl Read, id: MetadataId) -> Result<Metadata> {
+        // Only the fields that `BackupInfo` names are kept, not the rest of
+        // the list, such as the apps' icons (#175)
         let plist_info: BackupInfo =
-            bounded::from_bytes(plist_content).with_context(|| "Failed to parse plist content")?;
+            bounded::from_file(plist).with_context(|| "Failed to parse plist content")?;
 
         // Convert to domain entity
         plist_info.to_domain(id)
@@ -101,11 +103,7 @@ impl MetadataRepository for MetadataRepositoryImpl {
             // reported.
             match fs::metadata(&path).await {
                 Ok(metadata) if !metadata.is_dir() => continue,
-                Ok(_) => {
-                    if is_missing(&path.join("Info.plist")).await {
-                        continue;
-                    }
-                }
+                Ok(_) => {}
                 Err(error) => {
                     listing.failures.push(MetadataLoadFailure::new(
                         path,
@@ -115,8 +113,9 @@ impl MetadataRepository for MetadataRepositoryImpl {
                 }
             }
 
-            match self.find_by_backup_directory(&path).await {
-                Ok(metadata) => listing.backups.push(metadata),
+            match read_backup(&path) {
+                Ok(Some(metadata)) => listing.backups.push(metadata),
+                Ok(None) => {}
                 Err(error) => listing
                     .failures
                     .push(MetadataLoadFailure::new(path, format!("{error:#}"))),
@@ -148,54 +147,51 @@ impl MetadataRepositoryImpl {
             ));
         }
 
-        let folder_name = backup_directory
-            .file_name()
-            .and_then(OsStr::to_str)
-            .with_context(|| {
-                format!(
-                    "Backup folder name is not valid UTF-8: {}",
-                    backup_directory.display()
-                )
-            })?;
-        let id = MetadataId::new(folder_name)?;
-
-        let info_plist_path = backup_directory.join("Info.plist");
-        let plist_content = read_backup_file(&info_plist_path)?
-            .with_context(|| format!("Info.plist file not found: {}", info_plist_path.display()))?;
-
-        Self::load_from_plist_content(&plist_content, id).with_context(|| {
+        read_backup(backup_directory)?.with_context(|| {
             format!(
-                "Failed to parse Info.plist file: {}",
-                info_plist_path.display()
+                "Info.plist file not found: {}",
+                backup_directory.join("Info.plist").display()
             )
         })
     }
 }
 
-/// Reads the backup's file at `path`, or returns `None` if nothing is there
+/// Reads the metadata of the backup in `backup_directory` from its
+/// Info.plist, or returns `None` if it has none, as a folder of another
+/// tool's data would not
+///
+/// The backup's folder is opened once, following links, and Info.plist is
+/// read through it without following a link (#145, #198).
 ///
 /// # Errors
-/// Returns an error if a symbolic link or something other than a regular file
-/// is at `path`, or if it cannot be read
-fn read_backup_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_backup_file(path)? else {
+/// Returns an error if the folder cannot be opened, Info.plist is a symbolic
+/// link or not a regular file, or cannot be read, or the folder's name or
+/// Info.plist is not that of a backup
+fn read_backup(backup_directory: &Path) -> Result<Option<Metadata>> {
+    let backup = BackupDir::open(backup_directory)?;
+    let Some(plist) = backup.open_file("Info.plist")? else {
         return Ok(None);
     };
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    Ok(Some(contents))
-}
 
-/// Returns whether nothing, not even a broken link, is at `path`
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reading the backup moves onto `Root` in step 2 of #198"
-)]
-async fn is_missing(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .await
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    let folder_name = backup_directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .with_context(|| {
+            format!(
+                "Backup folder name is not valid UTF-8: {}",
+                backup_directory.display()
+            )
+        })?;
+    let id = MetadataId::new(folder_name)?;
+
+    MetadataRepositoryImpl::load_from_plist(plist, id)
+        .with_context(|| {
+            format!(
+                "Failed to parse Info.plist file: {}",
+                backup_directory.join("Info.plist").display()
+            )
+        })
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -262,11 +258,10 @@ mod tests {
     }
 
     #[test]
-    fn test_load_from_plist_content_success() -> Result<()> {
+    fn test_load_from_plist_success() -> Result<()> {
         let plist_content = create_valid_plist_content();
         let id = MetadataId::new("backup-folder")?;
-        let metadata =
-            MetadataRepositoryImpl::load_from_plist_content(plist_content.as_bytes(), id)?;
+        let metadata = MetadataRepositoryImpl::load_from_plist(plist_content.as_bytes(), id)?;
 
         assert_eq!(metadata.id().value(), "backup-folder");
         assert_eq!(metadata.udid(), "a1b2c3d4e5f67890123456789");
@@ -277,11 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn test_load_from_plist_content_malformed_plist() -> Result<()> {
+    fn test_load_from_plist_malformed_plist() -> Result<()> {
         let malformed_content = create_malformed_plist_content();
         let id = MetadataId::new("backup-folder")?;
-        let result =
-            MetadataRepositoryImpl::load_from_plist_content(malformed_content.as_bytes(), id);
+        let result = MetadataRepositoryImpl::load_from_plist(malformed_content.as_bytes(), id);
 
         assert!(result.is_err());
         if let Err(error) = result {
@@ -293,22 +287,21 @@ mod tests {
 
     /// A property list that expands far beyond its size is refused (#170)
     #[test]
-    fn test_load_from_plist_content_refuses_a_list_that_expands() -> Result<()> {
+    fn test_load_from_plist_refuses_a_list_that_expands() -> Result<()> {
         use crate::infrastructure::plist::bounded::tests::{expanding, refuses_expansion};
         let id = MetadataId::new("backup-folder")?;
 
-        let error = MetadataRepositoryImpl::load_from_plist_content(&expanding(20)?, id).err();
+        let error = MetadataRepositoryImpl::load_from_plist(&expanding(20)?[..], id).err();
 
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
     }
 
     #[test]
-    fn test_load_from_plist_content_invalid_metadata() -> Result<()> {
+    fn test_load_from_plist_invalid_metadata() -> Result<()> {
         let invalid_content = create_invalid_plist_content();
         let id = MetadataId::new("backup-folder")?;
-        let result =
-            MetadataRepositoryImpl::load_from_plist_content(invalid_content.as_bytes(), id);
+        let result = MetadataRepositoryImpl::load_from_plist(invalid_content.as_bytes(), id);
 
         assert!(result.is_err());
         // The error should come from BackupInfo::to_domain validation

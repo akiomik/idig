@@ -9,6 +9,8 @@ pub(crate) mod output_dir;
 pub mod pull_service;
 pub mod search_service;
 pub(crate) mod stored_files;
+#[cfg(target_os = "macos")]
+pub mod system;
 #[cfg(test)]
 mod test_acl;
 
@@ -19,3 +21,4 @@ pub use list_service::ListService;
 pub use output_dir::Output;
 pub use pull_service::{PullError, PullResult, PullService};
 pub use search_service::{SearchParams, SearchService};
+pub use stored_files::BackupDir;

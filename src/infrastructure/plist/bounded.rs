@@ -11,8 +11,9 @@
 //! deeper than a backup's lists do. They also refuse a date that `plist`
 //! panics on, and turn any other panic in `plist` into an error (#174).
 //!
-//! One problem remains: the limits grow with the size of the list, which
-//! nothing bounds yet (#175).
+//! The limits grow with the size of the list. [`from_file`] bounds that
+//! size for the lists in a backup's directory (#175). `device backup`'s
+//! `Status.plist` is still read with [`from_reader`], until step 3 of #198.
 
 use anyhow::{Result, bail, ensure};
 use plist::stream::{Event, OwnedEvent, Reader};
@@ -288,11 +289,54 @@ pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     from_reader(Cursor::new(bytes))
 }
 
+/// The most bytes of a property list that [`from_file`] reads
+///
+/// It is meant to be far more than any backup's `Info.plist` or
+/// `Manifest.plist` holds, while it bounds what a crafted list costs.
+/// `Info.plist` is the larger one: besides a few names and dates, it holds
+/// each app's icon, store metadata and license, which take tens of KiB each,
+/// up to about 100 KiB. A thousand apps then take about 100 MiB. Nothing
+/// else in either list grows with what the device holds. No real backup was
+/// measured for this estimate.
+///
+/// At most this much is held in memory, and the limits of [`from_reader`]
+/// grow with it: a crafted list of this size may hold a billion values and
+/// 4 GiB of strings and data. Read into a type of the fields it needs,
+/// rather than a `plist::Value`, so that only those are kept.
+pub const FILE_SIZE_LIMIT: u64 = 256 << 20;
+
+/// Reads the property list that `file` holds as `T`, as [`from_bytes`] does,
+/// once it is read into memory, where seeking costs nothing (#175)
+///
+/// # Errors
+///
+/// Returns an error if `file` holds more than [`FILE_SIZE_LIMIT`] bytes or
+/// cannot be read, or the list cannot be read as `T` (see [`from_reader`])
+#[inline]
+pub fn from_file<T: DeserializeOwned>(file: impl Read) -> Result<T> {
+    from_bytes(&read_up_to(file, FILE_SIZE_LIMIT)?)
+}
+
+/// Reads all of `reader`, which must hold at most `limit` bytes
+fn read_up_to(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len())? <= limit,
+        "The list is larger than {} MiB, far more than a backup's lists hold",
+        limit.checked_div(1024 * 1024).unwrap_or_default()
+    );
+    Ok(bytes)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use plist::{Date, Dictionary, Uid, Value};
     use serde::Deserialize;
+    use std::io;
 
     /// A binary property list of `objects`, each encoded already, whose
     /// root is the first; a reference is one byte, so there are at most 256
@@ -637,6 +681,53 @@ pub(crate) mod tests {
                  of valid range), as a crafted one can, to crash idig"
             )
         );
+    }
+
+    /// A list is read up to the limit, and refused beyond it (#175)
+    #[test]
+    fn test_reads_files_up_to_the_limit() -> Result<()> {
+        let limit = 3 * 1024 * 1024;
+        let at_limit = vec![7; 3 * 1024 * 1024];
+        let over_limit = vec![7; 3 * 1024 * 1024 + 1];
+
+        assert_eq!(read_up_to(&at_limit[..], limit)?, at_limit);
+        assert_eq!(
+            read_up_to(&over_limit[..], limit)
+                .err()
+                .map(|error| error.to_string()),
+            Some("The list is larger than 3 MiB, far more than a backup's lists hold".to_owned())
+        );
+        Ok(())
+    }
+
+    /// `from_file` refuses a list larger than 256 MiB without parsing it
+    #[test]
+    fn test_from_file_refuses_more_than_256_mib() {
+        let over_limit = io::repeat(b' ').take(FILE_SIZE_LIMIT.saturating_add(1));
+
+        let error = from_file::<Value>(over_limit).err();
+
+        assert_eq!(
+            error.map(|error| error.to_string()),
+            Some("The list is larger than 256 MiB, far more than a backup's lists hold".to_owned())
+        );
+    }
+
+    /// `from_file` reads a list as `from_bytes` does
+    #[test]
+    fn test_reads_a_list_from_a_file() -> Result<()> {
+        let list = br#"<plist version="1.0"><dict><key>IsEncrypted</key><true/></dict></plist>"#;
+
+        let value: Value = from_file(&list[..])?;
+
+        assert_eq!(
+            value
+                .as_dictionary()
+                .and_then(|dict| dict.get("IsEncrypted"))
+                .and_then(Value::as_boolean),
+            Some(true)
+        );
+        Ok(())
     }
 
     /// More than one value is refused, as `plist` does (#170)

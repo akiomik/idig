@@ -33,9 +33,29 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a file that replaces an earlier copy is created the same way, even where the
   earlier copy allowed less. To share a file, change its permissions
   afterwards ([#206](https://github.com/akiomik/idig/pull/206)).
+- **Breaking:** idig needs macOS 12.3 or later. It checks when it starts that
+  macOS refuses a symbolic link anywhere in a path when asked to, and stops
+  otherwise. Before, the release binaries ran on macOS 10.12 and later on
+  Intel, and on macOS 11 and later on Apple silicon
+  ([#217](https://github.com/akiomik/idig/pull/217)).
 
 ### Security
 
+- `list`, `search` and `extract` open a backup's directory once, and read its
+  files through it. macOS then refuses a symbolic link at any file, or at any
+  directory on the way to it, in the same call that opens the file. Before,
+  idig checked each path and then opened it again, so what it checked could be
+  replaced in between. A link at the directory that holds a file's data, whose
+  attributes could not be read, was also taken for a directory if `readlink`
+  did not call it a link ([#149](https://github.com/akiomik/idig/issues/149),
+  [#217](https://github.com/akiomik/idig/pull/217)).
+- `Info.plist` and `Manifest.plist` are refused if they are larger than
+  256 MiB. Before, they were read whatever their size, and an encrypted
+  backup's `Manifest.plist` was kept whole while it was read, so a crafted
+  list could make idig hold hundreds of times its size in memory. Only the
+  parts that idig uses are kept now. Part of
+  [#175](https://github.com/akiomik/idig/issues/175)
+  ([#217](https://github.com/akiomik/idig/pull/217)).
 - `extract` no longer keeps a file from an app's container in place of a
   system file with the same path. Files with the same path in two domains
   met, and the domains of apps were extracted first, so an app could choose
