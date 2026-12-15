@@ -24,7 +24,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   keeps it private on volumes that keep permissions. `extract` does this also
   when no file matches. Before, they wrote into an existing directory, and
   created a missing one with the usual permissions, which `extract` did only
-  when a file matched ([#210](https://github.com/akiomik/idig/pull/210)).
+  when a file matched ([#210](https://github.com/akiomik/idig/pull/210)). They
+  also refuse to create it on a volume that someone else mounted; there,
+  create the directory yourself and pass `--into-existing`
+  ([#215](https://github.com/akiomik/idig/pull/215)).
 - **Breaking:** `extract` writes each file below a directory named after its
   domain, at `<output>/<domain>/<path>`. Before, it wrote every file at
   `<output>/<path>`, so files with the same path in two domains met, and only
