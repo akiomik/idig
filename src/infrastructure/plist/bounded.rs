@@ -12,8 +12,8 @@
 //! panics on, and turn any other panic in `plist` into an error (#174).
 //!
 //! The limits grow with the size of the list. [`from_file`] bounds that
-//! size for the lists in a backup's directory (#175). `device backup`'s
-//! `Status.plist` is still read with [`from_reader`], until step 3 of #198.
+//! size for the lists in a backup's directory, `device backup`'s
+//! `Status.plist` included (#175).
 
 use anyhow::{Result, bail, ensure};
 use plist::stream::{Event, OwnedEvent, Reader};

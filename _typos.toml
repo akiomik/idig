@@ -3,3 +3,8 @@
 udid = "udid"
 # Tag of a class key in an iOS backup keybag
 clas = "clas"
+
+[default.extend-identifiers]
+# POSIX names of an `open` flag and a permission bit, as rustix spells them
+WRONLY = "WRONLY"
+WOTH = "WOTH"

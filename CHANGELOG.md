@@ -45,9 +45,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   and path as other names are shown, with a double quote in them as `\u{22}`
   ([#163](https://github.com/akiomik/idig/issues/163),
   [#224](https://github.com/akiomik/idig/pull/224)).
+- `device backup` creates a new `Info.plist` with the permissions `0600`, less
+  the umask, as `extract` creates files. Before, it got the usual permissions, such as
+  `0644`. An `Info.plist` that replaces an earlier one still keeps that one's
+  permission bits. Only you can open `<UDID>` either way
+  ([#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Fixed
 
+- `device backup` copies and moves files whose path is longer than macOS's
+  limit of 1024 bytes, as only each name has to fit. Before, a copy failed
+  within about 20 bytes of that limit, and so did writing `Info.plist` at the
+  end, because of the temporary name next to it
+  ([#142](https://github.com/akiomik/idig/issues/142), [#219](https://github.com/akiomik/idig/pull/219)).
 - Results written to a stdout that is open only for reading, as with
   `1</dev/null`, are no longer lost while the command exits with 0. idig now
   stops with "Failed to write to stdout" and exits with 1, as it already did
@@ -65,6 +75,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   no kind of file, or several, which before could pass for a directory
   ([#178](https://github.com/akiomik/idig/issues/178),
   [#222](https://github.com/akiomik/idig/pull/222)).
+- When a request from the device fails, `device backup` names the first one
+  that failed, and why: in the error when the backup fails, and in a warning
+  when the device reports the backup as complete all the same. Before, the
+  reason was lost, as idevice does not pass it on
+  ([#191](https://github.com/akiomik/idig/issues/191), [#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Security
 
@@ -96,6 +111,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   parts that idig uses are kept now. Part of
   [#175](https://github.com/akiomik/idig/issues/175)
   ([#217](https://github.com/akiomik/idig/pull/217)).
+- `device backup` opens the device's directory, `<OUTPUT>/<UDID>`, once, and
+  carries out each request from the device below it, one directory at a
+  time, without following a symbolic link. Before, it checked each path for
+  links and then let idevice use the path again, so what it checked could be
+  replaced in between. This includes the temporary files of copies, which
+  are now created and removed in the directory held open
+  ([#198](https://github.com/akiomik/idig/issues/198), [#219](https://github.com/akiomik/idig/pull/219)).
+- The device can no longer read files outside its directory. Before, it
+  could read, list and check any file under the output directory, such as
+  another device's backup, and wherever a link there led
+  ([#126](https://github.com/akiomik/idig/issues/126), [#219](https://github.com/akiomik/idig/pull/219)).
+- An upload from the device no longer writes into a file that is already at
+  its name, nor through a hard link into another file, also where idevice
+  failed to remove that file first, which it ignores. Part of
+  [#134](https://github.com/akiomik/idig/issues/134) ([#219](https://github.com/akiomik/idig/pull/219)).
+- A path that spells the device's UDID in another case is taken as the
+  device's directory, held open. Before, idig recognized that directory by
+  its identity, which an SMB share may give to another directory too. Part
+  of [#185](https://github.com/akiomik/idig/issues/185) ([#219](https://github.com/akiomik/idig/pull/219)).
+- `device backup` refuses a `Status.plist` larger than 256 MiB, and keeps
+  only the state it checks. Part of
+  [#175](https://github.com/akiomik/idig/issues/175) ([#219](https://github.com/akiomik/idig/pull/219)).
 - `extract` no longer keeps a file from an app's container in place of a
   system file with the same path. Files with the same path in two domains
   met, and the domains of apps were extracted first, so an app could choose

@@ -11,18 +11,14 @@
 //! - [`WrittenFiles`] refuses a file that would replace one written earlier
 //!   in the same run, under a name the volume does not tell apart, and one
 //!   whose destination holds something that cannot be identified.
-//! - [`unused_partial_path`] and [`discard_partial`] are what `device backup`
-//!   still writes its files with, by path, until it moves onto [`Root`] too.
 
-use super::confined::{FileIdentity, Name, Root, identity_through, open_dir, partial_name};
+use super::confined::{FileIdentity, Name, Root, identity_through, open_dir};
 use anyhow::{Context as _, Result};
 use rustix::fs::OFlags;
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process;
 
 /// The output directory of `extract` or `device pull`, and whether it may
 /// exist already
@@ -72,68 +68,11 @@ impl<'path> Output<'path> {
     }
 }
 
-/// How many temporary names to try before giving up on a file
-const PARTIAL_NAME_ATTEMPTS: u32 = 100;
-
 /// How many directories `SourceDir::ensure_outside_from` walks up, at most
 ///
 /// No directory is nearly this deep. The limit only ends a walk that a file
 /// system's `..` sends round in a circle.
 const MAX_LEVELS: usize = 1 << 16;
-
-/// Returns a temporary path next to `destination` that nothing has yet
-///
-/// The caller creates a new file there, so that it never writes through
-/// something already there, then moves it into place or removes it with
-/// [`discard_partial`]. A name that something already has, such as a link
-/// that someone placed, is skipped, and the path is never `destination`
-/// itself, even if that is named like a temporary file.
-pub fn unused_partial_path(destination: &Path) -> Result<PathBuf> {
-    let pid = process::id();
-    for attempt in 0..PARTIAL_NAME_ATTEMPTS {
-        let path = partial_path(destination, pid, attempt);
-        if path == destination {
-            continue;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`device backup` writes by path until step 3 of #198 moves it onto `Root`"
-        )]
-        let checked = fs::symlink_metadata(&path);
-        match checked {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
-            Ok(_) => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to check {}", path.display()));
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "Failed to find a free temporary name next to {}",
-        destination.display()
-    ))
-}
-
-/// Removes the temporary file `partial` after writing it failed with `error`
-///
-/// The file may hold part of the data, decrypted, so a file that cannot be
-/// removed is added to the error rather than left behind silently. One being
-/// written when idig is stopped is still left behind (#139).
-pub fn discard_partial(partial: &Path, error: anyhow::Error) -> anyhow::Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`device backup` writes by path until step 3 of #198 moves it onto `AtomicFile`"
-    )]
-    let removed = fs::remove_file(partial);
-    match removed {
-        Ok(()) => error,
-        Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => error,
-        Err(remove_error) => anyhow::anyhow!(
-            "{error:#}; the temporary file {} could not be removed: {remove_error}",
-            partial.display()
-        ),
-    }
-}
 
 /// The files written below an output directory in one run, by file
 /// identity, with where each came from
@@ -352,14 +291,11 @@ impl SourceDir {
     }
 }
 
-/// Returns a temporary path next to `destination`, unique to process `pid`
-/// and `attempt`
-///
-/// The name is short, so it fits in any directory. It can be longer than the
-/// destination's name, though, and a path within about 20 bytes of macOS's
-/// 1024-byte limit then becomes too long (#142).
+/// Returns the temporary path next to `destination` that an `AtomicFile`
+/// of process `pid` tries at `attempt`, for tests to place something there
+#[cfg(test)]
 pub fn partial_path(destination: &Path, pid: u32, attempt: u32) -> PathBuf {
-    destination.with_file_name(partial_name(pid, attempt))
+    destination.with_file_name(super::confined::partial_name(pid, attempt))
 }
 
 #[cfg(test)]
@@ -367,6 +303,7 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
+    use std::fs;
 
     /// An output directory that cannot be created is reported as such, and
     /// one that cannot be checked, such as a broken link, is not taken for
@@ -714,88 +651,5 @@ mod tests {
             partial_path(Path::new("/tmp/out/DCIM/IMG_0001.HEIC"), 42, 3),
             PathBuf::from("/tmp/out/DCIM/.idig-partial-42-3")
         );
-    }
-
-    /// A temporary name that something already has, such as a link that
-    /// someone placed, is skipped rather than written through
-    #[cfg(unix)]
-    #[test]
-    fn test_unused_partial_path_skips_taken_names() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        let output = TempDir::new()?;
-        let destination = output.path().join("x");
-        let pid = process::id();
-        symlink("/nonexistent", partial_path(&destination, pid, 0))?;
-        fs::create_dir(partial_path(&destination, pid, 1))?;
-
-        assert_eq!(
-            unused_partial_path(&destination)?,
-            partial_path(&destination, pid, 2)
-        );
-        Ok(())
-    }
-
-    /// A file may be named like a temporary file; its temporary file must
-    /// still be another one
-    #[test]
-    fn test_unused_partial_path_is_never_the_destination() -> Result<()> {
-        let output = TempDir::new()?;
-        let destination = partial_path(&output.path().join("x"), process::id(), 0);
-
-        let partial = unused_partial_path(&destination)?;
-
-        assert_ne!(partial, destination);
-        Ok(())
-    }
-
-    /// A temporary name that cannot be checked is reported, not taken
-    #[cfg(unix)]
-    #[test]
-    fn test_unused_partial_path_reports_a_failed_check() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let output = TempDir::new()?;
-        // Without search permission, nothing in it can be checked.
-        let unsearchable = output.path().join("unsearchable");
-        fs::create_dir(&unsearchable)?;
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o600))?;
-
-        let partial = unused_partial_path(&unsearchable.join("file"));
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o700))?;
-
-        let partial = partial.err().map(|error| format!("{error:#}"));
-        assert!(
-            partial
-                .as_deref()
-                .is_some_and(|error| error.starts_with("Failed to check")),
-            "{partial:?}"
-        );
-        Ok(())
-    }
-
-    /// A temporary file that cannot be removed is reported, as it may hold
-    /// part of a file, for example decrypted data
-    #[cfg(unix)]
-    #[test]
-    fn test_discard_partial_reports_a_file_it_cannot_remove() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let output = TempDir::new()?;
-        let partial = unused_partial_path(&output.path().join("x"))?;
-        fs::write(&partial, "part of the data")?;
-        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o500))?;
-
-        let kept = discard_partial(&partial, anyhow::anyhow!("copy failed"));
-        fs::set_permissions(output.path(), fs::Permissions::from_mode(0o700))?;
-        let removed = discard_partial(&partial, anyhow::anyhow!("copy failed"));
-
-        let kept = format!("{kept:#}");
-        assert!(kept.starts_with("copy failed"), "{kept}");
-        assert!(kept.contains("could not be removed"), "{kept}");
-        assert!(kept.contains(".idig-partial-"), "{kept}");
-        assert_eq!(format!("{removed:#}"), "copy failed");
-        assert!(!partial.exists());
-        // A file that is already gone needs no mention.
-        let gone = discard_partial(&partial, anyhow::anyhow!("copy failed"));
-        assert_eq!(format!("{gone:#}"), "copy failed");
-        Ok(())
     }
 }

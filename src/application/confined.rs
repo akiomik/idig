@@ -17,6 +17,8 @@
 //! - An [`AtomicFile`] is a new file, created at a temporary name where
 //!   nothing is, that replaces the file at its name only once it is
 //!   complete, and is otherwise removed.
+//! - A [`Refusal`] is an error for something refused on purpose, such as a
+//!   link where none is followed, rather than an operation that failed.
 //!
 //! Paths are kept only to name things in messages, so a path of any length
 //! works, even one longer than the system allows for a path (#142).
@@ -31,14 +33,16 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::path::Arg;
 use rustix::process::geteuid;
-use std::ffi::OsStr;
-#[cfg(target_os = "macos")]
-use std::ffi::OsString;
+use std::error::Error as StdError;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
@@ -106,6 +110,53 @@ const NEW_OUTPUT_MODE: Mode = Mode::RWXU;
 /// The permission bits of a new directory, less those the umask removes
 const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
 
+/// How `Root::create_new_file` creates a file: for writing, only where
+/// nothing is, not even a link
+const NEW_FILE_FLAGS: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The permission bits of a file that `Root::create_new_file` creates, less
+/// those the umask removes, as `File::create` gives
+const NEW_FILE_MODE: Mode = Mode::RUSR
+    .union(Mode::WUSR)
+    .union(Mode::RGRP)
+    .union(Mode::WGRP)
+    .union(Mode::ROTH)
+    .union(Mode::WOTH);
+
+/// An error for something refused on purpose, such as a symbolic link
+/// where none is followed or a path that leaves its directory, rather than
+/// an operation that failed
+///
+/// `device backup` fails a backup in which it refused a request from the
+/// device, even if the device then reports success, as a refusal means
+/// that the device, or someone else, asked for what a backup never needs.
+#[derive(Debug)]
+pub struct Refusal(String);
+
+impl Refusal {
+    /// The error for refusing what `message` says
+    pub fn error(message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self(message.into()))
+    }
+
+    /// Whether `error`, or an error that caused it, is a refusal
+    pub fn is_in(error: &anyhow::Error) -> bool {
+        error.chain().any(<dyn StdError>::is::<Self>)
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl StdError for Refusal {}
+
 /// One name in a directory: not empty, `.` or `..`, and without `/` or NUL
 ///
 /// Only [`Name::parse`], [`RelPath`] and [`AtomicFile`] make one.
@@ -152,14 +203,16 @@ impl RelPath {
     /// Returns an error if `path` starts with `/`, has the name `..`, or
     /// holds NUL
     pub fn parse(path: &str) -> Result<Self> {
-        anyhow::ensure!(
-            !path.starts_with('/') && !path.split('/').any(|part| part == ".."),
-            "Refusing a path that leaves the directory it is in: {path}"
-        );
-        anyhow::ensure!(
-            !path.contains('\0'),
-            "Refusing a path with a NUL character: {path}"
-        );
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            return Err(Refusal::error(format!(
+                "Refusing a path that leaves the directory it is in: {path}"
+            )));
+        }
+        if path.contains('\0') {
+            return Err(Refusal::error(format!(
+                "Refusing a path with a NUL character: {path}"
+            )));
+        }
         let names = path
             .split('/')
             .filter(|part| !matches!(*part, "" | "."))
@@ -192,7 +245,9 @@ impl RelPath {
             .is_some_and(|last| !matches!(last, "" | "."));
         match dir.names.pop() {
             Some(name) if ends_in_name => Ok((dir, name)),
-            _ => anyhow::bail!("Refusing a path that does not end in a name: {path}"),
+            _ => Err(Refusal::error(format!(
+                "Refusing a path that does not end in a name: {path}"
+            ))),
         }
     }
 }
@@ -210,6 +265,14 @@ impl FileIdentity {
         Self {
             device: device_number(stat),
             inode: stat.st_ino,
+        }
+    }
+
+    /// The identity of the file whose attributes are `metadata`
+    pub fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
         }
     }
 }
@@ -620,11 +683,17 @@ impl Root {
     /// # Errors
     /// Returns the error from reading the attributes if something is at
     /// `name` but can be neither checked nor opened
-    fn stat_of(&self, name: &Name) -> io::Result<Option<Stat>> {
-        match statat(&self.fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+    pub fn stat_of(&self, name: &Name) -> io::Result<Option<Stat>> {
+        self.stat_at(name.as_str())
+    }
+
+    /// [`Root::stat_of`] for any name in this directory, such as one listed
+    /// by [`Root::entries`]
+    fn stat_at<P: Arg + Copy>(&self, name: P) -> io::Result<Option<Stat>> {
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
             Err(Errno::NOENT) => Ok(None),
-            Err(error) => match openat(&self.fd, name.as_str(), PEEK_FLAGS, Mode::empty()) {
+            Err(error) => match openat(&self.fd, name, PEEK_FLAGS, Mode::empty()) {
                 Ok(opened) => Ok(Some(fstat(opened)?)),
                 // `NOFOLLOW` refuses a link with `ELOOP`.
                 Err(Errno::LOOP) => Ok(None),
@@ -646,13 +715,7 @@ impl Root {
     /// Returns an error if a directory is a link or not a directory, cannot
     /// be opened or created, or if `check` fails
     pub fn create_dirs(&self, dirs: &RelPath, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
-        let mut current = Self {
-            fd: self
-                .fd
-                .try_clone()
-                .with_context(|| format!("Failed to open {}", self.path.display()))?,
-            path: self.path.clone(),
-        };
+        let mut current = self.duplicate()?;
         for name in &dirs.names {
             current = current.create_dir(name)?;
             check(&current)?;
@@ -708,6 +771,174 @@ impl Root {
     /// Opens the directory `name` in this one without following a link
     fn open_subdir(&self, name: &Name) -> Result<OwnedFd, Errno> {
         open_dir(&self.fd, name.as_str(), OFlags::NOFOLLOW)
+    }
+
+    /// Another descriptor for this directory
+    fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            fd: self
+                .fd
+                .try_clone()
+                .with_context(|| format!("Failed to open {}", self.path.display()))?,
+            path: self.path.clone(),
+        })
+    }
+
+    /// Opens the directories along `dirs` below this one, one at a time,
+    /// without creating any, and returns the last one with the identities of
+    /// those opened on the way, or `None` if one is missing
+    ///
+    /// Each is opened through the one above it without following a link, as
+    /// in [`Root::create_dirs`]. The identities are of the directories below
+    /// this one, the last included, for a caller to tell whether something
+    /// lies on the way. A directory whose attributes cannot be read even
+    /// through its descriptor is left out of them.
+    ///
+    /// # Errors
+    /// Returns an error if a directory on the way is a link or not a
+    /// directory, or cannot be opened or checked
+    pub fn open_dirs(&self, dirs: &RelPath) -> Result<Option<(Self, Vec<FileIdentity>)>> {
+        let mut current = self.duplicate()?;
+        let mut identities = Vec::new();
+        for name in &dirs.names {
+            let opened = current.open_subdir(name);
+            if matches!(opened, Err(Errno::NOENT)) {
+                return Ok(None);
+            }
+            current = current.opened_subdir(OsStr::new(name.as_str()), opened)?;
+            if let Some(identity) = current
+                .identity()
+                .with_context(|| format!("Failed to check {}", current.path.display()))?
+            {
+                identities.push(identity);
+            }
+        }
+        Ok(Some((current, identities)))
+    }
+
+    /// The names in this directory, other than `.` and `..`
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be listed
+    pub fn entries(&self) -> Result<Vec<OsString>> {
+        let context = || format!("Failed to list {}", self.path.display());
+        let listing = openat(&self.fd, ".", READ_DIR_FLAGS, Mode::empty())
+            .and_then(Dir::new)
+            .map_err(io::Error::from)
+            .with_context(context)?;
+        let mut names = Vec::new();
+        for entry in listing {
+            let entry = entry.map_err(io::Error::from).with_context(context)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// The attributes of what is at `name` in this directory, a name that
+    /// [`Root::entries`] listed, as [`Root::stat_of`] reads them
+    ///
+    /// # Errors
+    /// Returns the error from [`Root::stat_of`]
+    pub fn stat_of_entry(&self, name: &OsStr) -> io::Result<Option<Stat>> {
+        self.stat_at(name)
+    }
+
+    /// Removes what is at `name` in this directory, without following a
+    /// link: a file or a link, or a directory with everything in it, and
+    /// returns whether something was there
+    ///
+    /// A link in the directory is removed, not followed. Directories are
+    /// opened one at a time through the one above, so no path has to fit
+    /// the system's limit.
+    ///
+    /// # Errors
+    /// Returns an error if something cannot be checked, opened or removed.
+    /// What was removed before then stays removed.
+    pub fn remove(&self, name: &Name) -> Result<bool> {
+        let name = OsStr::new(name.as_str());
+        let Some(stat) = self
+            .stat_at(name)
+            .with_context(|| format!("Failed to check {}", self.path.join(name).display()))?
+        else {
+            return Ok(false);
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            self.unlink(name, AtFlags::empty())?;
+            return Ok(true);
+        }
+        // The directories being emptied, each with its name in the one above
+        // and what is left to remove in it, deepest last. A tree of any depth
+        // takes no more than a descriptor for each level.
+        let mut pending = vec![self.removing(name)?];
+        while let Some((dir, _, left)) = pending.last_mut() {
+            let Some(entry) = left.pop() else {
+                if let Some((_, emptied, _)) = pending.pop() {
+                    let parent = pending.last().map_or(self, |(parent, _, _)| parent);
+                    parent.unlink(&emptied, AtFlags::REMOVEDIR)?;
+                }
+                continue;
+            };
+            let is_dir = dir
+                .stat_at(entry.as_os_str())
+                .with_context(|| format!("Failed to check {}", dir.path.join(&entry).display()))?
+                .is_some_and(|found| FileType::from_raw_mode(found.st_mode) == FileType::Directory);
+            if is_dir {
+                let inner = dir.removing(&entry)?;
+                pending.push(inner);
+            } else {
+                dir.unlink(&entry, AtFlags::empty())?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Opens the directory `name` in this one, without following a link, to
+    /// remove what is in it
+    fn removing(&self, name: &OsStr) -> Result<(Self, OsString, Vec<OsString>)> {
+        let dir = self.opened_subdir(name, open_dir(&self.fd, name, OFlags::NOFOLLOW))?;
+        let entries = dir.entries()?;
+        Ok((dir, name.to_owned(), entries))
+    }
+
+    /// Removes the entry `name` in this directory, with `flags` such as
+    /// `REMOVEDIR`
+    fn unlink(&self, name: &OsStr, flags: AtFlags) -> Result<()> {
+        unlinkat(&self.fd, name, flags)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to remove {}", self.path.join(name).display()))
+    }
+
+    /// Moves `from` in this directory to `to` in `to_dir`, by name, replacing
+    /// a file or an empty directory there as the system does
+    ///
+    /// # Errors
+    /// Returns an error if the system refuses the move
+    pub fn rename(&self, from: &Name, to_dir: &Self, to: &Name) -> Result<()> {
+        renameat(&self.fd, from.as_str(), &to_dir.fd, to.as_str())
+            .map_err(io::Error::from)
+            .with_context(|| {
+                format!(
+                    "Failed to move {} to {}",
+                    self.path_of(from).display(),
+                    to_dir.path_of(to).display()
+                )
+            })
+    }
+
+    /// Creates a new file at `name` in this directory, where nothing is, not
+    /// even a link, with the permission bits that `File::create` gives
+    ///
+    /// # Errors
+    /// Returns an error if something is at `name`, or the file cannot be
+    /// created
+    pub fn create_new_file(&self, name: &Name) -> Result<File> {
+        openat(&self.fd, name.as_str(), NEW_FILE_FLAGS, NEW_FILE_MODE)
+            .map(File::from)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to create {}", self.path_of(name).display()))
     }
 }
 
@@ -875,10 +1106,10 @@ fn or_current(path: &Path) -> &Path {
 
 /// The error for a symbolic link at `path`, where a directory is wanted
 fn refuse_link(path: &Path) -> anyhow::Error {
-    anyhow::anyhow!(
+    Refusal::error(format!(
         "Refusing to follow a symbolic link in the output directory: {}",
         path.display()
-    )
+    ))
 }
 
 /// A new file that replaces the one at its name only once it is complete
@@ -1326,6 +1557,172 @@ mod tests {
         assert!(temp.path().join("a/b/c").is_dir());
         assert_eq!(same.identity()?, created.identity()?);
         assert_eq!(itself.identity()?, root.identity()?);
+        Ok(())
+    }
+
+    /// Refusals are told apart from operations that failed, also once
+    /// context is added
+    #[test]
+    fn test_refusals_are_told_apart() -> Result<()> {
+        let temp = TempDir::new()?;
+        symlink(temp.path(), temp.path().join("link"))?;
+        let root = Root::open_ambient(temp.path())?;
+
+        let leaving = RelPath::parse("a/../b").err();
+        let not_a_name = RelPath::parse_file("a/").err();
+        let link = root
+            .create_dirs(&RelPath::parse("link/inner")?, |_| Ok(()))
+            .err()
+            .map(|error| error.context("Failed to back up"));
+        let failed = root.rename(&name("missing"), &root, &name("moved")).err();
+
+        for refused in [&leaving, &not_a_name, &link] {
+            assert!(refused.as_ref().is_some_and(Refusal::is_in), "{refused:?}");
+        }
+        assert!(
+            failed.as_ref().is_some_and(|error| !Refusal::is_in(error)),
+            "{failed:?}"
+        );
+        Ok(())
+    }
+
+    /// Existing directories are opened without creating any, and the
+    /// identities of those on the way are given
+    #[test]
+    fn test_open_dirs_opens_what_exists() -> Result<()> {
+        let temp = TempDir::new()?;
+        fs::create_dir_all(temp.path().join("a/b"))?;
+        fs::write(temp.path().join("a/file"), "data")?;
+        symlink(temp.path().join("a"), temp.path().join("link"))?;
+        let root = Root::open_ambient(temp.path())?;
+        let identity = |path: &str| -> Result<FileIdentity> {
+            Ok(FileIdentity::from_metadata(&fs::metadata(
+                temp.path().join(path),
+            )?))
+        };
+
+        let opened = root.open_dirs(&RelPath::parse("a/b")?)?;
+        let itself = root.open_dirs(&RelPath::default())?;
+        let missing = root.open_dirs(&RelPath::parse("a/missing/c")?)?;
+
+        let (below, on_the_way) = opened.context("a/b is there")?;
+        assert_eq!(below.path(), temp.path().join("a/b"));
+        assert_eq!(on_the_way, [identity("a")?, identity("a/b")?]);
+        let (same, none_on_the_way) = itself.context("the directory is there")?;
+        assert_eq!(same.identity()?, root.identity()?);
+        assert_eq!(none_on_the_way, []);
+        assert!(missing.is_none());
+        assert!(!temp.path().join("a/missing").exists());
+        for path in ["link/b", "a/file/c"] {
+            assert!(root.open_dirs(&RelPath::parse(path)?).is_err(), "{path}");
+        }
+        Ok(())
+    }
+
+    /// A directory is listed by its names, without `.` and `..`
+    #[test]
+    fn test_entries_lists_names() -> Result<()> {
+        let temp = TempDir::new()?;
+        fs::create_dir(temp.path().join("dir"))?;
+        fs::write(temp.path().join("file"), "data")?;
+        symlink("nowhere", temp.path().join("link"))?;
+        let root = Root::open_ambient(temp.path())?;
+
+        let mut names = root.entries()?;
+        names.sort();
+
+        assert_eq!(names, ["dir", "file", "link"]);
+        let link = root.stat_of_entry(OsStr::new("link"))?.context("missing")?;
+        assert_eq!(FileType::from_raw_mode(link.st_mode), FileType::Symlink);
+        Ok(())
+    }
+
+    /// Removing a directory removes what is in it, and a link in it rather
+    /// than what it leads to
+    #[test]
+    fn test_remove_removes_trees_without_following_links() -> Result<()> {
+        let temp = TempDir::new()?;
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("kept"))?;
+        fs::write(outside.join("kept/file"), "kept")?;
+        let dir = temp.path().join("dir");
+        fs::create_dir_all(dir.join("tree/a/b"))?;
+        fs::write(dir.join("tree/a/b/file"), "data")?;
+        fs::write(dir.join("tree/file"), "data")?;
+        symlink(&outside, dir.join("tree/a/link"))?;
+        symlink(&outside, dir.join("link"))?;
+        fs::write(dir.join("file"), "data")?;
+        let root = Root::open_ambient(&dir)?;
+
+        let tree = root.remove(&name("tree"))?;
+        let link = root.remove(&name("link"))?;
+        let file = root.remove(&name("file"))?;
+        let missing = root.remove(&name("missing"))?;
+
+        assert_eq!([tree, link, file, missing], [true, true, true, false]);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert_eq!(fs::read_to_string(outside.join("kept/file"))?, "kept");
+        Ok(())
+    }
+
+    /// A tree deeper than a path can be long is removed, as each directory
+    /// is reached through the one above it
+    #[test]
+    fn test_remove_removes_deep_trees() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = Root::open_ambient(temp.path())?;
+        let deep = vec!["deep"; 300].join("/");
+        let last = root.create_dirs(&RelPath::parse(&deep)?, |_| Ok(()))?;
+        drop(last.create_new_file(&name("file"))?);
+
+        assert!(root.remove(&name("deep"))?);
+
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Moving replaces a file at the destination, in this directory or
+    /// another one
+    #[test]
+    fn test_rename_moves_between_directories() -> Result<()> {
+        let temp = TempDir::new()?;
+        fs::create_dir(temp.path().join("other"))?;
+        fs::write(temp.path().join("file"), "new")?;
+        fs::write(temp.path().join("other/earlier"), "earlier")?;
+        let root = Root::open_ambient(temp.path())?;
+        let other = root.create_dirs(&RelPath::parse("other")?, |_| Ok(()))?;
+
+        root.rename(&name("file"), &other, &name("earlier"))?;
+        let missing = root.rename(&name("file"), &other, &name("again"));
+
+        assert_eq!(
+            fs::read_to_string(temp.path().join("other/earlier"))?,
+            "new"
+        );
+        assert!(!temp.path().join("file").exists());
+        assert!(missing.is_err());
+        Ok(())
+    }
+
+    /// A new file is created only where nothing is, not even a link
+    #[test]
+    fn test_create_new_file_creates_only_where_nothing_is() -> Result<()> {
+        let temp = TempDir::new()?;
+        fs::write(temp.path().join("earlier"), "earlier")?;
+        symlink(temp.path().join("target"), temp.path().join("link"))?;
+        let root = Root::open_ambient(temp.path())?;
+
+        let mut file = root.create_new_file(&name("new"))?;
+        file.write_all(b"data")?;
+        drop(file);
+        let earlier = root.create_new_file(&name("earlier"));
+        let link = root.create_new_file(&name("link"));
+
+        assert_eq!(fs::read_to_string(temp.path().join("new"))?, "data");
+        assert!(earlier.is_err());
+        assert!(link.is_err());
+        assert_eq!(fs::read_to_string(temp.path().join("earlier"))?, "earlier");
+        assert!(!temp.path().join("target").exists());
         Ok(())
     }
 

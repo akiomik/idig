@@ -4,31 +4,29 @@ use anyhow::{Context as _, Result};
 use idevice::IdeviceError;
 use idevice::IdeviceService as _;
 use idevice::lockdown::LockdownClient;
-use idevice::mobilebackup2::{
-    BackupDelegate, BackupProgress, DirEntryInfo, FsBackupDelegate, MobileBackup2Client,
-};
+use idevice::mobilebackup2::{BackupDelegate, BackupProgress, DirEntryInfo, MobileBackup2Client};
 use idevice::provider::{IdeviceProvider as _, UsbmuxdProvider};
 use plist::{Dictionary, Value};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, chmodat, fstat, fstatfs};
+use serde::Deserialize;
 use std::env;
-use std::ffi::OsString;
-#[cfg(unix)]
-use std::fs::Permissions;
-use std::fs::{self as std_fs, Metadata};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self as std_fs, File, Permissions};
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt as _;
-#[cfg(unix)]
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf, absolute};
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::fs;
-use tokio::task;
 
 use super::sync_lock::SyncLock;
-use crate::application::output_dir::{discard_partial, unused_partial_path};
-use crate::application::stored_files::{copy_stored_file, open_backup_file};
+use crate::application::confined::{
+    AtomicFile, FileIdentity, Name, Refusal, RelPath, Root, open_dir,
+};
+use crate::application::stored_files::BackupDir;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 use crate::infrastructure::plist::bounded;
 
@@ -146,7 +144,7 @@ fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
 /// [`resolve_existing`])
 #[expect(
     clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    reason = "the output directory is compared with Finder's backup directory by path, as you and Finder name them, before anything is opened; nothing is changed through these paths"
 )]
 fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = if path.is_absolute() {
@@ -206,7 +204,7 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 /// more than [`MAX_LINKS`] links that lead nowhere
 #[expect(
     clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    reason = "Finder's backup directory is resolved by path, as Finder names it, to compare it with the output directory; nothing is changed through it"
 )]
 fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = absolute(path)?;
@@ -408,62 +406,75 @@ impl DeviceBackup {
         // so that another backup of the device cannot change the directory first.
         // Best effort: closing the connection frees the lock even if this fails.
         drop(sync_lock.release().await);
-        finished?;
+        let failed_request = finished?;
 
-        Ok(BackupSummary { device, backup_dir })
+        Ok(BackupSummary {
+            device,
+            backup_dir,
+            failed_request,
+        })
     }
 
     /// Transfers the backup into `backup_dir`, checks that the device finished
     /// it, and writes `Info.plist`
+    ///
+    /// Returns the first request from the device that failed, if the device
+    /// reported the backup as complete all the same.
     async fn back_up<F>(
         provider: &UsbmuxdProvider,
         device: &BackupDevice,
         output_root: &Path,
         backup_dir: &Path,
         on_progress: F,
-    ) -> Result<()>
+    ) -> Result<Option<String>>
     where
         F: Fn(BackupProgressUpdate) + Send + Sync,
     {
-        prepare_backup_dir(backup_dir, finder_backup_root().as_deref()).await?;
-        Self::transfer(provider, device, output_root, backup_dir, on_progress).await?;
-        finalize_backup(
-            backup_dir,
+        let root = prepare_backup_dir(backup_dir, finder_backup_root().as_deref())?;
+        let dir = DeviceDir::new(root, output_root, &device.udid);
+        let (dir, failed_request) = Self::transfer(provider, device, dir, on_progress).await?;
+        finish_backup(
+            &dir.root,
             device,
             whole_seconds(SystemTime::now()),
             finder_backup_root().as_deref(),
+            failed_request,
         )
     }
 
     /// Runs the mobilebackup2 exchange that copies the backup to the host
     ///
-    /// The device may only change files inside `backup_dir`, its directory in
-    /// `output_root`.
+    /// The device may only use files inside `dir`, its directory in the
+    /// output directory. Returns `dir` once the device is done with it, and
+    /// the first request that failed, if the device reported success all the
+    /// same.
     async fn transfer<F>(
         provider: &UsbmuxdProvider,
         device: &BackupDevice,
-        output_root: &Path,
-        backup_dir: &Path,
+        dir: DeviceDir,
         on_progress: F,
-    ) -> Result<()>
+    ) -> Result<(DeviceDir, Option<String>)>
     where
         F: Fn(BackupProgressUpdate) + Send + Sync,
     {
         let mut client = MobileBackup2Client::connect(provider)
             .await
             .context("Failed to start the backup service on the device")?;
-        let delegate =
-            ProgressDelegate::new(on_progress, backup_dir, finder_backup_root().as_deref())
-                .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?;
+        let output_root = dir.output_root.clone();
+        let delegate = ProgressDelegate::new(on_progress, dir);
         // The backup future is large; keep it on the heap.
         let response =
-            Box::pin(client.backup_from_path(output_root, Some(&device.udid), None, &delegate))
+            Box::pin(client.backup_from_path(&output_root, Some(&device.udid), None, &delegate))
                 .await
-                .context("Backup failed")?;
+                .context("Backup failed")
+                .map_err(|error| with_failure(error, delegate.failure()))?;
         // Best effort: the backup is complete even if the goodbye is lost.
         drop(client.disconnect().await);
 
         check_response(response.as_ref(), delegate.refusal())
+            .map_err(|error| with_failure(error, delegate.failure()))?;
+        let failed_request = delegate.failure().map(str::to_owned);
+        Ok((delegate.into_dir(), failed_request))
     }
 }
 
@@ -487,15 +498,20 @@ fn device_dir(output_root: &Path, udid: &str) -> Result<PathBuf> {
     Ok(output_root.join(udid))
 }
 
-/// Creates `backup_dir` if needed and sets its permissions to owner-only (`0700`)
+/// Opens `backup_dir`, creating it if needed, and makes it owner-only
+/// (`0700`)
 ///
 /// The backup holds the device's data, unencrypted unless the device encrypts
 /// its backups. Access control lists are left as they are.
 ///
-/// Before its permissions are changed, `backup_dir` is checked as the device's
-/// directory (see [`BackupArea::new`]). The check before anything is created
-/// compares the names that do not exist yet ignoring case only, but a volume
-/// may treat other names as equal, such as names in another Unicode
+/// Links in `backup_dir`, `<UDID>` included, are followed, as they are your
+/// choice, for example to keep the backup on another volume. What it leads
+/// to is held open from then on (see [`DeviceDir`]).
+///
+/// Before its permissions are changed, it is checked against Finder's
+/// backups (see [`ensure_apart_from_finder`]). The check before anything is
+/// created compares the names that do not exist yet ignoring case only, but
+/// a volume may treat other names as equal, such as names in another Unicode
 /// normalization form. If this check refuses, the directories that were
 /// created, which are empty, are removed again.
 ///
@@ -504,9 +520,9 @@ fn device_dir(output_root: &Path, udid: &str) -> Result<PathBuf> {
 /// if the device may not back up into it
 #[expect(
     clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    reason = "The path you name is checked by its path, as it is your choice, before it is created and held open; only empty directories that this run created are removed by it"
 )]
-async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) -> Result<()> {
+fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) -> Result<Root> {
     // The directories that do not exist yet, deepest first. Where another
     // error stops the walk, creating them fails too.
     #[expect(
@@ -519,10 +535,10 @@ async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) ->
             std_fs::symlink_metadata(ancestor).is_err_and(|error| is_absent(&error))
         })
         .collect();
-    fs::create_dir_all(backup_dir)
-        .await
+    let root = Root::create_ambient(backup_dir, |_| Ok(()))
         .with_context(|| format!("Failed to create {}", backup_dir.display()))?;
-    if let Err(error) = BackupArea::new(backup_dir, protected_root) {
+    if let Err(error) = ensure_apart_from_finder(&root, protected_root) {
+        drop(root);
         let left: Vec<String> = created
             .into_iter()
             .filter_map(|dir| {
@@ -541,28 +557,27 @@ async fn prepare_backup_dir(backup_dir: &Path, protected_root: Option<&Path>) ->
             left.concat()
         );
     }
-    #[cfg(unix)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Following a link is intended. The device's directory may be a link, for example to another volume, and what it leads to is what must stay private. The area check above has just checked where it leads. Mode 0700 clears the mode bits of group and others, though an access control list may still grant them access, and may add access for the owner"
-    )]
-    fs::set_permissions(backup_dir, Permissions::from_mode(0o700))
-        .await
+    // Mode 0700 clears the mode bits of group and others, though an access
+    // control list may still grant them access, and may add access for the
+    // owner. Through `.`, as `fchmod` refuses a descriptor that is open only
+    // for searching on Linux, where tests run too.
+    chmodat(&root, ".", Mode::RWXU, AtFlags::empty())
+        .map_err(io::Error::from)
         .with_context(|| format!("Failed to restrict access to {}", backup_dir.display()))?;
-    Ok(())
+    Ok(root)
 }
 
-/// Fails if idig refused a change that the device asked for, or unless the
+/// Fails if idig refused a request that the device made, or unless the
 /// device's final response reports success
 ///
-/// idevice reports a refused change to the device as a failed operation and
-/// goes on, and the device may still report success. No response means the
+/// idevice reports a refused request to the device as a failed operation
+/// and goes on, and the device may still report success. No response means the
 /// device disconnected before reporting the result.
 fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Result<()> {
     if let Some(refusal) = refusal {
         anyhow::bail!(
-            "The backup is incomplete, because idig refused a change that the device asked \
-             for: {refusal}"
+            "The backup is incomplete, because idig refused a request that the device \
+             made: {refusal}"
         );
     }
     let response =
@@ -582,102 +597,118 @@ fn check_response(response: Option<&Dictionary>, refusal: Option<&str>) -> Resul
     }
 }
 
-/// Writes Info.plist for the backup in `backup_dir`, once the device has
-/// finished it
+/// Adds to `error`, which failed the backup, the first request from the
+/// device that failed, if any
+///
+/// idevice tells the device only that a request failed, and drops why, so
+/// the device's own error says nothing of it (#191).
+fn with_failure(error: anyhow::Error, failure: Option<&str>) -> anyhow::Error {
+    match failure {
+        Some(failure) => {
+            anyhow::anyhow!("{error:#}\n\nThe first request from the device that failed: {failure}")
+        }
+        None => error,
+    }
+}
+
+/// [`finalize_backup`], adding `failed_request`, the first request from the
+/// device that failed, to its error
+///
+/// Returns `failed_request` otherwise, which the device reported the backup
+/// as complete despite.
+fn finish_backup(
+    dir: &Root,
+    device: &BackupDevice,
+    date: SystemTime,
+    protected_root: Option<&Path>,
+    failed_request: Option<String>,
+) -> Result<Option<String>> {
+    match finalize_backup(dir, device, date, protected_root) {
+        Ok(()) => Ok(failed_request),
+        Err(error) => Err(with_failure(error, failed_request.as_deref())),
+    }
+}
+
+/// Writes Info.plist into the device's directory, held open as `dir`, once
+/// the device has finished the backup
 ///
 /// `list` shows a backup only if it has Info.plist, so an unfinished backup
 /// must not get one.
 ///
-/// Info.plist is written to a new file, which is then renamed over the
-/// earlier one. Renaming replaces the entry, so nothing is written through a
-/// link put at Info.plist after the area check, or into a file that a hard
-/// link shares with a snapshot of the backup (#134, #180). As when the
-/// earlier file was written into, the new one keeps its nine permission
-/// bits, and is synced before it is reported written.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
-)]
+/// Info.plist is written as an [`AtomicFile`], which replaces the earlier one
+/// only once it is complete, so nothing is written into a file that a hard
+/// link shares with a snapshot of the backup (#134, #180). A link at
+/// Info.plist is refused, as a backup never holds one. As when the earlier
+/// file was written into, the new one keeps its nine permission bits, and is
+/// synced before it is moved into place. Without an earlier one, it gets
+/// `AtomicFile`'s `0600`. Finder's backups are checked again,
+/// in case one has come to lead into the device's directory since the backup
+/// started.
 fn finalize_backup(
-    backup_dir: &Path,
+    dir: &Root,
     device: &BackupDevice,
     date: SystemTime,
     protected_root: Option<&Path>,
 ) -> Result<()> {
-    ensure_snapshot_finished(backup_dir)?;
+    ensure_snapshot_finished(&BackupDir::of(dir)?)?;
 
     let mut info = Vec::new();
     plist::to_writer_xml(&mut info, &build_info_plist(device, date))
         .context("Failed to serialize Info.plist")?;
-    let info_path = backup_dir.join("Info.plist");
-    // The temporary file is created next to Info.plist, so this checks the
-    // way to it too.
-    BackupArea::new(backup_dir, protected_root)
-        .with_context(|| format!("Refusing to back up into {}", backup_dir.display()))?
-        .ensure_changeable(&info_path)?;
-    let earlier_mode = match std_fs::symlink_metadata(&info_path) {
-        // A directory there makes the rename fail below.
-        Ok(earlier) => Some(earlier.permissions().mode() & 0o777),
-        Err(error) if is_absent(&error) => None,
-        // The area check has just read these attributes, so this fails only
-        // if Info.plist changed since. That cannot be tested; it fails rather
-        // than give the new file wider permissions.
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to check {}", info_path.display()));
+    ensure_apart_from_finder(dir, protected_root)
+        .with_context(|| format!("Refusing to back up into {}", dir.path().display()))?;
+    let (_, name) = RelPath::parse_file("Info.plist")?;
+    let info_path = dir.path_of(&name);
+    let earlier_mode = match dir
+        .stat_of(&name)
+        .with_context(|| format!("Failed to check {}", info_path.display()))?
+    {
+        // A directory there makes the move into place fail below.
+        Some(earlier) => {
+            ensure_stored(&earlier, &info_path)?;
+            Some(u32::from(earlier.st_mode) & 0o777)
         }
+        None => None,
     };
-    let partial = unused_partial_path(&info_path)?;
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`create_new` refuses whatever is at the path, a link included"
-    )]
-    let mut file = std_fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)
-        .with_context(|| format!("Failed to create {}", partial.display()))?;
-    // The file is this run's from here on, so it is removed if anything
-    // fails. A file already at its name was someone else's, and is kept.
+    let mut file = AtomicFile::create(dir, &name)?;
     let written = earlier_mode
         .map_or(Ok(()), |mode| {
-            file.set_permissions(Permissions::from_mode(mode))
+            file.file().set_permissions(Permissions::from_mode(mode))
         })
-        .and_then(|()| file.write_all(&info))
+        .and_then(|()| file.file().write_all(&info))
         // As `plist::to_file_xml` did. Only a crash would show the
         // difference, so no test catches its removal.
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("Failed to write {}", partial.display()));
-    drop(file);
-    written
-        .and_then(|()| {
-            std_fs::rename(&partial, &info_path).with_context(|| {
-                format!(
-                    "Failed to move {} to {}",
-                    partial.display(),
-                    info_path.display()
-                )
-            })
-        })
-        .map_err(|error| discard_partial(&partial, error))
+        .and_then(|()| file.file().sync_all())
+        .with_context(|| format!("Failed to write {}", info_path.display()));
+    match written {
+        Ok(()) => file.commit(),
+        Err(error) => Err(file.discard(error)),
+    }
 }
 
-/// Fails unless the device marked the backup in `backup_dir` as finished
+/// The part of `Status.plist` that idig reads
+#[derive(Deserialize)]
+struct Status {
+    /// `finished` once every file is in place
+    #[serde(rename = "SnapshotState")]
+    snapshot_state: Option<Value>,
+}
+
+/// Fails unless the device marked the backup in `backup` as finished
 ///
 /// The device rewrites `Status.plist` when a backup starts and sets
 /// `SnapshotState` to `finished` only after every file is in place, so an
-/// interrupted backup leaves another state behind.
-fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
-    let status_path = backup_dir.join("Status.plist");
-    let file = open_backup_file(&status_path)?
+/// interrupted backup leaves another state behind. The list is read through
+/// the directory held open, no larger than lists of a backup are read, and
+/// only that state is kept (#175).
+fn ensure_snapshot_finished(backup: &BackupDir) -> Result<()> {
+    let status_path = backup.path().join("Status.plist");
+    let file = backup
+        .open_file("Status.plist")?
         .with_context(|| format!("{} does not exist", status_path.display()))?;
-    let status: Value = bounded::from_reader(io::BufReader::new(file))
+    let status: Status = bounded::from_file(file)
         .with_context(|| format!("Failed to read {}", status_path.display()))?;
-    match status
-        .as_dictionary()
-        .and_then(|status| status.get("SnapshotState"))
-        .and_then(Value::as_string)
-    {
+    match status.snapshot_state.as_ref().and_then(Value::as_string) {
         Some("finished") => Ok(()),
         state => Err(anyhow::anyhow!(
             "The backup did not finish: {} reports the state {:?}",
@@ -685,107 +716,6 @@ fn ensure_snapshot_finished(backup_dir: &Path) -> Result<()> {
             state.unwrap_or("unknown")
         )),
     }
-}
-
-/// Copies `src` to `dst`, including the contents of directories
-///
-/// Every destination is checked against `area` before it is written, because
-/// an existing entry inside `dst` may be a link. Backups hold only regular
-/// files and directories, so other kinds of entries are not copied.
-///
-/// A file's data is copied to a new file next to its destination, which is
-/// then renamed over it. So an existing file there is replaced rather than
-/// written into: a hard link to it keeps what it held (#134), and a file
-/// copied onto itself keeps its content. As in `extract`, only the data is
-/// copied, into a file only you can read and write: flags such as Finder's
-/// Locked would keep the new file from being renamed into place (#139).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
-)]
-async fn copy_tree(src: &Path, dst: &Path, area: &BackupArea) -> Result<()> {
-    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
-    while let Some((from, to)) = pending.pop() {
-        area.ensure_changeable(&to)?;
-        let file_type = fs::symlink_metadata(&from).await?.file_type();
-        if file_type.is_dir() {
-            fs::create_dir_all(&to).await?;
-            let mut entries = fs::read_dir(&from).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                pending.push((entry.path(), to.join(entry.file_name())));
-            }
-        } else if file_type.is_file() {
-            // Created next to `to`, so the check above covers the way to it.
-            let partial = unused_partial_path(&to)?;
-            let copied = {
-                let (from, partial) = (from.clone(), partial.clone());
-                // A task that fails, by panicking for one, goes through the
-                // same clean-up.
-                task::spawn_blocking(move || copy_stored_file(&from, &partial))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|copied| copied)
-            };
-            let moved = match copied {
-                Ok(()) => fs::rename(&partial, &to).await.with_context(|| {
-                    format!("Failed to move {} to {}", partial.display(), to.display())
-                }),
-                Err(error) => Err(error),
-            };
-            // `partial` was unused just above. Short of a race, as in #188, a
-            // file there is the one the copy created.
-            moved.map_err(|error| discard_partial(&partial, error))?;
-        }
-    }
-    Ok(())
-}
-
-/// Removes what is at `to` if a rename of `from` could not replace it, so
-/// that moving `from` onto it replaces it, as libimobiledevice does
-///
-/// A rename fails when `to` is a directory that is not empty, or when `from`
-/// is a directory and `to` is not. Nothing is removed if `from` does not
-/// exist, or if `to` is `from` or holds it under any name. The delegate has
-/// already refused links at either end.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
-)]
-async fn clear_move_destination(from: &Path, to: &Path) -> io::Result<()> {
-    let source = fs::symlink_metadata(from).await?;
-    let destination = match fs::symlink_metadata(to).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if holds(&destination, from).await? {
-        return Ok(());
-    }
-    if destination.is_dir() {
-        fs::remove_dir_all(to).await
-    } else if source.is_dir() {
-        fs::remove_file(to).await
-    } else {
-        // A rename replaces a file or link with a file in one step.
-        Ok(())
-    }
-}
-
-/// Whether the entry with `metadata`, read without following links, is
-/// `from` or a directory that holds it, with links in `from` followed
-///
-/// Names are not enough: on a case-insensitive volume `aa` and `AA` are one
-/// directory, and a link can lead into the entry. So this compares file
-/// identities along the resolved path of `from`, which starts with `from`
-/// itself.
-async fn holds(metadata: &Metadata, from: &Path) -> io::Result<bool> {
-    let entry = identity(metadata);
-    for ancestor in fs::canonicalize(from).await?.ancestors() {
-        if identity(&fs::metadata(ancestor).await?) == entry {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Drops the sub-second part of `time`, matching the dates Finder writes
@@ -833,8 +763,8 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
 }
 
 /// Identifies a file or directory independently of the path used to reach it
-fn identity(metadata: &Metadata) -> (u64, u64) {
-    (metadata.dev(), metadata.ino())
+fn identity(metadata: &std_fs::Metadata) -> FileIdentity {
+    FileIdentity::from_metadata(metadata)
 }
 
 /// How many symbolic links [`visited_entries`] follows before giving up, as
@@ -877,7 +807,7 @@ fn push_steps(pending: &mut Vec<Step>, path: &Path) {
 /// more than [`MAX_LINKS`] links
 #[expect(
     clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    reason = "Finder's backups are checked by path, as Finder names them; nothing is changed through them"
 )]
 fn visited_entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut pending = Vec::new();
@@ -935,9 +865,9 @@ fn entries_of(dir: &Path) -> io::Result<Vec<PathBuf>> {
 /// names that differ only in case match on a case-insensitive volume.
 #[expect(
     clippy::disallowed_methods,
-    reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
+    reason = "Finder's backups are checked by path, as Finder names them; nothing is changed through them"
 )]
-fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Result<bool> {
+fn lies_inside(path: &Path, dir: FileIdentity, including_itself: bool) -> io::Result<bool> {
     for ancestor in path.ancestors().skip(usize::from(!including_itself)) {
         match std_fs::symlink_metadata(ancestor) {
             Ok(metadata) if identity(&metadata) == dir => return Ok(true),
@@ -949,282 +879,689 @@ fn lies_inside(path: &Path, dir: (u64, u64), including_itself: bool) -> io::Resu
     Ok(false)
 }
 
-/// The files that the device may change during a backup
+/// Fails if the device, changing what is in the directory open as `dir`,
+/// could change Finder's backups
 ///
-/// A change must lie inside the device's directory, `<OUTPUT>/<UDID>`, and
-/// every entry on the way below that directory must be a regular file or a
-/// directory. A backup holds nothing else, because the device cannot create
-/// anything else, so a symbolic link or special file there was placed by
-/// someone else, and a link may lead anywhere. Apple's backup service only
-/// uses paths in the device's directory, so only a misbehaving device asks for
-/// others.
+/// Finder keeps each device's backup in an entry of its directory,
+/// `protected_root`, which may be a link, for example after the backup was
+/// moved to another volume. Neither Finder's directory nor any of those
+/// entries may lead through anything inside `dir`, and `dir` may not lie
+/// inside where one of them leads, nor be it. Every change lies inside
+/// `dir`, so no change can then reach Finder's backups. Links deeper inside
+/// Finder's backups are not followed: Finder does not create them.
 ///
-/// The device's directory may itself be a link, for example to another
-/// volume. It is recognized by the identity of that entry, so a name that
-/// differs only in case still matches on a case-insensitive volume, while a
-/// path that reaches the link's target some other way does not. It must keep
-/// leading where it did when the area was created.
+/// `dir` is recognized by the identity of the directory held open, so a name
+/// that differs only in case still matches on a case-insensitive volume.
+/// Where `dir` lies is found by going up from it through `..`, not by its
+/// path.
 ///
-/// When the area is created, it also checks that nothing the device may
-/// change affects where the device's directory, Finder's backup directory or
-/// a backup in it leads. Finder keeps each device's backup in an entry of its
-/// directory, which may be a link, for example after the backup was moved to
-/// another volume. None may lead through an entry inside the device's
-/// directory, and the device's directory may not lie inside where Finder's
-/// directory or one of its backups leads, nor be it. Every change lies inside
-/// the device's directory, so no change can then reach Finder's backups or
-/// make the device's directory lead elsewhere. Links deeper inside Finder's
-/// backups are not followed: Finder does not create them.
-struct BackupArea {
-    /// The device's directory, as idevice spells it
-    dir: PathBuf,
-    /// The entry of the device's directory, which may be a link
-    entry: (u64, u64),
-    /// Where the device's directory leads
-    target: (u64, u64),
-    /// The first change refused, which fails the backup
-    refusal: OnceLock<String>,
-}
-
-impl BackupArea {
-    /// # Errors
-    /// Returns an error if the device's directory or Finder's backup
-    /// directory, `protected_root`, cannot be read or listed, or if the device
-    /// could change where either or one of Finder's backups leads
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
-    )]
-    fn new(device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
-        let device_target = identity(&std_fs::metadata(device_dir)?);
-        for entry in visited_entries(device_dir)? {
-            if lies_inside(&entry, device_target, false)? {
-                return Err(io::Error::other(format!(
-                    "it leads through {}, which lies inside it, so the backup could change \
-                     where it leads",
+/// # Errors
+/// Returns an error if Finder's backup directory or `dir` cannot be read or
+/// listed, or if the device could change Finder's backups
+fn ensure_apart_from_finder(dir: &Root, protected_root: Option<&Path>) -> io::Result<()> {
+    let Some(root) = protected_root else {
+        return Ok(());
+    };
+    let finder_error = |why: String| {
+        io::Error::other(format!(
+            "{why}. Choose another output directory so Finder's backups ({}) stay untouched.",
+            root.display()
+        ))
+    };
+    // Without Full Disk Access, macOS denies access to Finder's backups.
+    // Where they lead is then unknown, so the backup stops. So does a link
+    // loop, which access would not resolve.
+    let unchecked = |error: io::Error| {
+        let advice = if error.kind() == io::ErrorKind::PermissionDenied {
+            " Grant Full Disk Access to your terminal application."
+        } else {
+            ""
+        };
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Failed to check Finder's backup directory ({}): {error}.{advice}",
+                root.display()
+            ),
+        )
+    };
+    let device_target = FileIdentity::from_stat(&fstat(dir)?);
+    // Neither `protected` nor where it leads may lie inside the device's
+    // directory, and the device's directory may not lie inside where it
+    // leads.
+    let ensure_apart = |protected: &Path, name: &str| -> io::Result<()> {
+        for entry in visited_entries(protected).map_err(unchecked)? {
+            if lies_inside(&entry, device_target, false).map_err(unchecked)? {
+                return Err(finder_error(format!(
+                    "{name} leads through {}, which lies inside it",
                     entry.display()
                 )));
             }
         }
-        if let Some(root) = protected_root {
-            let finder_error = |why: String| {
-                io::Error::other(format!(
-                    "{why}. Choose another output directory so Finder's backups ({}) stay \
-                     untouched.",
-                    root.display()
-                ))
-            };
-            // Without Full Disk Access, macOS denies access to Finder's
-            // backups. Where they lead is then unknown, so the backup stops.
-            // So does a link loop, which access would not resolve.
-            let unchecked = |error: io::Error| {
-                let advice = if error.kind() == io::ErrorKind::PermissionDenied {
-                    " Grant Full Disk Access to your terminal application."
-                } else {
-                    ""
-                };
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "Failed to check Finder's backup directory ({}): {error}.{advice}",
-                        root.display()
-                    ),
-                )
-            };
-            let device_path = std_fs::canonicalize(device_dir)?;
-            // Neither `protected` nor where it leads may lie inside the
-            // device's directory, and the device's directory may not lie
-            // inside where it leads.
-            let ensure_apart = |protected: &Path, name: &str| -> io::Result<()> {
-                for entry in visited_entries(protected).map_err(unchecked)? {
-                    if lies_inside(&entry, device_target, false).map_err(unchecked)? {
-                        return Err(finder_error(format!(
-                            "{name} leads through {}, which lies inside it",
-                            entry.display()
-                        )));
-                    }
+        match std_fs::metadata(protected).map_err(unchecked) {
+            Ok(target) => {
+                if lies_inside_dir(dir, identity(&target))? {
+                    return Err(finder_error(format!("it lies inside {name}")));
                 }
-                match std_fs::metadata(protected).map_err(unchecked) {
-                    Ok(target) => {
-                        if lies_inside(&device_path, identity(&target), true)? {
-                            return Err(finder_error(format!("it lies inside {name}")));
-                        }
-                    }
-                    Err(error) if is_absent(&error) => {}
-                    Err(error) => return Err(error),
+            }
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    };
+    ensure_apart(root, "Finder's backup directory")?;
+    for entry in entries_of(root).map_err(unchecked)? {
+        ensure_apart(&entry, &format!("Finder's backup {}", entry.display()))?;
+    }
+    Ok(())
+}
+
+/// How many directories [`lies_inside_dir`] goes up through at most, more
+/// than any path that fits the system's limit holds
+const MAX_DEPTH: usize = 1024;
+
+/// Whether the directory open as `dir` is the directory with the identity
+/// `target`, or lies inside it
+///
+/// It goes up from `dir` through `..`, as the system resolves it, until it
+/// reaches `/`, whose `..` is itself.
+///
+/// # Errors
+/// Returns an error if a directory on the way up cannot be opened or
+/// checked
+fn lies_inside_dir(dir: &Root, target: FileIdentity) -> io::Result<bool> {
+    let mut current: OwnedFd = dir.as_fd().try_clone_to_owned()?;
+    let mut identity = FileIdentity::from_stat(&fstat(&current)?);
+    for _ in 0..MAX_DEPTH {
+        if identity == target {
+            return Ok(true);
+        }
+        let parent = open_dir(&current, "..", OFlags::empty())?;
+        let parent_identity = FileIdentity::from_stat(&fstat(&parent)?);
+        if parent_identity == identity {
+            return Ok(false);
+        }
+        (current, identity) = (parent, parent_identity);
+    }
+    Err(io::Error::other(format!(
+        "{} lies more than {MAX_DEPTH} directories deep",
+        dir.path().display()
+    )))
+}
+
+/// Fails unless what `stat` describes, at `path`, is what a backup holds: a
+/// regular file or a directory, and returns which
+///
+/// A backup holds nothing else, because the device cannot create anything
+/// else, so a symbolic link or special file in the device's directory was
+/// placed by someone else, and a link may lead anywhere. Apple's backup
+/// service only uses paths in the device's directory, so only a misbehaving
+/// device asks for others.
+fn ensure_stored(stat: &Stat, path: &Path) -> Result<FileType> {
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    let kind = match file_type {
+        FileType::RegularFile | FileType::Directory => return Ok(file_type),
+        FileType::Symlink => "a symbolic link",
+        _ => "neither a regular file nor a directory",
+    };
+    Err(Refusal::error(format!(
+        "Refusing to use {}: it is {kind}, which a backup never holds",
+        path.display()
+    )))
+}
+
+/// Where the device's free space is reported to be when it cannot be read,
+/// as idevice reports it
+const ASSUMED_FREE: u64 = 1 << 50;
+
+/// The device's directory, `<OUTPUT>/<UDID>`, held open, and where idevice
+/// places it
+///
+/// idevice joins each path that the device sends to the output directory,
+/// keeping only its plain names. Each path is taken apart again here, and
+/// what it names is reached below the directory held open, one directory at
+/// a time, without following a link. So nothing below the device's
+/// directory is reached by a path, a link there is refused rather than
+/// followed, and only a name, not a whole path, has to fit the system's
+/// limit (#142, #198). What the device names outside its directory is
+/// refused, reads included (#126).
+///
+/// A directory below it is held open only during one request, or during one
+/// copy or removal of a tree. Someone who can change the device's directory
+/// could move such a directory elsewhere in the meantime, and the request
+/// would then go on there. That is left as it is. The device itself can move
+/// nothing out of its directory. Mode `0700` leaves that right to you,
+/// unless an access control list gives it to others, which idig leaves as it
+/// is and the README asks you to check. And whoever has it gains nothing by
+/// the move. idig then changes only what is in that directory, as it never
+/// writes into a file that is there, nor follows a link. And to move the
+/// directory, they must reach it inside the device's directory, so they
+/// could read what idig writes into it there as much as where they move it.
+#[derive(Debug)]
+struct DeviceDir {
+    /// The device's directory, held open
+    root: Root,
+    /// The output directory, as given to idevice
+    output_root: PathBuf,
+    /// The device's UDID, the name of its directory in `output_root`
+    udid: String,
+}
+
+impl DeviceDir {
+    fn new(root: Root, output_root: &Path, udid: &str) -> Self {
+        Self {
+            root,
+            output_root: output_root.to_path_buf(),
+            udid: udid.to_owned(),
+        }
+    }
+
+    /// The path below the device's directory that idevice's `path` names,
+    /// names separated by `/`, or the empty path for the directory itself
+    ///
+    /// The first name below the output directory must be the device's UDID.
+    /// In another case, it still names the directory held open, so it never
+    /// leads to another directory, which a volume that tells case apart may
+    /// hold, or which an SMB share may give the same identity (#185). A UDID
+    /// is hex digits and dashes, so case is the only way to spell it
+    /// otherwise.
+    ///
+    /// # Errors
+    /// Returns a refusal if `path` names something outside the device's
+    /// directory, holds `..`, or has a name that is not UTF-8
+    fn locate(&self, path: &Path) -> Result<String> {
+        let refuse = |why: &str| Refusal::error(format!("Refusing {}: {why}", path.display()));
+        let outside = || {
+            refuse(&format!(
+                "the device may only use files inside its backup directory ({})",
+                self.root.path().display()
+            ))
+        };
+        let mut components = path
+            .strip_prefix(&self.output_root)
+            .map_err(|_| outside())?
+            .components();
+        match components.next() {
+            Some(Component::Normal(first))
+                if first
+                    .to_str()
+                    .is_some_and(|first| first.eq_ignore_ascii_case(&self.udid)) => {}
+            _ => return Err(outside()),
+        }
+        let mut names = Vec::new();
+        for component in components {
+            match component {
+                Component::Normal(name) => names.push(
+                    name.to_str()
+                        .ok_or_else(|| refuse("a name in it is not UTF-8"))?,
+                ),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(refuse("it contains `..`, which may lead anywhere"));
                 }
-                Ok(())
-            };
-            ensure_apart(root, "Finder's backup directory")?;
-            // Finder keeps each device's backup in an entry of its directory,
-            // which may be a link, for example after the backup was moved to
-            // another volume.
-            for entry in entries_of(root).map_err(unchecked)? {
-                ensure_apart(&entry, &format!("Finder's backup {}", entry.display()))?;
+                Component::RootDir | Component::Prefix(_) => return Err(outside()),
             }
         }
-        Ok(Self {
-            dir: device_dir.to_path_buf(),
-            entry: identity(&std_fs::symlink_metadata(device_dir)?),
-            target: device_target,
-            refusal: OnceLock::new(),
+        Ok(names.join("/"))
+    }
+
+    /// The directory below the device's directory that holds what `path`
+    /// names, the identities of the directories on the way to it, and the
+    /// name of what `path` names in it, or `None` if a directory on the way
+    /// is missing
+    ///
+    /// # Errors
+    /// Returns a refusal if `path` names the device's directory itself or
+    /// something outside it, or a link is on the way, or an error if a
+    /// directory on the way cannot be opened
+    fn parent_of(&self, path: &Path) -> Result<Option<(Root, Vec<FileIdentity>, Name)>> {
+        let below = self.locate(path)?;
+        if below.is_empty() {
+            return Err(Refusal::error(format!(
+                "Refusing to use {} as a file: it is the device's backup directory",
+                path.display()
+            )));
+        }
+        let (dirs, name) = RelPath::parse_file(&below)?;
+        Ok(self
+            .root
+            .open_dirs(&dirs)?
+            .map(|(dir, identities)| (dir, identities, name)))
+    }
+
+    /// [`DeviceDir::parent_of`], failing if a directory on the way is missing
+    fn existing_parent_of(&self, path: &Path) -> Result<(Root, Vec<FileIdentity>, Name)> {
+        self.parent_of(path)?.with_context(|| {
+            format!(
+                "Failed to use {}: the directory it would be in does not exist",
+                path.display()
+            )
         })
     }
 
-    /// Fails unless the device may change `path`, which must lie strictly
-    /// inside its directory
-    fn ensure_changeable(&self, path: &Path) -> io::Result<()> {
-        self.record(self.check(path, false))
+    /// The attributes of `name` in `dir`, which `path` names, or `None` if
+    /// nothing is there
+    fn stat_of(dir: &Root, name: &Name, path: &Path) -> Result<Option<Stat>> {
+        dir.stat_of(name)
+            .with_context(|| format!("Failed to check {}", path.display()))
     }
 
-    /// Like [`Self::ensure_changeable`], but also allows the device's
-    /// directory itself, which creating changes nothing in
-    fn ensure_creatable_dir(&self, path: &Path) -> io::Result<()> {
-        self.record(self.check(path, true))
+    /// Opens the file at `path` for reading, or returns `None` if nothing is
+    /// there, as [`BackupDir::open_file`] does
+    ///
+    /// During an incremental backup, the device asks for files of the
+    /// previous one, such as `Manifest.db`. Finder stores regular files
+    /// there: a link to another of your files would send that file to the
+    /// device, and a pipe would keep the backup waiting (#145).
+    fn read(&self, path: &Path) -> Result<Option<File>> {
+        let Some((dir, _, name)) = self.parent_of(path)? else {
+            return Ok(None);
+        };
+        read_in(&dir, &name)
     }
 
-    /// Keeps the first refusal in `checked`, so that it fails the backup
-    /// even if the device goes on and reports success
-    fn record(&self, checked: io::Result<()>) -> io::Result<()> {
-        if let Err(error) = &checked {
-            self.refusal.get_or_init(|| error.to_string());
+    /// Creates a new file at `path` for the device to upload into
+    ///
+    /// A file at `path` is removed first, so that the upload never writes
+    /// into it, nor through a hard link to it (#134), even where idevice's
+    /// own removal before an upload failed, which it ignores. The new file is
+    /// created only where nothing is.
+    fn create_file(&self, path: &Path) -> Result<File> {
+        let (dir, _, name) = self.existing_parent_of(path)?;
+        if let Some(stat) = Self::stat_of(&dir, &name, path)?
+            && ensure_stored(&stat, path)? == FileType::RegularFile
+        {
+            dir.remove(&name)?;
         }
-        checked
+        dir.create_new_file(&name)
     }
 
-    /// The first change refused, if any
+    /// Creates the directory at `path` and those on the way that are missing
+    fn create_dirs(&self, path: &Path) -> Result<()> {
+        let below = RelPath::parse(&self.locate(path)?)?;
+        self.root.create_dirs(&below, |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Removes what is at `path`, a directory with what is in it
+    ///
+    /// Nothing there, or a missing directory on the way, is not an error:
+    /// idevice asks to remove the destination of every upload first.
+    fn remove(&self, path: &Path) -> Result<()> {
+        let Some((dir, _, name)) = self.parent_of(path)? else {
+            return Ok(());
+        };
+        if let Some(stat) = Self::stat_of(&dir, &name, path)? {
+            ensure_stored(&stat, path)?;
+            dir.remove(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Moves `from` to `to`
+    ///
+    /// A move fails when `to` is a directory that is not empty, or when
+    /// `from` is a directory and `to` is not. As libimobiledevice does, what
+    /// is at `to` is then removed first, so that the move replaces it. Not if
+    /// `from` does not exist, or if `to` is `from` or holds it under any
+    /// name: identities are compared, as on a case-insensitive volume `aa`
+    /// and `AA` are one directory.
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let (from_dir, from_dirs, from_name) = self.existing_parent_of(from)?;
+        let (to_dir, _, to_name) = self.existing_parent_of(to)?;
+        let source = Self::stat_of(&from_dir, &from_name, from)?
+            .with_context(|| format!("Failed to move {}: it does not exist", from.display()))?;
+        let source_type = ensure_stored(&source, from)?;
+        if let Some(destination) = Self::stat_of(&to_dir, &to_name, to)? {
+            let destination_type = ensure_stored(&destination, to)?;
+            let target = FileIdentity::from_stat(&destination);
+            let holds_source =
+                target == FileIdentity::from_stat(&source) || from_dirs.contains(&target);
+            if !holds_source
+                && (destination_type == FileType::Directory || source_type == FileType::Directory)
+            {
+                to_dir.remove(&to_name)?;
+            }
+        }
+        from_dir.rename(&from_name, &to_dir, &to_name)
+    }
+
+    /// Copies `src` to `dst`, with what is in a directory
+    ///
+    /// A file's data is copied into an [`AtomicFile`], which replaces what is
+    /// at its destination only once it is complete: a hard link there keeps
+    /// what it held (#134), and a file copied onto itself keeps its content.
+    /// As in `extract`, only the data is copied, into a file only you can
+    /// read and write: flags such as Finder's Locked would keep the new file
+    /// from being renamed into place (#139). What is copied, and what is
+    /// copied onto, must be a regular file or a directory, and a directory is
+    /// not copied into itself. A tree of any depth is copied with no more
+    /// than a few descriptors for each level.
+    fn copy(&self, src: &Path, dst: &Path) -> Result<()> {
+        let (src_dir, _, src_name) = self.existing_parent_of(src)?;
+        let (dst_dir, dst_dirs, dst_name) = self.existing_parent_of(dst)?;
+        let mut pending = vec![Copy {
+            src_dir: Rc::new(src_dir),
+            src_name,
+            dst_dir: Rc::new(dst_dir),
+            dst_name,
+            dst_dirs: Rc::new(dst_dirs),
+        }];
+        while let Some(next) = pending.pop() {
+            copy_one(&next, &mut pending)?;
+        }
+        Ok(())
+    }
+
+    /// What is at `path`, without following a link, or `None` if nothing
+    /// is there
+    fn kind_of(&self, path: &Path) -> Result<Option<FileType>> {
+        if self.locate(path)?.is_empty() {
+            return Ok(Some(FileType::Directory));
+        }
+        let Some((dir, _, name)) = self.parent_of(path)? else {
+            return Ok(None);
+        };
+        Ok(Self::stat_of(&dir, &name, path)?.map(|stat| FileType::from_raw_mode(stat.st_mode)))
+    }
+
+    /// What is in the directory at `path`, without following a link
+    ///
+    /// A directory that is missing is listed as empty: idevice sends the
+    /// device an empty listing for any error, so that is no different.
+    fn list(&self, path: &Path) -> Result<Vec<DirEntryInfo>> {
+        let below = RelPath::parse(&self.locate(path)?)?;
+        let Some((dir, _)) = self.root.open_dirs(&below)? else {
+            return Ok(Vec::new());
+        };
+        dir.entries()?
+            .into_iter()
+            .map(|name| {
+                let stat = dir
+                    .stat_of_entry(&name)
+                    .with_context(|| format!("Failed to check {}", path.join(&name).display()))?;
+                Ok(entry_info(&name, stat.as_ref()))
+            })
+            .collect()
+    }
+
+    /// The space left for you on the volume of the device's directory
+    #[expect(
+        clippy::useless_conversion,
+        clippy::unnecessary_fallible_conversions,
+        reason = "the types of the fields differ between systems"
+    )]
+    fn free_space(&self) -> u64 {
+        available(fstatfs(&self.root).ok().and_then(|stat| {
+            Some((
+                u64::try_from(stat.f_bavail).ok()?,
+                u64::try_from(stat.f_bsize).ok()?,
+            ))
+        }))
+    }
+}
+
+/// Copies a file, or creates a directory and adds what is in it to
+/// `pending`
+fn copy_one(next: &Copy, pending: &mut Vec<Copy>) -> Result<()> {
+    let src = next.src_dir.path_of(&next.src_name);
+    let dst = next.dst_dir.path_of(&next.dst_name);
+    let gone = || format!("Failed to copy {}: it is no longer there", src.display());
+    let source = DeviceDir::stat_of(&next.src_dir, &next.src_name, &src)?.with_context(gone)?;
+    let source_type = ensure_stored(&source, &src)?;
+    if let Some(destination) = DeviceDir::stat_of(&next.dst_dir, &next.dst_name, &dst)? {
+        ensure_stored(&destination, &dst)?;
+    }
+    if source_type == FileType::RegularFile {
+        let mut data = read_in(&next.src_dir, &next.src_name)?.with_context(gone)?;
+        let mut copy = AtomicFile::create(&next.dst_dir, &next.dst_name)?;
+        return match io::copy(&mut data, copy.file()) {
+            Ok(_) => copy.commit(),
+            Err(error) => Err(copy.discard(anyhow::Error::from(error).context(format!(
+                "Failed to copy {} to {}",
+                src.display(),
+                dst.display()
+            )))),
+        };
+    }
+    if next.dst_dirs.contains(&FileIdentity::from_stat(&source)) {
+        return Err(Refusal::error(format!(
+            "Refusing to copy {} into itself, at {}",
+            src.display(),
+            dst.display()
+        )));
+    }
+    let copied = next
+        .dst_dir
+        .create_dirs(&RelPath::parse(next.dst_name.as_str())?, |_| Ok(()))?;
+    let (from, _) = next
+        .src_dir
+        .open_dirs(&RelPath::parse(next.src_name.as_str())?)?
+        .with_context(gone)?;
+    let mut dst_dirs = next.dst_dirs.as_ref().clone();
+    dst_dirs.extend(
+        copied
+            .identity()
+            .with_context(|| format!("Failed to check {}", dst.display()))?,
+    );
+    let (from, copied, dst_dirs) = (Rc::new(from), Rc::new(copied), Rc::new(dst_dirs));
+    for entry in from.entries()? {
+        let entry = entry.into_string().map_err(|entry| {
+            Refusal::error(format!(
+                "Refusing to copy {}: its name is not UTF-8",
+                src.join(entry).display()
+            ))
+        })?;
+        let (_, name) = RelPath::parse_file(&entry)?;
+        pending.push(Copy {
+            src_dir: Rc::clone(&from),
+            src_name: name.clone(),
+            dst_dir: Rc::clone(&copied),
+            dst_name: name,
+            dst_dirs: Rc::clone(&dst_dirs),
+        });
+    }
+    Ok(())
+}
+
+/// Opens the file `name` in `dir` for reading, or returns `None` if nothing
+/// is there, as [`BackupDir::open_file`] does
+///
+/// The file is opened in the directory held open, so only its name has to
+/// fit the system's limit (#142).
+fn read_in(dir: &Root, name: &Name) -> Result<Option<File>> {
+    BackupDir::of(dir)?.open_file(name.as_str())
+}
+
+/// How many bytes `blocks`, a count of blocks and their size, hold, or
+/// [`ASSUMED_FREE`] if that is unknown or more than fits
+const fn available(blocks: Option<(u64, u64)>) -> u64 {
+    match blocks {
+        Some((count, size)) => match count.checked_mul(size) {
+            Some(bytes) => bytes,
+            None => ASSUMED_FREE,
+        },
+        None => ASSUMED_FREE,
+    }
+}
+
+/// One file or directory left to copy in [`DeviceDir::copy`]
+struct Copy {
+    /// The directory it is in, and its name there
+    src_dir: Rc<Root>,
+    src_name: Name,
+    /// The directory it is copied into, and its name there
+    dst_dir: Rc<Root>,
+    dst_name: Name,
+    /// The identities of the directories on the way to `dst_dir`, which it
+    /// may not be copied into if it is one of them
+    dst_dirs: Rc<Vec<FileIdentity>>,
+}
+
+/// What idevice tells the device about `name`, whose attributes are `stat`
+fn entry_info(name: &OsStr, stat: Option<&Stat>) -> DirEntryInfo {
+    let file_type = stat.map(|stat| FileType::from_raw_mode(stat.st_mode));
+    DirEntryInfo {
+        name: name.to_string_lossy().into_owned(),
+        is_dir: file_type == Some(FileType::Directory),
+        is_file: file_type == Some(FileType::RegularFile),
+        size: stat.map_or(0, |stat| u64::try_from(stat.st_size).unwrap_or(0)),
+        modified: stat.and_then(modified),
+    }
+}
+
+/// When the file whose attributes are `stat` was last modified
+fn modified(stat: &Stat) -> Option<SystemTime> {
+    let seconds = Duration::from_secs(u64::try_from(stat.st_mtime).ok()?);
+    let nanoseconds = Duration::from_nanos(u64::try_from(stat.st_mtime_nsec).ok()?);
+    UNIX_EPOCH.checked_add(seconds.checked_add(nanoseconds)?)
+}
+
+/// `BackupDelegate` that carries out the device's requests in its directory,
+/// held open, and reports throttled progress
+///
+/// It does what idevice's `FsBackupDelegate` does with paths, through
+/// [`DeviceDir`]. idevice tells the device only that a request failed, and
+/// drops why (#191), so the first refusal and the first other failure are
+/// kept. A refusal fails the backup even if the device then reports success.
+/// Another failure is added to the error if the backup fails, and shown
+/// otherwise.
+struct ProgressDelegate<F> {
+    dir: DeviceDir,
+    on_progress: F,
+    last_report: Mutex<Option<Instant>>,
+    /// The first request refused, which fails the backup
+    refusal: OnceLock<String>,
+    /// The first request that failed for another reason, shared with the
+    /// files the device reads and writes (see [`Recorded`])
+    failure: Arc<OnceLock<String>>,
+}
+
+impl<F> ProgressDelegate<F> {
+    fn new(on_progress: F, dir: DeviceDir) -> Self {
+        Self {
+            dir,
+            on_progress,
+            last_report: Mutex::new(None),
+            refusal: OnceLock::new(),
+            failure: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// The device's directory, once the device is done with it
+    fn into_dir(self) -> DeviceDir {
+        self.dir
+    }
+
+    /// The first request refused, if any, which fails the backup
     fn refusal(&self) -> Option<&str> {
         self.refusal.get().map(String::as_str)
     }
 
-    /// Walks up from `path` to the device's directory
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`device backup` checks paths and then acts on them until step 3 of #198 moves it onto `Root`"
-    )]
-    fn check(&self, path: &Path, allow_device_dir: bool) -> io::Result<()> {
-        let refuse =
-            |why: String| io::Error::other(format!("Refusing to change {}: {why}", path.display()));
-        // Walking up by name is only sound without `..`.
-        if path
-            .components()
-            .any(|component| component == Component::ParentDir)
-        {
-            return Err(refuse(
-                "it contains `..`, which may lead anywhere".to_owned(),
-            ));
-        }
-        for (depth, ancestor) in path.ancestors().enumerate() {
-            if ancestor.as_os_str().is_empty() {
-                break;
-            }
-            let entry = match std_fs::symlink_metadata(ancestor) {
-                Ok(entry) => entry,
-                // Not created yet, so nothing that a backup cannot hold
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+    /// The first request that failed for another reason, if any
+    fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+
+    /// Keeps why a request failed, if it did, and reports it to idevice
+    fn report<T>(&self, result: Result<T>) -> Result<T, IdeviceError> {
+        result.map_err(|error| {
+            let message = format!("{error:#}");
+            let first = if Refusal::is_in(&error) {
+                &self.refusal
+            } else {
+                &*self.failure
             };
-            if identity(&entry) == self.entry {
-                if identity(&std_fs::metadata(ancestor)?) != self.target {
-                    return Err(refuse(format!(
-                        "the device's backup directory ({}) no longer leads where it did \
-                         when the backup started",
-                        self.dir.display()
-                    )));
-                }
-                if depth == 0 && !allow_device_dir {
-                    return Err(refuse("it is the device's backup directory".to_owned()));
-                }
-                return Ok(());
-            }
-            let file_type = entry.file_type();
-            if !file_type.is_file() && !file_type.is_dir() {
-                let kind = if file_type.is_symlink() {
-                    "a symbolic link"
-                } else {
-                    "neither a regular file nor a directory"
-                };
-                return Err(refuse(format!(
-                    "{} is {kind}, which a backup never holds",
-                    ancestor.display()
-                )));
+            first.get_or_init(|| message.clone());
+            IdeviceError::InternalError(message)
+        })
+    }
+}
+
+/// A file that the device reads or uploads into, which keeps why reading or
+/// writing it failed, if it does
+///
+/// idevice reads and writes the file after the request that opened it was
+/// carried out, and drops why that fails, as it drops why a request failed
+/// (#191). A full disk shows up here. The first failure is kept with the
+/// failures of requests, naming the file. A read or write that a signal
+/// interrupted is not a failure: it is tried again.
+struct Recorded<T> {
+    inner: T,
+    path: PathBuf,
+    failure: Arc<OnceLock<String>>,
+}
+
+impl<T> Recorded<T> {
+    fn new(inner: T, path: &Path, failure: &Arc<OnceLock<String>>) -> Self {
+        Self {
+            inner,
+            path: path.to_path_buf(),
+            failure: Arc::clone(failure),
+        }
+    }
+
+    /// Keeps `error`, from trying to `verb` the file, if it is the first
+    fn keep<R>(&self, verb: &str, result: io::Result<R>) -> io::Result<R> {
+        if let Err(error) = &result
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            self.failure
+                .get_or_init(|| format!("Failed to {verb} {}: {error}", self.path.display()));
+        }
+        result
+    }
+}
+
+impl<T: Read> Read for Recorded<T> {
+    // idevice reads each block once and fails on any error, so a read that
+    // a signal interrupted is tried again here. A write is tried again by
+    // `write_all`, which idevice uses.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return self.keep("read", result),
             }
         }
-        Err(refuse(format!(
-            "the device may only change files inside its backup directory ({})",
-            self.dir.display()
-        )))
     }
 }
 
-/// `BackupDelegate` that stores files with [`FsBackupDelegate`] and reports
-/// throttled progress
-///
-/// It copies directories itself, because [`FsBackupDelegate`] only creates the
-/// destination directory without copying its contents. It refuses every change
-/// outside its [`BackupArea`].
-///
-/// Known gap, deliberately left for now: reads are not limited, including the
-/// source of a copy. A real backup has not yet been shown to read only inside
-/// the device's directory. See <https://github.com/akiomik/idig/issues/126>.
-struct ProgressDelegate<F> {
-    inner: FsBackupDelegate,
-    on_progress: F,
-    last_report: Mutex<Option<Instant>>,
-    area: BackupArea,
-}
-
-impl<F> ProgressDelegate<F> {
-    /// The first change refused, if any, which fails the backup
-    fn refusal(&self) -> Option<&str> {
-        self.area.refusal()
+impl<T: Write> Write for Recorded<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.keep("write", result)
     }
 
-    /// # Errors
-    /// Returns an error if the device's directory cannot be read
-    fn new(on_progress: F, device_dir: &Path, protected_root: Option<&Path>) -> io::Result<Self> {
-        Ok(Self {
-            inner: FsBackupDelegate,
-            on_progress,
-            last_report: Mutex::new(None),
-            area: BackupArea::new(device_dir, protected_root)?,
-        })
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.keep("write", result)
     }
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Reports a refused or failed file operation to idevice
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used with `map_err`, which passes the error by value"
-)]
-fn internal_error(error: io::Error) -> IdeviceError {
-    IdeviceError::InternalError(error.to_string())
-}
-
 impl<F> BackupDelegate for ProgressDelegate<F>
 where
     F: Fn(BackupProgressUpdate) + Send + Sync,
 {
-    fn get_free_disk_space(&self, path: &Path) -> u64 {
-        self.inner.get_free_disk_space(path)
+    fn get_free_disk_space(&self, _path: &Path) -> u64 {
+        self.dir.free_space()
     }
 
     fn open_file_read<'a>(
         &'a self,
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Read + Send>, IdeviceError>> {
-        // During an incremental backup, the phone asks for files of the
-        // previous one, such as `Manifest.db`. Finder stores regular files
-        // there: a link to another of your files would send that file to the
-        // phone, and a pipe would keep the backup waiting (#145).
         Box::pin(async move {
-            match open_backup_file(path) {
-                Ok(Some(file)) => Ok(Box::new(file) as Box<dyn Read + Send>),
-                // The phone reads a missing file as having no previous backup.
+            match self.dir.read(path) {
+                Ok(Some(file)) => {
+                    Ok(Box::new(Recorded::new(file, path, &self.failure)) as Box<dyn Read + Send>)
+                }
+                // The device reads a missing file as having no previous
+                // backup.
                 Ok(None) => Err(IdeviceError::NotFound),
-                Err(error) => Err(IdeviceError::InternalError(format!("{error:#}"))),
+                Err(error) => self.report(Err(error)),
             }
         })
     }
@@ -1234,27 +1571,18 @@ where
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Box<dyn Write + Send>, IdeviceError>> {
         Box::pin(async move {
-            self.area.ensure_changeable(path).map_err(internal_error)?;
-            self.inner.create_file_write(path).await
+            self.report(self.dir.create_file(path)).map(|file| {
+                Box::new(Recorded::new(file, path, &self.failure)) as Box<dyn Write + Send>
+            })
         })
     }
 
     fn create_dir_all<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        Box::pin(async move {
-            // The device's directory is the parent of files at the top of
-            // the backup.
-            self.area
-                .ensure_creatable_dir(path)
-                .map_err(internal_error)?;
-            self.inner.create_dir_all(path).await
-        })
+        Box::pin(async move { self.report(self.dir.create_dirs(path)) })
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        Box::pin(async move {
-            self.area.ensure_changeable(path).map_err(internal_error)?;
-            self.inner.remove(path).await
-        })
+        Box::pin(async move { self.report(self.dir.remove(path)) })
     }
 
     fn rename<'a>(
@@ -1262,38 +1590,31 @@ where
         from: &'a Path,
         to: &'a Path,
     ) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        Box::pin(async move {
-            for path in [from, to] {
-                self.area.ensure_changeable(path).map_err(internal_error)?;
-            }
-            clear_move_destination(from, to)
-                .await
-                .map_err(|error| IdeviceError::InternalError(error.to_string()))?;
-            self.inner.rename(from, to).await
-        })
+        Box::pin(async move { self.report(self.dir.rename(from, to)) })
     }
 
     fn copy<'a>(&'a self, src: &'a Path, dst: &'a Path) -> BoxFuture<'a, Result<(), IdeviceError>> {
-        Box::pin(async move {
-            copy_tree(src, dst, &self.area)
-                .await
-                .map_err(|error| IdeviceError::InternalError(format!("{error:#}")))
-        })
+        Box::pin(async move { self.report(self.dir.copy(src, dst)) })
     }
 
+    // idevice takes an error for `false`, and then skips the request that it
+    // checked for, such as removing what is there. A refusal is kept all the
+    // same, so that it fails the backup.
     fn exists<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
-        self.inner.exists(path)
+        Box::pin(async move { self.report(self.dir.kind_of(path)).ok().flatten().is_some() })
     }
 
     fn is_dir<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
-        self.inner.is_dir(path)
+        Box::pin(async move {
+            self.report(self.dir.kind_of(path)).ok().flatten() == Some(FileType::Directory)
+        })
     }
 
     fn list_dir<'a>(
         &'a self,
         path: &'a Path,
     ) -> BoxFuture<'a, Result<Vec<DirEntryInfo>, IdeviceError>> {
-        self.inner.list_dir(path)
+        Box::pin(async move { self.report(self.dir.list(path)) })
     }
 
     fn on_progress(&self, progress: BackupProgress) {
@@ -1637,7 +1958,7 @@ mod tests {
         ensure_outside(&ws.output, &protected)?;
         ensure_outside(&ws.device_dir, &protected)?;
         ensure_outside(&file.join("x"), &ws.finder)?;
-        BackupArea::new(&ws.device_dir, Some(&protected))?;
+        area(&ws.device_dir, Some(&protected))?;
         Ok(())
     }
 
@@ -1739,15 +2060,15 @@ mod tests {
     /// the area check refuses it once it is created, and the directories
     /// that idig created, which are empty, are removed again
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_prepare_backup_dir_removes_what_it_created_when_refused() -> anyhow::Result<()> {
+    #[test]
+    fn test_prepare_backup_dir_removes_what_it_created_when_refused() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         create_dir_all(temp.path().join("MobileSync"))?;
         let finder = temp.path().join("MobileSync/Backup");
         symlink(temp.path().join("Moved/Backup"), &finder)?;
         let device_dir = temp.path().join("Moved/Backup/00008140-001234567890801E");
 
-        let result = prepare_backup_dir(&device_dir, Some(&finder)).await;
+        let result = prepare_backup_dir(&device_dir, Some(&finder));
 
         assert!(result.is_err());
         assert!(!temp.path().join("Moved").try_exists()?);
@@ -1758,8 +2079,8 @@ mod tests {
     /// directory and linked back. It is refused before its permissions are
     /// changed, and what was created for it is removed.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_prepare_backup_dir_refuses_a_finder_backup_moved_there() -> anyhow::Result<()> {
+    #[test]
+    fn test_prepare_backup_dir_refuses_a_finder_backup_moved_there() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let finder = temp.path().join("MobileSync/Backup");
         create_dir_all(&finder)?;
@@ -1770,8 +2091,8 @@ mod tests {
         let not_yet = temp.path().join("Unmounted/00008140-00ABCDEF01234567");
         symlink(&not_yet, finder.join("00008140-00ABCDEF01234567"))?;
 
-        let existing = prepare_backup_dir(&moved, Some(&finder)).await;
-        let created = prepare_backup_dir(&not_yet, Some(&finder)).await;
+        let existing = prepare_backup_dir(&moved, Some(&finder));
+        let created = prepare_backup_dir(&not_yet, Some(&finder));
 
         assert!(existing.is_err());
         assert_eq!(metadata(&moved)?.permissions().mode() & 0o777, 0o755);
@@ -1783,8 +2104,8 @@ mod tests {
     /// APFS treats names in another Unicode normalization form as equal,
     /// which the check before anything is created does not
     #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn test_prepare_backup_dir_refuses_finder_directory_in_another_normalization()
+    #[test]
+    fn test_prepare_backup_dir_refuses_finder_directory_in_another_normalization()
     -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         create_dir_all(temp.path().join("MobileSync"))?;
@@ -1794,7 +2115,7 @@ mod tests {
             .path()
             .join("e\u{301}te\u{301}/Backup/00008140-001234567890801E");
 
-        let result = prepare_backup_dir(&device_dir, Some(&finder)).await;
+        let result = prepare_backup_dir(&device_dir, Some(&finder));
 
         assert!(result.is_err());
         assert!(!temp.path().join("\u{e9}t\u{e9}").try_exists()?);
@@ -1802,16 +2123,16 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_prepare_backup_dir_is_owner_only() -> anyhow::Result<()> {
+    #[test]
+    fn test_prepare_backup_dir_is_owner_only() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let created = temp.path().join("new/device");
         let existing = temp.path().join("existing");
         create_dir_all(&existing)?;
         set_permissions(&existing, Permissions::from_mode(0o755))?;
 
-        prepare_backup_dir(&created, None).await?;
-        prepare_backup_dir(&existing, None).await?;
+        prepare_backup_dir(&created, None)?;
+        prepare_backup_dir(&existing, None)?;
 
         for dir in [&created, &existing] {
             let mode = metadata(dir)?.permissions().mode();
@@ -1832,7 +2153,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         write_status(temp.path(), "finished")?;
 
-        assert!(ensure_snapshot_finished(temp.path()).is_ok());
+        assert!(ensure_snapshot_finished(&BackupDir::open(temp.path())?).is_ok());
         Ok(())
     }
 
@@ -1846,7 +2167,7 @@ mod tests {
         rename(temp.path().join("Status.plist"), &elsewhere)?;
         symlink(&elsewhere, temp.path().join("Status.plist"))?;
 
-        let message = ensure_snapshot_finished(temp.path())
+        let message = ensure_snapshot_finished(&BackupDir::open(temp.path())?)
             .err()
             .map_or_default(|error| format!("{error:#}"));
         assert!(message.contains("is a symbolic link"), "{message}");
@@ -1860,7 +2181,7 @@ mod tests {
         let temp = assert_fs::TempDir::new()?;
         write(temp.path().join("Status.plist"), expanding(20)?)?;
 
-        let error = ensure_snapshot_finished(temp.path()).err();
+        let error = ensure_snapshot_finished(&BackupDir::open(temp.path())?).err();
 
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
         Ok(())
@@ -1869,10 +2190,10 @@ mod tests {
     #[test]
     fn test_ensure_snapshot_finished_rejects_unfinished_backups() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
-        assert!(ensure_snapshot_finished(temp.path()).is_err());
+        assert!(ensure_snapshot_finished(&BackupDir::open(temp.path())?).is_err());
 
         write_status(temp.path(), "uploading")?;
-        let result = ensure_snapshot_finished(temp.path());
+        let result = ensure_snapshot_finished(&BackupDir::open(temp.path())?);
 
         assert!(result.is_err());
         if let Err(error) = result {
@@ -1889,7 +2210,7 @@ mod tests {
         write(src.join("a.txt"), "a")?;
         write(src.join("nested/deeper/b.txt"), "b")?;
         let dst = temp.path().join("dst");
-        let delegate = ProgressDelegate::new(|_| {}, temp.path(), None)?;
+        let delegate = ProgressDelegate::open(|_| {}, temp.path(), None)?;
 
         delegate.copy(&src, &dst).await?;
         delegate
@@ -1918,7 +2239,7 @@ mod tests {
         create_dir_all(&snapshot)?;
         hard_link(dir.join("dst/file"), snapshot.join("file"))?;
         hard_link(dir.join("single"), snapshot.join("single"))?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         delegate.copy(&dir.join("src"), &dir.join("dst")).await?;
         delegate
@@ -1947,7 +2268,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("taken/inside"))?;
         write(dir.join("file"), "data")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         delegate.copy(&dir.join("file"), &dir.join("file")).await?;
 
@@ -1980,7 +2301,7 @@ mod tests {
             write(&source, "data")?;
             let flagged = Command::new("chflags").arg(flag).arg(&source).status()?;
             assert!(flagged.success());
-            let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+            let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
             let new = delegate
                 .copy(&source, &dir.join(format!("{flag}-new")))
@@ -2014,6 +2335,70 @@ mod tests {
         Ok(())
     }
 
+    /// Only a file's data is copied, into a file only you can read and
+    /// write, not the permission bits or extended attributes that a crafted
+    /// backup may set (#146)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_delegate_copies_only_the_data() -> anyhow::Result<()> {
+        use std::process::Command;
+        let has_attribute = |path: &Path| -> anyhow::Result<bool> {
+            let output = Command::new("xattr").arg("-l").arg(path).output()?;
+            anyhow::ensure!(output.status.success(), "xattr failed");
+            Ok(String::from_utf8_lossy(&output.stdout).contains("com.example.crafted"))
+        };
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        let stored = dir.join("stored");
+        write(&stored, "data")?;
+        set_permissions(&stored, Permissions::from_mode(0o777))?;
+        let written = Command::new("xattr")
+            .args(["-w", "com.example.crafted", "value"])
+            .arg(&stored)
+            .status()?;
+        assert!(written.success());
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        delegate.copy(&stored, &dir.join("copy")).await?;
+
+        assert_eq!(read_to_string(dir.join("copy"))?, "data");
+        assert_eq!(
+            metadata(dir.join("copy"))?.permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(has_attribute(&stored)?);
+        assert!(!has_attribute(&dir.join("copy"))?);
+        Ok(())
+    }
+
+    /// A directory is never copied into itself, which would never end
+    #[tokio::test]
+    async fn test_delegate_never_copies_a_directory_into_itself() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        create_dir_all(dir.join("a/b"))?;
+        write(dir.join("a/file"), "data")?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        let deeper = delegate.copy(&dir.join("a"), &dir.join("a/b/c")).await;
+        let inside = delegate.copy(&dir.join("a"), &dir.join("a/new")).await;
+        // Onto itself, it changes nothing.
+        delegate.copy(&dir.join("a"), &dir.join("a")).await?;
+
+        assert!(deeper.is_err());
+        assert!(inside.is_err());
+        assert!(!dir.join("a/b/c").exists());
+        assert!(!dir.join("a/new").exists());
+        assert_eq!(read_to_string(dir.join("a/file"))?, "data");
+        assert_eq!(read_dir(dir.join("a"))?.count(), 2);
+        assert!(
+            delegate
+                .refusal()
+                .is_some_and(|refusal| refusal.contains("into itself"))
+        );
+        Ok(())
+    }
+
     /// A copy that fails keeps the file it would have replaced
     #[tokio::test]
     async fn test_delegate_copy_keeps_destination_when_it_fails() -> anyhow::Result<()> {
@@ -2023,7 +2408,7 @@ mod tests {
         write(dir.join("unreadable"), "data")?;
         set_permissions(dir.join("unreadable"), Permissions::from_mode(0o000))?;
         write(dir.join("earlier"), "earlier")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         let result = delegate
             .copy(&dir.join("unreadable"), &dir.join("earlier"))
@@ -2044,7 +2429,7 @@ mod tests {
         write(dir.join("Snapshot/aa/new"), "new")?;
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
@@ -2062,7 +2447,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa/inner"))?;
         write(dir.join("aa/inner/file"), "kept")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         // Onto its own parent, and onto itself
         drop(
@@ -2103,7 +2488,7 @@ mod tests {
 
         let (stored, linked, piped, missing) = without_blocking(move || -> anyhow::Result<_> {
             let runtime = Builder::new_current_thread().build()?;
-            let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+            let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
             let read = |name: &str| runtime.block_on(delegate.open_file_read(&dir.join(name)));
             let mut stored = String::new();
             read("Status.plist")?.read_to_string(&mut stored)?;
@@ -2140,7 +2525,7 @@ mod tests {
         create_dir_all(dir.join("aa/sub/inner"))?;
         write(dir.join("aa/sub/inner/file"), "kept")?;
         symlink(dir.join("aa/sub"), dir.join("link"))?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         // `link/inner` is `aa/sub/inner`, so removing `aa` would remove it.
         drop(
@@ -2168,7 +2553,7 @@ mod tests {
         symlink(dir.join("target"), dir.join("link"))?;
         // Outside the device's directory, leading into it
         symlink(dir.join("target"), ws.output.join("shortcut"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         for link in [dir.join("link"), ws.output.join("shortcut")] {
             let shown = link.display();
@@ -2188,6 +2573,11 @@ mod tests {
         }
         assert_eq!(read_to_string(dir.join("Snapshot/aa/new"))?, "new");
         assert_eq!(read_to_string(dir.join("target/old"))?, "old");
+        let refusal = delegate.refusal().unwrap_or_default();
+        assert!(
+            refusal.ends_with("it is a symbolic link, which a backup never holds"),
+            "{refusal}"
+        );
         Ok(())
     }
 
@@ -2202,7 +2592,7 @@ mod tests {
         create_dir_all(temp.path().join("idig-backups"))?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         symlink(&elsewhere, &dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         delegate.create_dir_all(&dir.join("Snapshot")).await?;
         drop(
@@ -2219,19 +2609,27 @@ mod tests {
         Ok(())
     }
 
-    /// Paths that spell the device's directory in another case lead to it
-    /// on a case-insensitive volume, and elsewhere on other volumes
+    /// A path that spells the device's UDID in another case names the
+    /// device's directory, held open, on any volume, and never another
+    /// directory, which a volume that tells case apart may hold (#185)
     #[tokio::test]
-    async fn test_delegate_matches_device_directory_by_identity() -> anyhow::Result<()> {
+    async fn test_delegate_takes_the_udid_in_any_case() -> anyhow::Result<()> {
         let ws = workspace()?;
         let dir = &ws.device_dir;
         let other_case = ws.output.join("00008140-001234567890801e");
-        let same_dir = metadata(&other_case).is_ok();
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
-        let result = delegate.create_dir_all(&other_case.join("Snapshot")).await;
+        delegate
+            .create_dir_all(&other_case.join("Snapshot"))
+            .await?;
+        drop(
+            delegate
+                .create_file_write(&other_case.join("Snapshot/file"))
+                .await?,
+        );
 
-        assert_eq!(result.is_ok(), same_dir);
+        assert!(metadata(dir.join("Snapshot/file"))?.is_file());
+        assert_eq!(read_dir(&ws.output)?.count(), 1);
         Ok(())
     }
 
@@ -2247,7 +2645,7 @@ mod tests {
         // Relative links to a path that does not exist
         symlink("../dangling-file", dir.join("dangling"))?;
         symlink("../dangling-dir", dir.join("dangling-dir"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         // The device removes an upload's destination, then writes it.
         drop(delegate.remove(&dir.join("upload")).await);
@@ -2291,7 +2689,7 @@ mod tests {
             .arg(&link)
             .status()?;
         assert!(denied.success());
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         let result = delegate.create_file_write(&link.join("new")).await;
         let allowed = Command::new("chmod")
@@ -2314,7 +2712,7 @@ mod tests {
         let dir = &ws.device_dir;
         write(dir.join("Manifest.db"), "manifest")?;
         symlink(dir, dir.join("shortcut"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         let removed = delegate.remove(&dir.join("shortcut/Manifest.db")).await;
         let written = delegate
@@ -2327,11 +2725,11 @@ mod tests {
         Ok(())
     }
 
-    /// The device's directory may not lead through a link inside itself:
-    /// moving a directory in it could then make it lead elsewhere
+    /// The device's directory may lead through a link inside itself. It is
+    /// held open, so moving that link does not change where changes go.
     #[cfg(unix)]
-    #[test]
-    fn test_area_refuses_device_directory_that_leads_through_itself() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_delegate_keeps_a_directory_that_leads_through_itself() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let output = temp.path().join("idig-backups");
         let primary = output.join("primary");
@@ -2340,17 +2738,23 @@ mod tests {
         symlink(&primary, primary.join("slot/current"))?;
         let dir = output.join("00008140-001234567890801E");
         symlink(primary.join("slot/current"), &dir)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
-        let area = BackupArea::new(&dir, None);
+        delegate
+            .rename(&dir.join("slot"), &dir.join("moved"))
+            .await?;
+        delegate.create_dir_all(&dir.join("new")).await?;
 
-        assert!(area.is_err());
+        assert!(metadata(primary.join("new"))?.is_dir());
+        assert!(symlink_metadata(primary.join("moved/current"))?.is_symlink());
         Ok(())
     }
 
-    /// The device's directory must lead where it did when the backup started
+    /// Changes go where the device's directory led when the backup started,
+    /// even if it leads elsewhere since: the directory is held open
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_delegate_refuses_device_directory_that_leads_elsewhere() -> anyhow::Result<()> {
+    async fn test_delegate_keeps_the_directory_it_opened() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let primary = temp.path().join("primary");
         let secondary = temp.path().join("secondary");
@@ -2361,23 +2765,23 @@ mod tests {
         create_dir_all(temp.path().join("idig-backups"))?;
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         symlink(&hop, &dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
         // Something else changes where the device's directory leads.
         remove_file(&hop)?;
         symlink(&secondary, &hop)?;
 
-        let created = delegate.create_dir_all(&dir.join("new")).await;
+        delegate.create_dir_all(&dir.join("new")).await?;
 
-        assert!(created.is_err());
+        assert!(metadata(primary.join("new"))?.is_dir());
         assert_eq!(read_dir(&secondary)?.count(), 0);
         Ok(())
     }
 
-    /// A name that differs from the device's directory only in case reaches
-    /// it on a case-insensitive volume, also when that directory is a link
+    /// A UDID spelled in another case names the device's directory also when
+    /// that directory is a link
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_delegate_matches_linked_device_directory_in_any_case() -> anyhow::Result<()> {
+    async fn test_delegate_takes_the_udid_in_any_case_through_a_link() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
         let elsewhere = temp.path().join("external/00008140-001234567890801E");
         create_dir_all(&elsewhere)?;
@@ -2385,12 +2789,13 @@ mod tests {
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         symlink(&elsewhere, &dir)?;
         let other_case = temp.path().join("idig-backups/00008140-001234567890801e");
-        let same_dir = symlink_metadata(&other_case).is_ok();
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
-        let created = delegate.create_dir_all(&other_case.join("Snapshot")).await;
+        delegate
+            .create_dir_all(&other_case.join("Snapshot"))
+            .await?;
 
-        assert_eq!(created.is_ok(), same_dir);
+        assert!(metadata(elsewhere.join("Snapshot"))?.is_dir());
         Ok(())
     }
 
@@ -2401,7 +2806,7 @@ mod tests {
         let ws = workspace()?;
         let dir = &ws.device_dir;
         write(dir.join("file"), "data")?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         let created = delegate.create_dir_all(&dir.join("../new")).await;
         let moved = delegate
@@ -2427,7 +2832,7 @@ mod tests {
         write(dir.join("data/file"), "data")?;
         let made = Command::new("mkfifo").arg(dir.join("pipe")).status()?;
         assert!(made.success());
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         let moved = delegate.rename(&dir.join("pipe"), &dir.join("data")).await;
         let removed = delegate.remove(&dir.join("pipe")).await;
@@ -2499,7 +2904,7 @@ mod tests {
             create_dir_all(&mobile_sync)?;
             let finder = setup(&external, &dir, &mobile_sync)?;
 
-            let area = BackupArea::new(&dir, Some(&finder));
+            let area = area(&dir, Some(&finder));
 
             assert!(area.is_err(), "{case}");
         }
@@ -2533,7 +2938,7 @@ mod tests {
             let ws = workspace()?;
             setup(&ws)?;
 
-            let area = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+            let area = area(&ws.device_dir, Some(&ws.finder));
 
             assert!(area.is_err(), "{case}");
         }
@@ -2554,7 +2959,7 @@ mod tests {
         )?;
         symlink(ws.output.join("unmounted"), ws.finder.join("unmounted"))?;
 
-        BackupArea::new(&ws.device_dir, Some(&ws.finder))?;
+        area(&ws.device_dir, Some(&ws.finder))?;
         Ok(())
     }
 
@@ -2566,7 +2971,7 @@ mod tests {
         let ws = workspace()?;
         set_permissions(&ws.finder, Permissions::from_mode(0o100))?;
 
-        let area = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+        let area = area(&ws.device_dir, Some(&ws.finder));
         set_permissions(&ws.finder, Permissions::from_mode(0o700))?;
 
         assert!(area.is_err_and(|error| error.to_string().contains("Full Disk Access")));
@@ -2582,11 +2987,11 @@ mod tests {
         let linked = ws.mobile_sync().join("Linked");
         symlink(&ws.finder, &linked)?;
 
-        BackupArea::new(&ws.device_dir, Some(&ws.finder))?;
-        BackupArea::new(&ws.device_dir, Some(&linked))?;
-        BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("Missing")))?;
+        area(&ws.device_dir, Some(&ws.finder))?;
+        area(&ws.device_dir, Some(&linked))?;
+        area(&ws.device_dir, Some(&ws.mobile_sync().join("Missing")))?;
         // Finder has never backed up a device on this Mac.
-        BackupArea::new(&ws.device_dir, Some(&ws.mobile_sync().join("None/Backup")))?;
+        area(&ws.device_dir, Some(&ws.mobile_sync().join("None/Backup")))?;
         Ok(())
     }
 
@@ -2625,7 +3030,7 @@ mod tests {
         let finder = ws.mobile_sync().join("Linked");
         symlink(&through_firmlink, &finder)?;
 
-        let area = BackupArea::new(&ws.device_dir, Some(&finder));
+        let area = area(&ws.device_dir, Some(&finder));
 
         assert!(metadata(&through_firmlink)?.is_dir());
         assert!(area.is_err());
@@ -2644,7 +3049,7 @@ mod tests {
         let finder = ws.mobile_sync().join("Linked");
         symlink(other_case.join("archive"), &finder)?;
 
-        let area = BackupArea::new(&ws.device_dir, Some(&finder));
+        let area = area(&ws.device_dir, Some(&finder));
 
         assert_eq!(area.is_err(), same_dir);
         Ok(())
@@ -2662,8 +3067,8 @@ mod tests {
         let into_finder = ws.output.join("into-finder");
         symlink(&ws.finder, &into_finder)?;
 
-        let copy = BackupArea::new(&into_copy, Some(&ws.finder));
-        let finder = BackupArea::new(&into_finder, Some(&ws.finder));
+        let copy = area(&into_copy, Some(&ws.finder));
+        let finder = area(&into_finder, Some(&ws.finder));
 
         assert!(copy.is_err());
         assert!(finder.is_err());
@@ -2679,7 +3084,7 @@ mod tests {
         let mobile_sync = ws.mobile_sync();
         set_permissions(&mobile_sync, Permissions::from_mode(0o000))?;
 
-        let area = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+        let area = area(&ws.device_dir, Some(&ws.finder));
         set_permissions(&mobile_sync, Permissions::from_mode(0o700))?;
 
         assert!(area.is_err_and(|error| error.to_string().contains("Full Disk Access")));
@@ -2696,8 +3101,8 @@ mod tests {
         symlink(ws.finder.join("b"), ws.finder.join("a"))?;
         symlink(ws.finder.join("a"), ws.finder.join("b"))?;
 
-        let itself = BackupArea::new(&ws.device_dir, Some(&finder));
-        let backups = BackupArea::new(&ws.device_dir, Some(&ws.finder));
+        let itself = area(&ws.device_dir, Some(&finder));
+        let backups = area(&ws.device_dir, Some(&ws.finder));
 
         // Full Disk Access would not resolve a loop, so it is not suggested.
         for area in [itself, backups] {
@@ -2706,6 +3111,23 @@ mod tests {
         Ok(())
     }
 
+    /// A file moved onto a directory replaces it, with what is in it
+    #[tokio::test]
+    async fn test_delegate_rename_replaces_directory_with_file() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("file"), "new")?;
+        create_dir_all(dir.join("aa/inner"))?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        delegate.rename(&dir.join("file"), &dir.join("aa")).await?;
+
+        assert_eq!(read_to_string(dir.join("aa"))?, "new");
+        Ok(())
+    }
+
+    /// As libimobiledevice does, a move onto a directory removes it first,
+    /// whatever is moved
     #[tokio::test]
     async fn test_delegate_rename_replaces_file_with_directory() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -2713,7 +3135,7 @@ mod tests {
         create_dir_all(dir.join("Snapshot/aa"))?;
         write(dir.join("Snapshot/aa/new"), "new")?;
         write(dir.join("aa"), "old file")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         delegate
             .rename(&dir.join("Snapshot/aa"), &dir.join("aa"))
@@ -2729,7 +3151,7 @@ mod tests {
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("aa"))?;
         write(dir.join("aa/old"), "old")?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         let result = delegate
             .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
@@ -2740,23 +3162,24 @@ mod tests {
         Ok(())
     }
 
-    /// A destination that cannot be read is reported, not taken for one that
-    /// does not exist. The delegate checks it before, so this only shows when
-    /// the helper is called directly.
+    /// A destination that cannot be checked is reported, not taken for one
+    /// that does not exist
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_clear_move_destination_reports_unreadable_destination() -> anyhow::Result<()> {
-        let temp = assert_fs::TempDir::new()?;
-        let from = temp.path().join("from");
-        write(&from, "data")?;
-        let locked = temp.path().join("locked");
+    async fn test_delegate_rename_reports_a_destination_it_cannot_check() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("from"), "data")?;
+        let locked = dir.join("locked");
         create_dir_all(&locked)?;
         set_permissions(&locked, Permissions::from_mode(0o000))?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
-        let result = clear_move_destination(&from, &locked.join("to")).await;
+        let result = delegate.rename(&dir.join("from"), &locked.join("to")).await;
         set_permissions(&locked, Permissions::from_mode(0o700))?;
 
         assert!(result.is_err());
+        assert_eq!(read_to_string(dir.join("from"))?, "data");
         Ok(())
     }
 
@@ -2774,6 +3197,32 @@ mod tests {
         fn mobile_sync(&self) -> PathBuf {
             self.finder.parent().map_or_default(Path::to_path_buf)
         }
+    }
+
+    impl<F> ProgressDelegate<F> {
+        /// A delegate for the device's directory at `dir`, opened and
+        /// checked as a backup opens it, in `dir`'s parent as the output
+        /// directory
+        fn open(on_progress: F, dir: &Path, protected_root: Option<&Path>) -> anyhow::Result<Self> {
+            let root = area(dir, protected_root)?;
+            let output_root = dir.parent().context("no parent")?;
+            let udid = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("no name")?;
+            Ok(Self::new(
+                on_progress,
+                DeviceDir::new(root, output_root, udid),
+            ))
+        }
+    }
+
+    /// Opens the device's directory at `dir`, following links, and checks it
+    /// against Finder's backups at `protected_root`
+    fn area(dir: &Path, protected_root: Option<&Path>) -> anyhow::Result<Root> {
+        let root = Root::open_ambient(dir)?;
+        ensure_apart_from_finder(&root, protected_root)?;
+        Ok(root)
     }
 
     fn workspace() -> anyhow::Result<Workspace> {
@@ -2803,8 +3252,8 @@ mod tests {
         symlink(&ws.output, ws.device_dir.join("dst/inner"))?;
         let mut success = Dictionary::new();
         success.insert("ErrorCode".to_owned(), 0.into());
-        let delegate = ProgressDelegate::new(|_| {}, &ws.device_dir, None)?;
-        let copying = ProgressDelegate::new(|_| {}, &ws.device_dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &ws.device_dir, None)?;
+        let copying = ProgressDelegate::open(|_| {}, &ws.device_dir, None)?;
 
         delegate
             .create_dir_all(&ws.device_dir.join("Snapshot"))
@@ -2828,7 +3277,7 @@ mod tests {
         for refusal in [delegate.refusal(), copying.refusal()] {
             let result = check_response(Some(&success), refusal);
             assert!(
-                result.is_err_and(|error| error.to_string().contains("refused a change")),
+                result.is_err_and(|error| error.to_string().contains("refused a request")),
                 "{refusal:?}"
             );
         }
@@ -2852,7 +3301,7 @@ mod tests {
         let dir = &ws.device_dir;
         write(dir.join("file"), "data")?;
         write(ws.output.join("other"), "other")?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
         let outside = [
             ws.output.join("new"),
             ws.output.join("other"),
@@ -2916,7 +3365,7 @@ mod tests {
         write(dir.join("src/Snapshot/x"), "x")?;
         create_dir_all(dir.join("dst"))?;
         symlink(&ws.finder, dir.join("dst/Snapshot"))?;
-        let delegate = ProgressDelegate::new(|_| {}, dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
 
         assert!(
             delegate
@@ -2973,7 +3422,7 @@ mod tests {
         let dir = temp.path().join("idig-backups/00008140-001234567890801E");
         // The backup creates the device's directory before the device starts.
         create_dir_all(&dir)?;
-        let delegate = ProgressDelegate::new(|_| {}, &dir, None)?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
         // The device's directory itself may only be created.
         delegate.create_dir_all(&dir).await?;
@@ -2995,6 +3444,355 @@ mod tests {
         Ok(())
     }
 
+    /// The device reads only inside its directory: elsewhere, a read fails,
+    /// nothing exists, and listing fails (#126)
+    #[tokio::test]
+    async fn test_delegate_reads_only_inside_device_directory() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        write(dir.join("Manifest.db"), "manifest")?;
+        create_dir_all(dir.join("Snapshot"))?;
+        write(ws.output.join("other"), "other")?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+        let outside = [
+            ws.output.join("other"),
+            ws.output.clone(),
+            ws.finder.join("Info.plist"),
+            ws.finder.clone(),
+            ws.mobile_sync(),
+        ];
+
+        for path in &outside {
+            let shown = path.display();
+            assert!(delegate.open_file_read(path).await.is_err(), "read {shown}");
+            assert!(!delegate.exists(path).await, "exists {shown}");
+            assert!(!delegate.is_dir(path).await, "is_dir {shown}");
+            assert!(delegate.list_dir(path).await.is_err(), "list {shown}");
+        }
+        let mut manifest = String::new();
+        delegate
+            .open_file_read(&dir.join("Manifest.db"))
+            .await?
+            .read_to_string(&mut manifest)?;
+        let mut listed = delegate.list_dir(dir).await?;
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+
+        assert_eq!(manifest, "manifest");
+        assert!(delegate.exists(dir).await);
+        assert!(delegate.is_dir(dir).await);
+        assert!(delegate.exists(&dir.join("Manifest.db")).await);
+        assert!(!delegate.is_dir(&dir.join("Manifest.db")).await);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.is_file, entry.is_dir))
+                .collect::<Vec<_>>(),
+            [("Manifest.db", true, false), ("Snapshot", false, true)]
+        );
+        assert_eq!(listed.first().map(|entry| entry.size), Some(8));
+        assert_eq!(
+            listed.first().and_then(|entry| entry.modified),
+            Some(metadata(dir.join("Manifest.db"))?.modified()?)
+        );
+        // A refused read fails the backup, and so does a refused check,
+        // which idevice makes before it removes something.
+        assert!(
+            delegate
+                .refusal()
+                .is_some_and(|refusal| refusal.contains("other"))
+        );
+        for probe in [true, false] {
+            let checking = ProgressDelegate::open(|_| {}, dir, None)?;
+            let found = if probe {
+                checking.exists(&ws.output.join("other")).await
+            } else {
+                checking.is_dir(&ws.output.join("other")).await
+            };
+            assert!(!found);
+            assert!(
+                checking
+                    .refusal()
+                    .is_some_and(|refusal| refusal.contains("other")),
+                "{probe}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The first request that failed is kept to tell why (#191), but not a
+    /// missing file or directory that the device expects to be missing
+    #[tokio::test]
+    async fn test_delegate_keeps_the_first_failure() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        // Before a first backup, the device reads files that are not there
+        // yet, and idevice removes the destination of each upload first.
+        let missing = delegate.open_file_read(&dir.join("Manifest.db")).await;
+        delegate.remove(&dir.join("Snapshot/file")).await?;
+        let listed = delegate.list_dir(&dir.join("Snapshot")).await?;
+        let before = delegate.failure().map(str::to_owned);
+        let moved = delegate
+            .rename(&dir.join("missing"), &dir.join("moved"))
+            .await;
+        let copied = delegate.copy(&dir.join("absent"), &dir.join("copy")).await;
+
+        assert!(matches!(missing, Err(IdeviceError::NotFound)));
+        assert!(listed.is_empty());
+        assert_eq!(before, None);
+        assert!(moved.is_err());
+        assert!(copied.is_err());
+        let failure = delegate.failure().unwrap_or_default();
+        assert!(failure.contains("missing"), "{failure}");
+        assert!(!failure.contains("absent"), "{failure}");
+        assert_eq!(delegate.refusal(), None);
+        Ok(())
+    }
+
+    /// The first failed request is added to the error of a failed backup
+    #[test]
+    fn test_with_failure_adds_the_first_failed_request() {
+        let failed = with_failure(
+            anyhow::anyhow!("Device reported backup error 105: no space"),
+            Some("Failed to move x"),
+        );
+        let alone = with_failure(anyhow::anyhow!("Backup failed"), None);
+
+        assert_eq!(
+            format!("{failed:#}"),
+            "Device reported backup error 105: no space\n\nThe first request from the device \
+             that failed: Failed to move x"
+        );
+        assert_eq!(format!("{alone:#}"), "Backup failed");
+    }
+
+    /// An upload replaces what is at its name rather than writing into it,
+    /// and so never into another file through a hard link, also where
+    /// idevice's removal before it failed, which it ignores (#134)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delegate_upload_never_writes_into_what_is_there() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        create_dir_all(dir.join("Snapshot/dir/inner"))?;
+        write(ws.output.join("other"), "other")?;
+        hard_link(ws.output.join("other"), dir.join("Snapshot/file"))?;
+        create_dir_all(dir.join("locked"))?;
+        write(dir.join("locked/file"), "earlier")?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        let mut upload = delegate
+            .create_file_write(&dir.join("Snapshot/file"))
+            .await?;
+        upload.write_all(b"uploaded")?;
+        drop(upload);
+        let onto_dir = delegate.create_file_write(&dir.join("Snapshot/dir")).await;
+        // What is there cannot be removed.
+        set_permissions(dir.join("locked"), Permissions::from_mode(0o500))?;
+        let locked = delegate.create_file_write(&dir.join("locked/file")).await;
+        set_permissions(dir.join("locked"), Permissions::from_mode(0o700))?;
+
+        assert_eq!(read_to_string(dir.join("Snapshot/file"))?, "uploaded");
+        assert_eq!(read_to_string(ws.output.join("other"))?, "other");
+        assert!(onto_dir.is_err());
+        assert!(metadata(dir.join("Snapshot/dir/inner"))?.is_dir());
+        assert!(locked.is_err());
+        assert_eq!(read_to_string(dir.join("locked/file"))?, "earlier");
+        Ok(())
+    }
+
+    /// Only each name has to fit the system's limit, not the whole path: a
+    /// tree deeper than macOS's limit of 1024 bytes on a path is created,
+    /// written, copied, moved, read, listed and removed (#142)
+    #[tokio::test]
+    async fn test_delegate_works_beyond_the_limit_on_paths() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        let name = "d".repeat(100);
+        let deep: PathBuf = [name.as_str(); 12].iter().collect();
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        delegate
+            .create_dir_all(&dir.join("src").join(&deep))
+            .await?;
+        let mut file = delegate
+            .create_file_write(&dir.join("src").join(&deep).join("file"))
+            .await?;
+        file.write_all(b"data")?;
+        drop(file);
+        delegate.copy(&dir.join("src"), &dir.join("copy")).await?;
+        delegate
+            .rename(&dir.join("copy"), &dir.join("moved"))
+            .await?;
+        delegate
+            .rename(
+                &dir.join("moved").join(&deep).join("file"),
+                &dir.join("moved").join(&deep).join("renamed"),
+            )
+            .await?;
+        delegate
+            .rename(&dir.join("moved").join(&deep), &dir.join("moved/up"))
+            .await?;
+        let mut copied = String::new();
+        delegate
+            .open_file_read(&dir.join("moved/up/renamed"))
+            .await?
+            .read_to_string(&mut copied)?;
+        let listed = delegate.list_dir(&dir.join("moved/up")).await?;
+        delegate.remove(&dir.join("src")).await?;
+        delegate.remove(&dir.join("moved")).await?;
+
+        assert!(dir.join("src").join(&deep).as_os_str().len() > 1024);
+        assert_eq!(copied, "data");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["renamed"]
+        );
+        assert_eq!(read_dir(dir)?.count(), 0);
+        assert_eq!(delegate.failure(), None);
+        Ok(())
+    }
+
+    /// A read or write that fails after the request was carried out is kept
+    /// too, naming the file, as idevice drops why it failed (#191)
+    #[test]
+    fn test_recorded_keeps_the_first_failure() -> io::Result<()> {
+        // Fails once, so that a reader that tries again would end
+        struct UnreadableOnce(bool);
+        impl Read for UnreadableOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Ok(0);
+                }
+                self.0 = true;
+                Err(io::Error::other("unreadable"))
+            }
+        }
+        struct Failing;
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "no space left"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("not flushed"))
+            }
+        }
+        struct Interrupted;
+        impl Write for Interrupted {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Ok(0);
+                }
+                self.0 = true;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+        let failure = Arc::new(OnceLock::new());
+        let mut retried = Recorded::new(Interrupted, Path::new("/out/u/retried"), &failure);
+        let mut written = Recorded::new(Failing, Path::new("/out/u/written"), &failure);
+        let mut read = Recorded::new(UnreadableOnce(false), Path::new("/out/u/read"), &failure);
+        let read_failure = Arc::new(OnceLock::new());
+        let mut read_first = Recorded::new(
+            UnreadableOnce(false),
+            Path::new("/out/u/read"),
+            &read_failure,
+        );
+        let flush_failure = Arc::new(OnceLock::new());
+        let mut flushed = Recorded::new(Failing, Path::new("/out/u/flushed"), &flush_failure);
+        // idevice reads each block once, so an interrupted read is tried
+        // again rather than returned.
+        let interrupted_failure = Arc::new(OnceLock::new());
+        let mut interrupted = Recorded::new(
+            InterruptedOnce(false),
+            Path::new("/out/u/interrupted"),
+            &interrupted_failure,
+        );
+        assert_eq!(interrupted.read(&mut [0; 4])?, 0);
+        assert_eq!(interrupted_failure.get(), None);
+
+        // `write_all` retries a write that a signal interrupted.
+        assert!(retried.write(b"data").is_err());
+        let after_retry = failure.get().cloned();
+        assert!(written.write_all(b"data").is_err());
+        assert!(read.read(&mut [0; 4]).is_err());
+        assert!(read_first.read(&mut [0; 4]).is_err());
+        assert!(flushed.flush().is_err());
+
+        assert_eq!(after_retry, None);
+        assert_eq!(
+            failure.get().map(String::as_str),
+            Some("Failed to write /out/u/written: no space left")
+        );
+        assert_eq!(
+            read_failure.get().map(String::as_str),
+            Some("Failed to read /out/u/read: unreadable")
+        );
+        assert_eq!(
+            flush_failure.get().map(String::as_str),
+            Some("Failed to write /out/u/flushed: not flushed")
+        );
+        Ok(())
+    }
+
+    /// The first request that failed is added to the error when finishing
+    /// the backup fails, and is returned otherwise, to show (#191)
+    #[test]
+    fn test_finish_backup_keeps_the_failed_request() -> anyhow::Result<()> {
+        let (_temp, device_dir, finder) = finalize_fixture()?;
+        let dir = Root::open_ambient(&device_dir)?;
+        let failed = || Some("Failed to move x".to_owned());
+        write_status(&device_dir, "new")?;
+
+        let unfinished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed());
+        write_status(&device_dir, "finished")?;
+        let finished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed())?;
+        let clean = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), None)?;
+
+        let unfinished = unfinished.err().map(|error| format!("{error:#}"));
+        assert!(
+            unfinished.as_deref().is_some_and(|error| error
+                .starts_with("The backup did not finish")
+                && error.ends_with(
+                    "\n\nThe first request from the device that failed: Failed to move x"
+                )),
+            "{unfinished:?}"
+        );
+        assert_eq!(finished, failed());
+        assert_eq!(clean, None);
+        Ok(())
+    }
+
+    /// The device is told the space left where its directory is, and what
+    /// idevice tells it when that cannot be read, 1 PiB, so that the backup
+    /// is not refused for want of space
+    #[tokio::test]
+    async fn test_delegate_reports_free_space() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let delegate = ProgressDelegate::open(|_| {}, &ws.device_dir, None)?;
+
+        let free = delegate.get_free_disk_space(&ws.output);
+
+        assert!(free > 1, "{free}");
+        assert_ne!(free, 1 << 50);
+        assert_eq!(available(Some((3, 4096))), 12_288);
+        assert_eq!(available(None), 1 << 50);
+        assert_eq!(available(Some((u64::MAX, 2))), 1 << 50);
+        Ok(())
+    }
+
     /// A device's backup directory next to a stand-in for Finder's backups
     fn finalize_fixture() -> anyhow::Result<(assert_fs::TempDir, PathBuf, PathBuf)> {
         let temp = assert_fs::TempDir::new()?;
@@ -3012,10 +3810,23 @@ mod tests {
         write_status(&device_dir, "finished")?;
         let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
 
-        finalize_backup(&device_dir, &test_device(), date.into(), Some(&finder))?;
+        finalize_backup(
+            &Root::open_ambient(&device_dir)?,
+            &test_device(),
+            date.into(),
+            Some(&finder),
+        )?;
 
         let info: BackupInfo = plist::from_file(device_dir.join("Info.plist"))?;
         assert_eq!(info.device_name, "My iPhone");
+        // A new one is created as `extract` creates files.
+        assert_eq!(
+            metadata(device_dir.join("Info.plist"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         Ok(())
     }
 
@@ -3032,7 +3843,7 @@ mod tests {
         hard_link(&info_path, &snapshot)?;
 
         finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3058,7 +3869,7 @@ mod tests {
             set_permissions(&info_path, Permissions::from_mode(mode))?;
 
             finalize_backup(
-                &device_dir,
+                &Root::open_ambient(&device_dir)?,
                 &test_device(),
                 SystemTime::UNIX_EPOCH,
                 Some(&finder),
@@ -3095,7 +3906,7 @@ mod tests {
             .into_owned();
 
         finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3116,7 +3927,7 @@ mod tests {
         create_dir_all(info_path.join("inside"))?;
 
         let result = finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3141,7 +3952,7 @@ mod tests {
         write_status(&device_dir, "uploading")?;
 
         let result = finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3162,7 +3973,7 @@ mod tests {
         symlink("../local-info", device_dir.join("Info.plist"))?;
 
         let result = finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3175,7 +3986,7 @@ mod tests {
         remove_file(device_dir.join("Info.plist"))?;
         symlink("../dangling-info", device_dir.join("Info.plist"))?;
         let dangling = finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3196,7 +4007,7 @@ mod tests {
         symlink(finder.join("Info.plist"), device_dir.join("Info.plist"))?;
 
         let result = finalize_backup(
-            &device_dir,
+            &Root::open_ambient(&device_dir)?,
             &test_device(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
@@ -3211,7 +4022,7 @@ mod tests {
     fn test_progress_is_throttled() -> anyhow::Result<()> {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let delegate = ProgressDelegate::new(
+        let delegate = ProgressDelegate::open(
             move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             },
@@ -3231,7 +4042,7 @@ mod tests {
     fn test_progress_hides_unknown_percent() -> anyhow::Result<()> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let delegate = ProgressDelegate::new(
+        let delegate = ProgressDelegate::open(
             move |update: BackupProgressUpdate| {
                 if let Ok(mut updates) = sink.lock() {
                     updates.push(update);
