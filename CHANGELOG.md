@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
 ### Added
 
 - `extract` and `device pull` take `--into-existing`, to write into an output
@@ -22,7 +24,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   keeps it private on volumes that keep permissions. `extract` does this also
   when no file matches. Before, they wrote into an existing directory, and
   created a missing one with the usual permissions, which `extract` did only
-  when a file matched ([#210](https://github.com/akiomik/idig/pull/210)).
+  when a file matched ([#210](https://github.com/akiomik/idig/pull/210)). They
+  also refuse to create it on a volume that someone else mounted; there,
+  create the directory yourself and pass `--into-existing`
+  ([#215](https://github.com/akiomik/idig/pull/215)).
 - **Breaking:** `extract` writes each file below a directory named after its
   domain, at `<output>/<domain>/<path>`. Before, it wrote every file at
   `<output>/<path>`, so files with the same path in two domains met, and only
@@ -46,9 +51,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   ([#163](https://github.com/akiomik/idig/issues/163),
   [#224](https://github.com/akiomik/idig/pull/224)).
 - `device backup` creates a new `Info.plist` with the permissions `0600`, less
-  the umask, as `extract` creates files. Before, it got the usual permissions, such as
-  `0644`. An `Info.plist` that replaces an earlier one still keeps that one's
-  permission bits. Only you can open `<UDID>` either way
+  the umask, as `extract` creates files. Before, it got the usual permissions,
+  such as `0644`. An `Info.plist` that replaces an earlier one still keeps
+  that one's permission bits. Only you can open `<UDID>` either way
   ([#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Fixed
@@ -57,7 +62,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   limit of 1024 bytes, as only each name has to fit. Before, a copy failed
   within about 20 bytes of that limit, and so did writing `Info.plist` at the
   end, because of the temporary name next to it
-  ([#142](https://github.com/akiomik/idig/issues/142), [#219](https://github.com/akiomik/idig/pull/219)).
+  ([#142](https://github.com/akiomik/idig/issues/142),
+  [#219](https://github.com/akiomik/idig/pull/219)).
 - Results written to a stdout that is open only for reading, as with
   `1</dev/null`, are no longer lost while the command exits with 0. idig now
   stops with "Failed to write to stdout" and exits with 1, as it already did
@@ -79,23 +85,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that failed, and why: in the error when the backup fails, and in a warning
   when the device reports the backup as complete all the same. Before, the
   reason was lost, as idevice does not pass it on
-  ([#191](https://github.com/akiomik/idig/issues/191), [#219](https://github.com/akiomik/idig/pull/219)).
+  ([#191](https://github.com/akiomik/idig/issues/191),
+  [#219](https://github.com/akiomik/idig/pull/219)).
 
 ### Security
 
-- Names from a backup or a device are shown with the characters that Unicode
-  says may print as nothing escaped too, its default-ignorable characters,
-  such as U+200B, U+FEFF, the soft hyphen, the Hangul fillers and tag
-  characters, so that they cannot hide in a name, as in `sms\u{200b}.db`,
-  which looked like `sms.db`. Joiners and variation selectors stay only where
-  emoji and some scripts need them, never at the start or right after ASCII,
-  and tag characters only in the flags of England, Scotland and Wales. So a
-  name can still hide one inside an emoji sequence or a word in those
-  scripts; the README says where. Invisible stackers and characters that look
-  alike are shown as they are
-  ([#163](https://github.com/akiomik/idig/issues/163),
-  [#224](https://github.com/akiomik/idig/pull/224),
-  [#226](https://github.com/akiomik/idig/issues/226)).
 - `list`, `search` and `extract` open a backup's directory once, and read its
   files through it. macOS then refuses a symbolic link at any file, or at any
   directory on the way to it, in the same call that opens the file. Before,
@@ -104,35 +98,29 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   attributes could not be read, was also taken for a directory if `readlink`
   did not call it a link ([#149](https://github.com/akiomik/idig/issues/149),
   [#217](https://github.com/akiomik/idig/pull/217)).
-- `Info.plist` and `Manifest.plist` are refused if they are larger than
-  256 MiB. Before, they were read whatever their size, and an encrypted
-  backup's `Manifest.plist` was kept whole while it was read, so a crafted
-  list could make idig hold hundreds of times its size in memory. Only the
-  parts that idig uses are kept now. Part of
-  [#175](https://github.com/akiomik/idig/issues/175)
-  ([#217](https://github.com/akiomik/idig/pull/217)).
 - `device backup` opens the device's directory, `<OUTPUT>/<UDID>`, once, and
-  carries out each request from the device below it, one directory at a
-  time, without following a symbolic link. Before, it checked each path for
-  links and then let idevice use the path again, so what it checked could be
-  replaced in between. This includes the temporary files of copies, which
-  are now created and removed in the directory held open
-  ([#198](https://github.com/akiomik/idig/issues/198), [#219](https://github.com/akiomik/idig/pull/219)).
-- The device can no longer read files outside its directory. Before, it
-  could read, list and check any file under the output directory, such as
-  another device's backup, and wherever a link there led
-  ([#126](https://github.com/akiomik/idig/issues/126), [#219](https://github.com/akiomik/idig/pull/219)).
+  carries out each request from the device below it, one directory at a time,
+  without following a symbolic link. Before, it checked each path for links
+  and then let idevice use the path again, so what it checked could be
+  replaced in between. This includes the temporary files of copies, which are
+  now created and removed in the directory held open
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#219](https://github.com/akiomik/idig/pull/219)).
+- The device can no longer read files outside its directory. Before, it could
+  read, list and check any file under the output directory, such as another
+  device's backup, and wherever a link there led
+  ([#126](https://github.com/akiomik/idig/issues/126),
+  [#219](https://github.com/akiomik/idig/pull/219)).
 - An upload from the device no longer writes into a file that is already at
   its name, nor through a hard link into another file, also where idevice
   failed to remove that file first, which it ignores. Part of
-  [#134](https://github.com/akiomik/idig/issues/134) ([#219](https://github.com/akiomik/idig/pull/219)).
+  [#134](https://github.com/akiomik/idig/issues/134)
+  ([#219](https://github.com/akiomik/idig/pull/219)).
 - A path that spells the device's UDID in another case is taken as the
-  device's directory, held open. Before, idig recognized that directory by
-  its identity, which an SMB share may give to another directory too. Part
-  of [#185](https://github.com/akiomik/idig/issues/185) ([#219](https://github.com/akiomik/idig/pull/219)).
-- `device backup` refuses a `Status.plist` larger than 256 MiB, and keeps
-  only the state it checks. Part of
-  [#175](https://github.com/akiomik/idig/issues/175) ([#219](https://github.com/akiomik/idig/pull/219)).
+  device's directory, held open. Before, idig recognized that directory by its
+  identity, which an SMB share may give to another directory too. Part of
+  [#185](https://github.com/akiomik/idig/issues/185)
+  ([#219](https://github.com/akiomik/idig/pull/219)).
 - `extract` no longer keeps a file from an app's container in place of a
   system file with the same path. Files with the same path in two domains
   met, and the domains of apps were extracted first, so an app could choose
@@ -162,6 +150,30 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   bits, made the earlier copy private, others could read the new copy. An
   access control list that the output directory passes on to new files still
   applies to it ([#206](https://github.com/akiomik/idig/pull/206)).
+- Names from a backup or a device are shown with the characters that Unicode
+  says may print as nothing escaped too, its default-ignorable characters,
+  such as U+200B, U+FEFF, the soft hyphen, the Hangul fillers and tag
+  characters, so that they cannot hide in a name, as in `sms\u{200b}.db`,
+  which looked like `sms.db`. Joiners and variation selectors stay only where
+  emoji and some scripts need them, never at the start or right after ASCII,
+  and tag characters only in the flags of England, Scotland and Wales. So a
+  name can still hide one inside an emoji sequence or a word in those
+  scripts; the README says where. Invisible stackers and characters that look
+  alike are shown as they are
+  ([#163](https://github.com/akiomik/idig/issues/163),
+  [#224](https://github.com/akiomik/idig/pull/224),
+  [#226](https://github.com/akiomik/idig/issues/226)).
+- `Info.plist` and `Manifest.plist` are refused if they are larger than
+  256 MiB. Before, they were read whatever their size, and an encrypted
+  backup's `Manifest.plist` was kept whole while it was read, so a crafted
+  list could make idig hold hundreds of times its size in memory. Only the
+  parts that idig uses are kept now. Part of
+  [#175](https://github.com/akiomik/idig/issues/175)
+  ([#217](https://github.com/akiomik/idig/pull/217)).
+- `device backup` refuses a `Status.plist` larger than 256 MiB, and keeps only
+  the state it checks. Part of
+  [#175](https://github.com/akiomik/idig/issues/175)
+  ([#219](https://github.com/akiomik/idig/pull/219)).
 
 ## [0.4.2] - 2026-12-14
 
@@ -486,7 +498,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/akiomik/idig/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/akiomik/idig/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/akiomik/idig/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/akiomik/idig/compare/v0.3.0...v0.4.0

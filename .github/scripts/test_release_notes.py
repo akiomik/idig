@@ -13,11 +13,12 @@ class ReleaseNotesTest(unittest.TestCase):
 
     def test_current_release_has_only_its_own_changes(self):
         changelog = (Path(__file__).resolve().parents[2] / "CHANGELOG.md").read_text()
-        body = release_notes(changelog, "v0.4.2")
-        self.assertTrue(body.startswith("## Fixed\n"))
-        self.assertIn("FAT and exFAT", body)
-        self.assertNotIn("## Security\n", body)
-        self.assertNotIn("1024 bytes", body)
+        body = release_notes(changelog, "v0.5.0")
+        self.assertTrue(body.startswith("## Added\n"))
+        for section in ("## Changed\n", "## Fixed\n", "## Security\n"):
+            self.assertIn(section, body)
+        self.assertIn("--into-existing", body)
+        self.assertNotIn("is no longer the file that was written", body)
         self.assertNotIn("## [Unreleased]", body)
 
     def test_fails_for_a_missing_version(self):
