@@ -16,11 +16,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before, as macOS attaches attributes to the files that idig writes, and
   counted both. On such a volume, they now refuse the second of a file and
   its `._` file in one directory. They write each file before its `._` file
-  where the order lets them, so that the file is the one written.
-  Elsewhere both are written, as before. Of a file and a directory whose
-  names a volume does not tell apart, the other one can now be the one
-  reported, as the order changes. On such a volume, a temporary file no
-  longer takes a name whose `._` name is a file
+  where the order lets them, so that the file is the one written. On a
+  volume that says it stores attributes with each file, both are written,
+  as before; one that cannot be asked counts as the other kind. As the
+  order changes, of a file and a directory whose names a volume does not
+  tell apart, the other one can now be the one reported, and a directory
+  whose name appears in two spellings can now be created in the other
+  one. On such a volume, a temporary file no longer takes a name whose
+  `._` name is a file
   ([#154](https://github.com/akiomik/idig/issues/154)).
 
 ### Security
