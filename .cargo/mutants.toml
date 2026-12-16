@@ -39,6 +39,7 @@ exclude_re = [
     # functions, whose mutants name no function, are matched.
     '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/stored_files\.rs:\d+:\d+: replace \| with \^$',
+    '^src/application/confined\.rs:\d+:\d+: replace \| with \^$',
     # `visited_entries` has just read the attributes of every entry on the way
     # to Finder's directory or to one of its backups, the last one included,
     # without following links. Following them fails with anything but absence

@@ -17,6 +17,7 @@ use anyhow::{Context as _, Result};
 use rustix::fs::OFlags;
 use std::collections::HashMap;
 use std::io;
+use std::iter;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -94,12 +95,12 @@ const MAX_LEVELS: usize = 1 << 16;
 /// names as well would miss real collisions on APFS. See
 /// <https://github.com/akiomik/idig/issues/127>.
 ///
-/// Another known gap: on a volume that cannot store extended attributes, such
-/// as exFAT, macOS keeps a file's extended attributes in a `._name` file
-/// beside it, and a rename moves that file too. macOS attaches attributes
-/// such as `com.apple.provenance` to files that idig writes, so writing
-/// `name` can replace an extracted file named `._name`, which no check here
-/// sees. See <https://github.com/akiomik/idig/issues/154>.
+/// On a volume that cannot store extended attributes with a file, such as
+/// exFAT, macOS keeps them in a `._name` file beside the file `name`, and a
+/// rename moves that file too. macOS attaches attributes such as
+/// `com.apple.provenance` to files that idig writes, so writing `name`
+/// replaces a file written at `._name` before. See
+/// [`WrittenFiles::attributes_kept_at`] and [`apple_double_depth`] (#154).
 #[derive(Default)]
 pub struct WrittenFiles {
     sources: HashMap<FileIdentity, String>,
@@ -133,6 +134,55 @@ impl WrittenFiles {
         })?;
         Ok(identity.and_then(|identity| self.sources.get(&identity).map(String::as_str)))
     }
+
+    /// Returns the file `name` without its leading `._`, if this run wrote
+    /// it in `dir`, where it came from, and the volume keeps its extended
+    /// attributes at `name`, as it cannot store them with the file
+    ///
+    /// A file written at `name` would then be taken for those attributes,
+    /// and replaced by them whenever that file is replaced (#154). A run
+    /// writes the files whose names start with `._` after the others in the
+    /// same directory (see [`apple_double_depth`]), so that the file comes
+    /// first, and the one at `name` is refused.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be identified, or if it was
+    /// written in this run and the volume's capabilities cannot be read
+    pub fn attributes_kept_at(&self, dir: &Root, name: &Name) -> Result<Option<(Name, &str)>> {
+        let Some(file) = name
+            .as_str()
+            .strip_prefix("._")
+            .and_then(|file| Name::parse(file).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(source) = self.written_to(dir, &file)? else {
+            return Ok(None);
+        };
+        let stores = dir.stores_extended_attributes().with_context(|| {
+            format!(
+                "Failed to check whether the volume of {} stores extended attributes",
+                dir.path().display()
+            )
+        })?;
+        Ok((!stores).then_some((file, source)))
+    }
+}
+
+/// How many times `name` starts with `._`: 0 for `report.pdf`, 1 for
+/// `._report.pdf`, 2 for `._._report.pdf`
+///
+/// On a volume that cannot store extended attributes with a file, macOS
+/// keeps those of `name` in `._name`, so a run writes files in order of this
+/// count, keeping the order among those with the same count (#154). Names
+/// that a volume may not tell apart, differing only in case or in Unicode
+/// form, have the same count, as `.` and `_` have no other forms, so which
+/// of them is written first does not change.
+#[must_use]
+pub fn apple_double_depth(name: &str) -> usize {
+    iter::successors(Some(name), |rest| rest.strip_prefix("._"))
+        .skip(1)
+        .count()
 }
 
 /// The directory that a run reads from, which nothing is written into
@@ -304,6 +354,22 @@ mod tests {
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
     use std::fs;
+
+    /// The count of leading `._`, which orders the files of a run (#154)
+    #[test]
+    fn test_apple_double_depth() {
+        for (name, depth) in [
+            ("report.pdf", 0),
+            (".report", 0),
+            ("_.report", 0),
+            ("._report.pdf", 1),
+            ("._", 1),
+            ("._._report.pdf", 2),
+            ("._.._report.pdf", 1),
+        ] {
+            assert_eq!(apple_double_depth(name), depth, "{name}");
+        }
+    }
 
     /// An output directory that cannot be created is reported as such, and
     /// one that cannot be checked, such as a broken link, is not taken for

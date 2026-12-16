@@ -56,6 +56,11 @@ const READ_DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
 
+/// What `Root::stores_extended_attributes` asks a volume for: its
+/// capabilities, which `fgetattrlist` gives only with `ATTR_VOL_INFO`
+#[cfg(target_os = "macos")]
+const VOLUME_CAPABILITIES: libc::attrgroup_t = libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES;
+
 /// How `open_dir` opens a directory that cannot be read, only searched
 #[cfg(target_os = "macos")]
 const SEARCH_DIR_FLAGS: OFlags =
@@ -656,6 +661,76 @@ impl Root {
     /// Returns an error if its attributes cannot be read for another reason
     pub fn identity(&self) -> io::Result<Option<FileIdentity>> {
         identity_through(&self.fd)
+    }
+
+    /// Whether the volume of this directory stores a file's extended
+    /// attributes with the file
+    ///
+    /// On one that cannot, such as exFAT, FAT or some SMB shares, macOS keeps
+    /// them in a file named `._name` beside the file `name`, and moves that
+    /// file along when the file is moved or renamed (#154). The volume says
+    /// which it is through `VOL_CAP_INT_EXTENDED_ATTR`. One that does not say
+    /// is taken to be one that cannot.
+    ///
+    /// # Errors
+    /// Returns the error from reading the volume's capabilities
+    pub fn stores_extended_attributes(&self) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+            /// What `fgetattrlist` writes for `ATTR_VOL_CAPABILITIES`: the
+            /// length of what it wrote, then the capabilities
+            #[repr(C)]
+            struct Capabilities {
+                length: u32,
+                capabilities: libc::vol_capabilities_attr_t,
+            }
+            let mut list = libc::attrlist {
+                bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+                reserved: 0,
+                commonattr: 0,
+                volattr: VOLUME_CAPABILITIES,
+                dirattr: 0,
+                fileattr: 0,
+                forkattr: 0,
+            };
+            let mut buffer = Capabilities {
+                length: 0,
+                capabilities: libc::vol_capabilities_attr_t {
+                    capabilities: [0; 4],
+                    valid: [0; 4],
+                },
+            };
+            // SAFETY: `list` and `buffer` live for the call, the size given
+            // is that of `buffer`, and `fgetattrlist` writes no more than
+            // that. Both are plain integers, for which any bits are valid.
+            let result = unsafe {
+                libc::fgetattrlist(
+                    self.fd.as_raw_fd(),
+                    (&raw mut list).cast(),
+                    (&raw mut buffer).cast(),
+                    size_of::<Capabilities>(),
+                    0,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The bit counts only where the volume says that it is valid.
+            let interfaces = |set: [u32; 4]| {
+                set.get(libc::VOL_CAPABILITIES_INTERFACES)
+                    .copied()
+                    .unwrap_or_default()
+            };
+            let capabilities = buffer.capabilities;
+            Ok(interfaces(capabilities.capabilities)
+                & interfaces(capabilities.valid)
+                & libc::VOL_CAP_INT_EXTENDED_ATTR
+                != 0)
+        }
+        // Linux, where only the tests run, keeps no `._name` files.
+        #[cfg(not(target_os = "macos"))]
+        Ok(true)
     }
 
     /// The identity of what is at `name` in this directory, or `None` if
@@ -1356,14 +1431,14 @@ impl Drop for AtomicFile<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::application::test_disk_image::DiskImage;
     use assert_fs::TempDir;
     use pretty_assertions::assert_eq;
     use std::cell::RefCell;
     use std::fs;
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    #[cfg(target_os = "macos")]
-    use std::process::Command;
 
     fn name(text: &str) -> Name {
         Name(text.to_owned())
@@ -2888,53 +2963,19 @@ mod tests {
         Ok(())
     }
 
-    /// A disk image with the file system `fs`, such as `MS-DOS` or `ExFAT`,
-    /// attached at a temporary mount point, and detached when dropped
+    /// exFAT and FAT keep extended attributes in `._name` files, and APFS
+    /// with each file (#154)
     #[cfg(target_os = "macos")]
-    struct DiskImage {
-        mount: PathBuf,
-        _temp: TempDir,
-    }
-
-    #[cfg(target_os = "macos")]
-    impl DiskImage {
-        fn attach(fs: &str) -> Result<Self> {
-            let temp = TempDir::new()?;
-            let mount = temp.path().join("mount");
-            Self::attach_at(fs, mount, temp)
+    #[test]
+    fn test_stores_extended_attributes() -> Result<()> {
+        let apfs = TempDir::new()?;
+        assert!(Root::open_ambient(apfs.path())?.stores_extended_attributes()?);
+        for fs in ["MS-DOS", "ExFAT"] {
+            let volume = DiskImage::attach(fs)?;
+            let root = Root::open_ambient(&volume.mount)?;
+            assert!(!root.stores_extended_attributes()?, "{fs}");
         }
-
-        /// Attaches a new image at `mount`, keeping it in `temp`
-        fn attach_at(fs: &str, mount: PathBuf, temp: TempDir) -> Result<Self> {
-            let image = temp.path().join("volume.dmg");
-            let created = Command::new("hdiutil")
-                .args([
-                    "create", "-quiet", "-size", "16m", "-fs", fs, "-volname", "IDIGTEST",
-                ])
-                .arg(&image)
-                .status()?;
-            anyhow::ensure!(created.success(), "hdiutil create failed for {fs}");
-            let attached = Command::new("hdiutil")
-                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
-                .arg(&mount)
-                .arg(&image)
-                .status()?;
-            anyhow::ensure!(attached.success(), "hdiutil attach failed for {fs}");
-            Ok(Self { mount, _temp: temp })
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Drop for DiskImage {
-        fn drop(&mut self) {
-            let detached = Command::new("hdiutil")
-                .args(["detach", "-quiet", "-force"])
-                .arg(&self.mount)
-                .status();
-            if !detached.is_ok_and(|status| status.success()) {
-                eprintln!("{}: hdiutil detach failed", self.mount.display());
-            }
-        }
+        Ok(())
     }
 
     /// On FAT and exFAT, a new file's inode number changes once data is

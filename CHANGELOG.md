@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- On a volume that cannot store extended attributes with a file, such as
+  exFAT, FAT or some SMB shares, macOS keeps them in a `._name` file beside
+  the file `name`, and moves that file along with it. `extract` and
+  `device pull` wrote `report.pdf` over a `._report.pdf` written just
+  before, as macOS attaches attributes to the files that idig writes, and
+  counted both. They now write each file before the files named after it
+  with `._` in front, and refuse those in the same directory as a file that
+  they wrote, on such a volume. Elsewhere both are written, as before, and
+  only the order of the messages can change
+  ([#154](https://github.com/akiomik/idig/issues/154)).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
