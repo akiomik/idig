@@ -16,8 +16,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before, as macOS attaches attributes to the files that idig writes, and
   counted both. They now write each file before the files named after it
   with `._` in front, and refuse those in the same directory as a file that
-  they wrote, on such a volume. Elsewhere both are written, as before, and
-  only the order of the messages can change
+  they wrote, on such a volume. Elsewhere both are written, as before. Of a
+  file and a directory whose names a volume does not tell apart, the other
+  one can now be the one reported, as the order changes. A temporary file
+  no longer takes a name whose `._` name is a file
   ([#154](https://github.com/akiomik/idig/issues/154)).
 
 ### Security

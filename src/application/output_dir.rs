@@ -177,7 +177,10 @@ impl WrittenFiles {
 /// count, keeping the order among those with the same count (#154). Names
 /// that a volume may not tell apart, differing only in case or in Unicode
 /// form, have the same count, as `.` and `_` have no other forms, so which
-/// of them is written first does not change.
+/// of two such files is refused does not change. A file and a directory on
+/// the path of another file can be: given `._Bundle` and `._bundle/leaf`,
+/// `leaf` now comes first, and `._Bundle` is refused rather than `leaf`.
+/// Neither is replaced either way.
 #[must_use]
 pub fn apple_double_depth(name: &str) -> usize {
     iter::successors(Some(name), |rest| rest.strip_prefix("._"))
