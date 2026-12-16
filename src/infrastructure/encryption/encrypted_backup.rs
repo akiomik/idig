@@ -312,6 +312,7 @@ mod tests {
     use super::*;
     use crate::application::Output;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
+    use crate::test_file_size;
     use plist::{Dictionary, Value};
     use std::fs::{read, read_to_string, write};
     const MANIFEST_CLASS: u32 = 3;
@@ -540,6 +541,31 @@ mod tests {
             );
             assert_eq!(fs::metadata(&destination)?.len(), 0, "{len}");
         }
+        Ok(())
+    }
+
+    /// A decrypted file whose writing fails partway, here because it grows
+    /// past the size that files may have, is reported, also where it fits
+    /// in the buffer of the writer, which then fails only when it is flushed
+    /// at the end (#192)
+    #[test]
+    fn test_write_failure_is_reported() -> Result<()> {
+        if !test_file_size::in_child(module_path!(), "test_write_failure_is_reported")? {
+            return Ok(());
+        }
+        let temp = assert_fs::TempDir::new()?;
+        let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let metadata = write_backup(temp.path(), &[0; 1024], id, b"secret contents")?;
+        let backup = unlock(temp.path(), PASSWORD)?;
+        let file = backup_file(id, metadata)?;
+        let mut destination = new_file(&temp.path().join("out.txt"))?;
+
+        let limit = test_file_size::limit(4)?;
+        let result = extract_one(&backup, &file, &mut destination);
+        drop(limit);
+
+        let error = format!("{:#}", result.err().context("decrypting succeeded")?);
+        assert!(error.contains("File too large"), "{error}");
         Ok(())
     }
 

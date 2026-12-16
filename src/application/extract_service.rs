@@ -1290,11 +1290,15 @@ mod tests {
 
     /// A file that fails to extract keeps an earlier copy and leaves no
     /// temporary file behind
+    ///
+    /// Here the data cannot be opened, so it fails before the new file is
+    /// created. `test_extract_write_failure_leaves_nothing_behind` fails
+    /// after.
     #[tokio::test]
     async fn test_extract_failure_keeps_earlier_copy_and_leaves_nothing_behind() -> Result<()> {
         let temp = TempDir::new()?;
         let backup = temp.child("backup");
-        // The data exists, but as a directory, so copying it fails.
+        // The data exists, but as a directory, so opening it fails.
         backup.child("da").child(LINK_TEST_ID).create_dir_all()?;
         let output = temp.child("out");
         let domain = output.child("HomeDomain");
@@ -1315,9 +1319,6 @@ mod tests {
     /// A file whose writing fails partway, here because it grows past the
     /// size that files may have, keeps an earlier copy or leaves nothing at
     /// its name, and leaves no temporary file behind (#192)
-    ///
-    /// The data is opened before the new file is created, so a backup whose
-    /// data cannot be read fails before that, as in the test above.
     #[tokio::test]
     async fn test_extract_write_failure_leaves_nothing_behind() -> Result<()> {
         if !test_file_size::in_child(

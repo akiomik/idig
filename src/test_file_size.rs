@@ -89,3 +89,31 @@ impl Drop for Limit {
         let _ = setrlimit(Resource::Fsize, self.before);
     }
 }
+
+/// cargo-mutants leaves test code alone, so these check the helpers
+/// themselves
+mod tests {
+    use super::*;
+
+    /// A test that the child process does not run, here because there is
+    /// none of that name, fails in the test process
+    #[test]
+    fn test_in_child_fails_for_a_test_that_did_not_run() {
+        if env::var_os(CHILD).is_some() {
+            return;
+        }
+        let error = in_child(module_path!(), "no_such_test").err();
+
+        assert!(error.is_some_and(|error| error.to_string().contains("failed in a child process")),);
+    }
+
+    /// The test process cannot limit the size of files, as it runs other
+    /// tests at the same time
+    #[test]
+    fn test_limit_refuses_the_test_process() {
+        if env::var_os(CHILD).is_some() {
+            return;
+        }
+        assert!(limit(1).is_err());
+    }
+}

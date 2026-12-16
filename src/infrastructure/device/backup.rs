@@ -2447,10 +2447,13 @@ mod tests {
         let new = delegate.copy(&dir.join("source"), &dir.join("new")).await;
         drop(limit);
 
-        assert!(replacing.is_err());
-        assert!(new.is_err());
-        let failure = delegate.failure().unwrap_or_default();
-        assert!(failure.contains("File too large"), "{failure}");
+        // Each copy fails at the write, not before it creates the new file.
+        for result in [&replacing, &new] {
+            assert!(
+                matches!(result, Err(IdeviceError::InternalError(message)) if message.contains("File too large")),
+                "{result:?}"
+            );
+        }
         assert_eq!(read_to_string(dir.join("earlier"))?, "earlier");
         let mut names = read_dir(&dir)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
