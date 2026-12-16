@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security
+
+- idig refuses a file in a backup that has other hard links, unless the
+  owner of the backup's directory owns it. Someone else with an account on
+  the Mac, who gave you a backup, could link one of your files into it,
+  which needs no permission to read the file, and have `extract` copy it
+  into your output. A copy of a backup made with hard links, as `cp -al` or
+  `rsync --link-dest` makes, is still read, as its files are its owner's.
+  Where the attributes of the backup's directory cannot be read, every file
+  with other links is refused. This covers the data of files, `Info.plist`,
+  `Manifest.plist` and an encrypted backup's `Manifest.db`, but not yet an
+  unencrypted `Manifest.db`, which SQLite opens by its path
+  ([#218](https://github.com/akiomik/idig/issues/218)).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
