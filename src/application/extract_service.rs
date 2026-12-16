@@ -1,7 +1,7 @@
 //! Extract service for copying files from iPhone backups
 
 use super::confined::{AtomicFile, Name, RelPath, Root};
-use super::output_dir::{Output, SourceDir, WrittenFiles};
+use super::output_dir::{Output, SourceDir, WrittenFiles, apple_double_depth};
 use super::stored_files::BackupDir;
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
@@ -72,7 +72,10 @@ impl ExtractService {
     ) -> Result<ExtractResult> {
         // Search for files matching the criteria
         let query = params.build_query()?;
-        let FileListing { files, failures } = repository
+        let FileListing {
+            mut files,
+            failures,
+        } = repository
             .search(query)
             .await
             .context("Failed to search for files")?;
@@ -103,6 +106,15 @@ impl ExtractService {
             return Ok(result);
         }
 
+        // Where macOS keeps a file's extended attributes in `._name`, the
+        // file comes before `._name`, so that `._name` is the one refused.
+        // The sort keeps the order of the backup's paths among the others,
+        // and among names that a volume may not tell apart; see
+        // `apple_double_depth` for what it can change (#154).
+        files.sort_by_key(|file| {
+            let path = file.relative_path().value();
+            apple_double_depth(path.rsplit('/').next().unwrap_or(path))
+        });
         let mut written = WrittenFiles::default();
         for file in files {
             match Self::extract_single_file(&file, repository, source, &root, &backup, &mut written)
@@ -191,6 +203,7 @@ impl ExtractService {
                 dir.path_of(&name).display()
             );
         }
+        written.ensure_apart_from_attributes(&dir, &name, "extraction")?;
         let mut output = AtomicFile::create(&dir, &name)?;
         match source.write_file(file, data, output.file()) {
             Ok(()) => output.commit()?,
@@ -1892,6 +1905,181 @@ mod tests {
                     .child(format!("{first_domain}/{first_path}"))
                     .assert("first");
             }
+        }
+        Ok(())
+    }
+
+    /// On a volume that cannot store extended attributes with a file, such
+    /// as exFAT or FAT, macOS keeps them in `._name` beside it, and moving a
+    /// file into place moves that file too. Writing `report.pdf` replaced an
+    /// extracted `._report.pdf`, and both were counted as extracted (#154).
+    /// Here the backup lists `._report.pdf` first, as the order of paths
+    /// does: `report.pdf` is written first all the same, and `._report.pdf`
+    /// refused. The same holds for `._report.pdf` and `._._report.pdf`. On
+    /// APFS, all are written.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_does_not_write_where_macos_keeps_extended_attributes() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let apfs = TempDir::new()?;
+        let exfat = DiskImage::attach("ExFAT")?;
+        let fat = DiskImage::attach("MS-DOS")?;
+        let volumes = [
+            (apfs.path(), true),
+            (exfat.mount.as_path(), false),
+            (fat.mount.as_path(), false),
+        ];
+        // The last pair differs in case, which exFAT and FAT do not tell apart.
+        let pairs = [
+            ("._report.pdf", "report.pdf"),
+            ("._._report.pdf", "._report.pdf"),
+            ("._REPORT.PDF", "report.pdf"),
+        ];
+        for (volume, stores_attributes) in volumes {
+            for (index, (attributes, file)) in pairs.into_iter().enumerate() {
+                let output = volume.join(format!("out-{index}"));
+                fs::create_dir(&output)?;
+
+                let result = extract_pair(
+                    ("HomeDomain", &format!("Docs/{attributes}")),
+                    ("HomeDomain", &format!("Docs/{file}")),
+                    &output,
+                )
+                .await?;
+
+                let docs = output.join("HomeDomain/Docs");
+                let shown = docs.join(attributes);
+                let shown = shown.display();
+                assert_eq!(fs::read_to_string(docs.join(file))?, "second", "{shown}");
+                let kept = fs::read_to_string(docs.join(attributes)).ok();
+                let messages = error_messages(&result);
+                if stores_attributes {
+                    assert_eq!(result.extracted_count, 2, "{shown}: {messages:?}");
+                    assert!(messages.is_empty(), "{shown}: {messages:?}");
+                    assert_eq!(kept.as_deref(), Some("first"), "{shown}");
+                } else {
+                    assert_eq!(result.extracted_count, 1, "{shown}: {messages:?}");
+                    let failed: Vec<&str> = result
+                        .errors
+                        .iter()
+                        .map(|error| error.file_id.as_str())
+                        .collect();
+                    assert_eq!(failed, vec![FIRST_ID], "{shown}");
+                    assert!(
+                        messages.iter().all(|m| m.contains("extended attributes")),
+                        "{shown}: {messages:?}"
+                    );
+                    assert_ne!(kept.as_deref(), Some("first"), "{shown}");
+                    assert!(
+                        fs::symlink_metadata(docs.join(format!("._{attributes}"))).is_err(),
+                        "{shown}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// On APFS, which stores extended attributes with each file, `._report.pdf`
+    /// has nothing to do with `report.pdf`, so it is written even where an
+    /// earlier `report.pdf` in the output directory cannot be checked (#154)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_does_not_look_at_the_file_of_attributes_on_apfs() -> Result<()> {
+        use crate::application::test_acl;
+        let output = TempDir::new()?;
+        let earlier = output.child("HomeDomain/Docs/report.pdf");
+        earlier.write_str("earlier")?;
+        let _denials = test_acl::Denials(output.path());
+        test_acl::deny(earlier.path(), "read,readattr")?;
+
+        let result = extract_pair(
+            ("HomeDomain", "Docs/._report.pdf"),
+            ("HomeDomain", "Docs/notes.txt"),
+            output.path(),
+        )
+        .await?;
+
+        let messages = error_messages(&result);
+        assert_eq!(result.extracted_count, 2, "{messages:?}");
+        output.child("HomeDomain/Docs/._report.pdf").assert("first");
+        Ok(())
+    }
+
+    /// A file whose name is that of a temporary file with `._` in front is
+    /// kept: on a volume such as exFAT, macOS keeps the extended attributes of
+    /// that temporary file there, so a later file is written through another
+    /// temporary file. A file named `._notes.txt`, whose `notes.txt` is not in
+    /// the backup, is written on such a volume too (#154).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_keeps_files_named_like_attributes_of_temporary_files() -> Result<()> {
+        use crate::application::confined::partial_name;
+        use crate::application::test_disk_image::DiskImage;
+        use std::process;
+        let apfs = TempDir::new()?;
+        let exfat = DiskImage::attach("ExFAT")?;
+        let first = format!("._{}", partial_name(process::id(), 0));
+        for volume in [apfs.path(), exfat.mount.as_path()] {
+            let output = volume.join("out");
+            fs::create_dir(&output)?;
+
+            let result = extract_pair(
+                ("HomeDomain", &format!("Docs/{first}")),
+                ("HomeDomain", "Docs/._notes.txt"),
+                &output,
+            )
+            .await?;
+
+            let docs = output.join("HomeDomain/Docs");
+            let shown = docs.display();
+            let messages = error_messages(&result);
+            assert_eq!(result.extracted_count, 2, "{shown}: {messages:?}");
+            assert_eq!(fs::read_to_string(docs.join(&first))?, "first", "{shown}");
+            assert_eq!(
+                fs::read_to_string(docs.join("._notes.txt"))?,
+                "second",
+                "{shown}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Files are written in order of the `._` in front of their names, so a
+    /// file can come before a file and directory whose name a volume does not
+    /// tell apart from its directory's: here `leaf` is written, and `._Bundle`
+    /// reported, where before it was the other way round. Neither replaces
+    /// the other (#154).
+    #[tokio::test]
+    async fn test_extract_orders_files_by_their_names_not_their_directories() -> Result<()> {
+        use std::io::ErrorKind;
+        let probe = TempDir::new()?;
+        probe.child("._Bundle").touch()?;
+        let distinct = fs::symlink_metadata(probe.path().join("._bundle"))
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        let output = TempDir::new()?;
+
+        let result = extract_pair(
+            ("HomeDomain", "Docs/._Bundle"),
+            ("HomeDomain", "Docs/._bundle/leaf"),
+            output.path(),
+        )
+        .await?;
+
+        let docs = output.child("HomeDomain/Docs");
+        docs.child("._bundle/leaf").assert("second");
+        let messages = error_messages(&result);
+        if distinct {
+            assert_eq!(result.extracted_count, 2, "{messages:?}");
+            docs.child("._Bundle").assert("first");
+        } else {
+            assert_eq!(result.extracted_count, 1, "{messages:?}");
+            let failed: Vec<&str> = result
+                .errors
+                .iter()
+                .map(|error| error.file_id.as_str())
+                .collect();
+            assert_eq!(failed, vec![FIRST_ID]);
         }
         Ok(())
     }

@@ -13,6 +13,8 @@ pub(crate) mod stored_files;
 pub mod system;
 #[cfg(test)]
 mod test_acl;
+#[cfg(test)]
+mod test_disk_image;
 
 pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;

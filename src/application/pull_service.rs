@@ -1,7 +1,7 @@
 //! Pull service for copying files from a connected device
 
 use super::confined::{AtomicFile, RelPath, Root};
-use super::output_dir::{Output, WrittenFiles};
+use super::output_dir::{Output, WrittenFiles, apple_double_depth};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
@@ -109,6 +109,7 @@ impl PullService {
                 dir.path_of(&name).display()
             );
         }
+        written.ensure_apart_from_attributes(&dir, &name, "pull")?;
 
         let mut output = AtomicFile::create(&dir, &name)?;
         match file_system.copy_file(path, output.file()).await {
@@ -133,7 +134,15 @@ impl PullService {
     ) -> Result<(Vec<(String, DeviceEntryKind)>, Vec<PullError>)> {
         // List first, so a directory the device refuses to list leaves nothing behind.
         let mut names = file_system.list_dir(path).await?;
-        names.sort();
+        // A name before the same name with `._` in front, where macOS keeps
+        // the extended attributes of the first, so that the second is the
+        // one refused (#154). Names that a volume may not tell apart sort
+        // among themselves as before.
+        names.sort_by(|a, b| {
+            apple_double_depth(a)
+                .cmp(&apple_double_depth(b))
+                .then_with(|| a.cmp(b))
+        });
 
         root.create_dirs(&RelPath::parse(local_path(path))?, |_| Ok(()))?;
 
@@ -799,18 +808,40 @@ mod tests {
 
     #[tokio::test]
     async fn test_pull_file_with_longest_name() -> Result<()> {
+        let output = TempDir::new()?;
+        pull_longest_name(output.path()).await
+    }
+
+    /// On exFAT, which keeps extended attributes in `._name` files, the name
+    /// with `._` in front is too long for any file to have, so no file of
+    /// this run is there (#154)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_file_with_longest_name_on_exfat() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let volume = DiskImage::attach("ExFAT")?;
+        let output = volume.mount.join("out");
+        fs::create_dir(&output)?;
+        pull_longest_name(&output).await
+    }
+
+    /// Pulls a file whose name is as long as a volume allows into `output`
+    async fn pull_longest_name(output: &Path) -> Result<()> {
         let name = format!("{}.txt", "a".repeat(251));
         let mut file_system = MockFileSystem::new()
             .dir("/Media")
             .file(&format!("/Media/{name}"), "long");
-        let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
+            .pull(&mut file_system, "/Media", Output::Existing(output))
             .await?;
 
-        assert_eq!(result.pulled_count, 1);
-        output.child(format!("Media/{name}")).assert("long");
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+        assert_eq!(result.pulled_count, 1, "{failed:?}");
+        assert_eq!(
+            fs::read_to_string(output.join("Media").join(&name))?,
+            "long"
+        );
         Ok(())
     }
 
@@ -1058,6 +1089,111 @@ mod tests {
         let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(failed, vec!["/DCIM/100APPLE/IMG_0001.HEIC"]);
         assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Two directories on the device whose names differ only in case are one
+    /// on a volume such as exFAT, and each is sorted by itself, so
+    /// `._REPORT.PDF` can come first. `report.pdf` is then the one refused,
+    /// rather than written over it (#154).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_refuses_a_file_whose_attributes_it_wrote_first() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let apfs = TempDir::new()?;
+        let exfat = DiskImage::attach("ExFAT")?;
+        for (volume, stores_attributes) in [(apfs.path(), true), (exfat.mount.as_path(), false)] {
+            let mut file_system = MockFileSystem::new()
+                .dir("/Top")
+                .dir("/Top/Docs")
+                .dir("/Top/docs")
+                // Its case differs too, which exFAT does not tell apart.
+                .file("/Top/Docs/._REPORT.PDF", "attributes")
+                .file("/Top/docs/report.pdf", "report");
+            let output = volume.join("out");
+            fs::create_dir(&output)?;
+            let distinct = fs::create_dir(output.join("probe"))
+                .and_then(|()| fs::create_dir(output.join("PROBE")))
+                .is_ok();
+            // exFAT does not tell apart names that differ only in case.
+            assert!(stores_attributes || !distinct, "{}", output.display());
+
+            let result = PullService::new()
+                .pull(&mut file_system, "/Top", Output::Existing(&output))
+                .await?;
+
+            let shown = output.display();
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            if distinct || stores_attributes {
+                assert_eq!(result.pulled_count, 2, "{shown}: {failed:?}");
+                assert!(failed.is_empty(), "{shown}: {failed:?}");
+            } else {
+                assert_eq!(result.pulled_count, 1, "{shown}");
+                assert_eq!(failed, vec!["/Top/docs/report.pdf"], "{shown}");
+                assert!(
+                    result
+                        .errors
+                        .iter()
+                        .all(|e| e.error.contains("extended attributes")),
+                    "{shown}"
+                );
+                assert_eq!(
+                    fs::read_to_string(output.join("Top/Docs/._REPORT.PDF"))?,
+                    "attributes",
+                    "{shown}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// As `extract` does, `device pull` writes `report.pdf` before
+    /// `._report.pdf`, where a volume such as exFAT keeps the extended
+    /// attributes of `report.pdf`, and refuses `._report.pdf` there (#154)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_does_not_write_where_macos_keeps_extended_attributes() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let apfs = TempDir::new()?;
+        let exfat = DiskImage::attach("ExFAT")?;
+        for (volume, stores_attributes) in [(apfs.path(), true), (exfat.mount.as_path(), false)] {
+            let mut file_system = MockFileSystem::new()
+                .dir("/Docs")
+                .file("/Docs/._report.pdf", "attributes")
+                .file("/Docs/report.pdf", "report");
+            let output = volume.join("out");
+            fs::create_dir(&output)?;
+
+            let result = PullService::new()
+                .pull(&mut file_system, "/Docs", Output::Existing(&output))
+                .await?;
+
+            let docs = output.join("Docs");
+            let shown = docs.display();
+            assert_eq!(
+                fs::read_to_string(docs.join("report.pdf"))?,
+                "report",
+                "{shown}"
+            );
+            let kept = fs::read_to_string(docs.join("._report.pdf")).ok();
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            if stores_attributes {
+                assert_eq!(result.pulled_count, 2, "{shown}");
+                assert!(failed.is_empty(), "{shown}: {failed:?}");
+                assert_eq!(kept.as_deref(), Some("attributes"), "{shown}");
+            } else {
+                assert_eq!(result.pulled_count, 1, "{shown}");
+                assert_eq!(failed, vec!["/Docs/._report.pdf"], "{shown}");
+                assert!(
+                    result
+                        .errors
+                        .iter()
+                        .all(|e| e.error.contains("extended attributes")),
+                    "{shown}"
+                );
+                assert_ne!(kept.as_deref(), Some("attributes"), "{shown}");
+            }
+        }
         Ok(())
     }
 
