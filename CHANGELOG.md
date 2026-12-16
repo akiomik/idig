@@ -22,8 +22,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   order changes, of a file and a directory whose names a volume does not
   tell apart, the other one can now be the one reported, and a directory
   whose name appears in two spellings can now be created in the other
-  one. On such a volume, a temporary file no longer takes a name whose
-  `._` name is a file
+  one. Where macOS keeps attributes in `._` files, a temporary file no
+  longer takes a name whose `._` name is a file
   ([#154](https://github.com/akiomik/idig/issues/154)).
 
 ### Security
