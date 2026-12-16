@@ -1178,7 +1178,9 @@ mod tests {
         assert_eq!(result.extracted_count, 0, "{messages:?}");
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(
-            messages.iter().all(|m| m.contains("owned by different users")),
+            messages
+                .iter()
+                .all(|m| m.contains("owned by different users")),
             "{messages:?}"
         );
         output.child("HomeDomain/notes.txt").assert(path::missing());
