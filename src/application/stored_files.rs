@@ -7,8 +7,19 @@
 //! copied into the output (#136). Both are refused. So is a link at one of
 //! the backup's own files, such as `Manifest.db`, which would have another
 //! backup's file list or keys read instead (#145). The backup directory
-//! itself may be a link, for example to an external drive. A hard link to
-//! a file that the backup's owner does not own is refused too (#218).
+//! itself may be a link, for example to an external drive.
+//!
+//! Someone else who gives you a backup could also link one of your files
+//! into it with a hard link, which is a regular file (#218). The data of a
+//! file, which is copied into your output, is refused unless whoever owns
+//! the directory that holds it owns it too. A backup's own files are refused
+//! if they have other links and the backup's owner does not own them.
+//!
+//! Known gaps: a directory of yours in which someone else can create files,
+//! such as one that grants them that through an access control list, can
+//! hold a link to your file that they made. And SQLite opens an unencrypted
+//! backup's `Manifest.db` by its path, without these checks, until step 4
+//! of #198.
 //!
 //! A [`BackupDir`] is the backup's directory, opened once. Its files are
 //! opened through it, and the kernel refuses a link anywhere below it in the
@@ -18,7 +29,7 @@
 use anyhow::{Context as _, Result, bail};
 #[cfg(target_os = "macos")]
 use rustix::fs::openat;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
 #[cfg(not(target_os = "macos"))]
 use rustix::fs::{ResolveFlags, openat2};
 use rustix::io::Errno;
@@ -69,6 +80,26 @@ fn open_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno>
     opened
 }
 
+/// Opens the directory at `path` below the directory `dir`, for reading or,
+/// if that is denied, only to search it, failing with `ELOOP` if any part
+/// of `path` is a symbolic link
+///
+/// Linux, where only the tests run, opens it only to search it, which needs
+/// no permission and still gives its attributes.
+fn open_dir_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno> {
+    #[cfg(target_os = "macos")]
+    let opened = open_dir(dir, path, OFlags::NOFOLLOW_ANY);
+    #[cfg(not(target_os = "macos"))]
+    let opened = openat2(
+        dir,
+        path,
+        OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC),
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    );
+    opened
+}
+
 /// A backup's directory, open, from which its files are read
 ///
 /// It is opened once, following links in the path you named. Everything
@@ -77,10 +108,11 @@ fn open_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno>
 pub struct BackupDir {
     fd: OwnedFd,
     path: PathBuf,
-    /// The user ID that owns the directory, if its attributes can be read
+    /// The user ID that owns the directory, if its attributes can be read,
+    /// against which the backup's own files with other links are checked
     ///
     /// An access control list can deny reading them, even to its owner, and
-    /// the backup is still read then (#149).
+    /// the backup is still read then (#159).
     owner: Option<u32>,
 }
 
@@ -167,42 +199,17 @@ impl BackupDir {
     pub fn open_file(&self, name: &str) -> Result<Option<File>> {
         RelPath::parse(name)?;
         let path = self.path.join(name);
-        let fd = match open_without_links(self.fd.as_fd(), name) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
-                return Err(Refusal::error(format!(
-                    "{} is a symbolic link, or is reached through one, which a backup made by \
-                     Finder never holds",
-                    path.display()
-                )));
-            }
-            Err(Errno::NOTDIR) => {
-                return Err(Refusal::error(format!(
-                    "{} is not a directory",
-                    path.parent().unwrap_or(&self.path).display()
-                )));
-            }
-            Err(error) => {
-                return Err(io::Error::from(error))
-                    .with_context(|| format!("Failed to open {}", path.display()));
-            }
+        let Some((fd, stat)) = self.open_regular(self.fd.as_fd(), name, &path)? else {
+            return Ok(None);
         };
-        let stat = fstat(&fd)
-            .map_err(io::Error::from)
-            .with_context(|| format!("Failed to check {}", path.display()))?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(Refusal::error(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
-        // A hard link is a regular file, so the kernel does not refuse it.
-        // Someone else who gives you a backup could link one of your files
-        // into it, which needs no permission to read the file (#218). A file
-        // with other links is still read if the backup's owner owns it, as
-        // in a copy of a backup made with hard links, such as `cp -al` makes.
-        // Where the backup's owner cannot be read, it is refused.
+        // The backup's own files are read to list and decrypt its files, and
+        // are not copied into your output, so only a file with other links
+        // is checked: someone else who gives you a backup could link one of
+        // your files into it (#218). One is still read if the backup's owner
+        // owns it, as in a copy of a backup that its owner made with hard
+        // links. Where the backup's owner cannot be read, as when it denies
+        // reading its attributes, it is refused, and a file without other
+        // links is read as before (#159).
         if stat.st_nlink > 1 && self.owner != Some(stat.st_uid) {
             let whose = if self.owner.is_some() {
                 "that the backup's owner does not own"
@@ -215,11 +222,7 @@ impl BackupDir {
                 path.display()
             )));
         }
-        fcntl_getfl(&fd)
-            .and_then(|flags| fcntl_setfl(&fd, flags.difference(OFlags::NONBLOCK)))
-            .map_err(io::Error::from)
-            .with_context(|| format!("Failed to open {}", path.display()))?;
-        Ok(Some(File::from(fd)))
+        into_file(fd, &path).map(Some)
     }
 
     /// Opens the data that the backup holds for the file `id`, or returns
@@ -233,18 +236,141 @@ impl BackupDir {
     /// # Errors
     /// Returns an error if the data, or the directory holding it, is a
     /// symbolic link or not what Finder stores there, or if it cannot be
-    /// opened, for example because permission is denied
+    /// opened, for example because permission is denied. So is data that the
+    /// owner of the directory holding it does not own, or whose directory's
+    /// owner cannot be read.
     #[inline]
     pub fn stored_file(&self, id: &FileId) -> Result<Option<File>> {
-        self.open_file(&stored_name(id))
+        let id = id.to_string();
+        self.open_data(stored_dir(&id), &id)
     }
+
+    /// Opens the data at `name` in the backup's directory `dir`
+    fn open_data(&self, dir: &str, name: &str) -> Result<Option<File>> {
+        let relative = format!("{dir}/{name}");
+        RelPath::parse(&relative)?;
+        let path = self.path.join(&relative);
+        let dir_path = self.path.join(dir);
+        let Some(dir_fd) = opened(
+            open_dir_without_links(self.fd.as_fd(), dir),
+            &path,
+            &self.path,
+        )?
+        else {
+            return Ok(None);
+        };
+        let holder = match fstat(&dir_fd) {
+            Ok(stat) => Some(stat.st_uid),
+            Err(Errno::ACCESS) => None,
+            Err(error) => {
+                return Err(io::Error::from(error))
+                    .with_context(|| format!("Failed to check {}", dir_path.display()));
+            }
+        };
+        let Some((fd, stat)) = self.open_regular(dir_fd.as_fd(), name, &path)? else {
+            return Ok(None);
+        };
+        // The data is what is copied into your output. Someone else could
+        // link one of your files into a backup of theirs, which needs no
+        // permission to read it, and their link stays when you delete the
+        // file or replace it, as many programs do when they save one, so it
+        // may be its only link (#218). No one else can make a file or a
+        // directory that you own, so the data must be owned by whoever owns
+        // the directory that holds it, whatever its links. A copy of a backup
+        // made with hard links by the owner of its files is still read.
+        // Whoever made the backup can deny reading the attributes of that
+        // directory, so the data is refused where its owner cannot be read.
+        match holder {
+            Some(owner) if owner == stat.st_uid => into_file(fd, &path).map(Some),
+            Some(_) => Err(Refusal::error(format!(
+                "{} and the directory that holds it are owned by different users, which a \
+                 backup made by Finder never holds, but a hard link to someone else's file does",
+                path.display()
+            ))),
+            None => Err(Refusal::error(format!(
+                "The owner of {} cannot be read, so it cannot be checked that the same user owns \
+                 {}",
+                dir_path.display(),
+                path.display()
+            ))),
+        }
+    }
+
+    /// Opens the regular file at `name` below the directory `dir`, whose
+    /// path is `path`, with its attributes, or returns `None` if nothing is
+    /// there
+    fn open_regular(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &str,
+        path: &Path,
+    ) -> Result<Option<(OwnedFd, Stat)>> {
+        let Some(fd) = opened(open_without_links(dir, name), path, &self.path)? else {
+            return Ok(None);
+        };
+        let stat = fstat(&fd)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", path.display()))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(Refusal::error(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(Some((fd, stat)))
+    }
+}
+
+/// What opening the backup's file at `path`, or a directory on the way to
+/// it, gave: the descriptor, or `None` if nothing is there
+///
+/// `backup` is the backup's path, named if `path` has no directory that
+/// `ENOTDIR` could be about.
+///
+/// # Errors
+/// Returns a refusal for a symbolic link or something other than a
+/// directory on the way, and an error for anything else that failed
+fn opened(result: Result<OwnedFd, Errno>, path: &Path, backup: &Path) -> Result<Option<OwnedFd>> {
+    match result {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP) => Err(Refusal::error(format!(
+            "{} is a symbolic link, or is reached through one, which a backup made by Finder \
+             never holds",
+            path.display()
+        ))),
+        Err(Errno::NOTDIR) => Err(Refusal::error(format!(
+            "{} is not a directory",
+            path.parent().unwrap_or(backup).display()
+        ))),
+        Err(error) => Err(io::Error::from(error))
+            .with_context(|| format!("Failed to open {}", path.display())),
+    }
+}
+
+/// The regular file open as `fd`, whose path is `path`, to be read as
+/// usual
+///
+/// `O_NONBLOCK` is cleared, so that a file system that does not ignore it
+/// for regular files cannot fail a read with `EAGAIN`.
+fn into_file(fd: OwnedFd, path: &Path) -> Result<File> {
+    fcntl_getfl(&fd)
+        .and_then(|flags| fcntl_setfl(&fd, flags.difference(OFlags::NONBLOCK)))
+        .map_err(io::Error::from)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    Ok(File::from(fd))
 }
 
 /// Where a backup stores the data of the file `id`: `XX/fileID`, where `XX`
 /// is the first two characters of the file ID
 fn stored_name(id: &FileId) -> String {
     let id = id.to_string();
-    format!("{}/{id}", id.get(..2).unwrap_or_default())
+    format!("{}/{id}", stored_dir(&id))
+}
+
+/// The directory `XX` in which a backup stores the data of the file `id`
+fn stored_dir(id: &str) -> &str {
+    id.get(..2).unwrap_or_default()
 }
 
 /// How `open_backup_file` opens a file: without following a link at it, and
@@ -318,8 +444,9 @@ pub mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use rustix::process::geteuid;
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::symlink;
+    use std::process;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -495,6 +622,22 @@ pub mod tests {
         let message = without_blocking(move || error_of(find(&dir)))?;
 
         assert!(message.contains("is not a regular file"), "{message}");
+        Ok(())
+    }
+
+    /// A pipe at `XX`, which is opened by itself to read its owner, is
+    /// refused without waiting for a writer (#218)
+    #[test]
+    fn test_refuses_a_pipe_for_the_directory_of_data() -> Result<()> {
+        use std::process::Command;
+        let backup = TempDir::new()?;
+        let pipe = backup.child("da");
+        anyhow::ensure!(Command::new("mkfifo").arg(pipe.path()).status()?.success());
+
+        let dir = backup.path().to_path_buf();
+        let message = without_blocking(move || error_of(find(&dir)))?;
+
+        assert!(message.contains("is not a directory"), "{message}");
         Ok(())
     }
 
@@ -728,28 +871,87 @@ pub mod tests {
         })
     }
 
-    /// Someone else who gives you a backup could link one of your files
-    /// into it, to have it copied into your output. A file with other hard
-    /// links is refused if the backup's owner does not own it, both for
-    /// data and for the backup's own files (#218).
-    #[test]
-    fn test_refuses_a_hard_link_to_a_file_that_the_backups_owner_does_not_own() -> Result<()> {
-        let temp = TempDir::new()?;
-        let yours = temp.child("yours");
-        yours.write_str("yours")?;
-        let backup = temp.child("backup");
-        backup.child("da").create_dir_all()?;
-        fs::hard_link(yours.path(), backup.child("da").child(ID).path())?;
-        fs::hard_link(yours.path(), backup.child("Manifest.plist").path())?;
-        let someone_else = geteuid().as_raw().wrapping_add(1);
-        let dir = owned_by(backup.path(), someone_else)?;
-
-        let data = error_of(dir.stored_file(&FileId::new(ID)?));
-        let own = error_of(dir.open_file("Manifest.plist"));
-
-        for message in [data, own] {
-            assert!(message.contains("a hard link to a file"), "{message}");
+    /// The system's directory for temporary files, as a directory that root
+    /// owns, in which anyone can create a file or directory of their own,
+    /// and the directory that root owns which holds it
+    fn system_tmp() -> (&'static Path, &'static Path) {
+        if cfg!(target_os = "macos") {
+            (Path::new("/private/tmp"), Path::new("/private"))
+        } else {
+            (Path::new("/tmp"), Path::new("/"))
         }
+    }
+
+    /// A file, at a path that no other test uses, removed when dropped
+    struct Removed(PathBuf);
+
+    impl Removed {
+        /// Creates the file `name` of this test in `dir`, holding `contents`
+        fn create(dir: &Path, name: &str, contents: &str) -> Result<Self> {
+            let path = dir.join(format!("idig-test-{}-{name}", process::id()));
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(contents.as_bytes())?;
+            Ok(Self(path))
+        }
+
+        fn name(&self) -> &str {
+            self.0
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_file(&self.0) {
+                eprintln!("{}: {error}", self.0.display());
+            }
+        }
+    }
+
+    /// The data of a file is refused if the owner of the directory that
+    /// holds it does not own it, whatever its links. Someone else could link
+    /// one of your files into a backup of theirs, and that link is the last
+    /// one once you delete the file or replace it, as many programs do when
+    /// they save a file (#218). Here the data is a file of yours, without
+    /// other links, in a directory of root's.
+    #[test]
+    fn test_refuses_data_that_the_owner_of_its_directory_does_not_own() -> Result<()> {
+        assert_ne!(
+            geteuid().as_raw(),
+            0,
+            "run the tests as a user other than root"
+        );
+        let (tmp, system) = system_tmp();
+        let yours = Removed::create(tmp, "data-of-another-directory", "yours")?;
+
+        let message = error_of(BackupDir::open(system)?.open_data("tmp", yours.name()));
+
+        assert!(message.contains("owned by different users"), "{message}");
+        Ok(())
+    }
+
+    /// What decides is the owner of the directory that holds the data, not
+    /// that of the backup directory: here the backup directory is root's,
+    /// and the directory that holds the data is yours, as is the data
+    #[test]
+    fn test_reads_data_that_the_owner_of_its_directory_owns() -> Result<()> {
+        let (tmp, _) = system_tmp();
+        let yours = TempDir::new_in(tmp)?;
+        yours.child(ID).write_str("data")?;
+        let dir = yours
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+
+        let data = BackupDir::open(tmp)?.open_data(dir, ID)?;
+
+        assert_eq!(read_all(data)?, Some("data".to_owned()));
         Ok(())
     }
 
@@ -766,62 +968,128 @@ pub mod tests {
 
         let message = error_of(find(backup.path()));
 
+        assert!(message.contains("owned by different users"), "{message}");
+        Ok(())
+    }
+
+    /// Where the attributes of the directory that holds the data cannot be
+    /// read, its owner is not known, so the data is refused (#218)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_refuses_data_in_a_directory_whose_owner_cannot_be_read() -> Result<()> {
+        use crate::application::test_acl;
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup.child("da").child(ID).write_str("data")?;
+        let _denials = test_acl::Denials(temp.path());
+        test_acl::deny(backup.child("da").path(), "list,readattr")?;
+
+        let message = error_of(find(backup.path()));
+
+        assert!(message.contains("cannot be read"), "{message}");
+        Ok(())
+    }
+
+    /// A backup's own files, such as `Manifest.plist`, are only read to list
+    /// and decrypt its files, not copied into your output. One with other
+    /// hard links is refused if the owner of the backup directory does not
+    /// own it (#218).
+    #[test]
+    fn test_refuses_a_backup_file_with_links_that_the_backups_owner_does_not_own() -> Result<()> {
+        let temp = TempDir::new()?;
+        let yours = temp.child("yours");
+        yours.write_str("yours")?;
+        let backup = temp.child("backup");
+        backup.create_dir_all()?;
+        fs::hard_link(yours.path(), backup.child("Manifest.plist").path())?;
+        let someone_else = geteuid().as_raw().wrapping_add(1);
+
+        let message = error_of(owned_by(backup.path(), someone_else)?.open_file("Manifest.plist"));
+
+        assert!(message.contains("a hard link to a file"), "{message}");
+        Ok(())
+    }
+
+    /// The owner of the backup directory is read from it: here it is root's,
+    /// and the backup's file with other links is yours
+    #[test]
+    fn test_refuses_a_backup_file_with_links_in_a_directory_of_another_user() -> Result<()> {
+        assert_ne!(
+            geteuid().as_raw(),
+            0,
+            "run the tests as a user other than root"
+        );
+        let (tmp, _) = system_tmp();
+        let original = Removed::create(tmp, "original", "yours")?;
+        let link = Removed(original.0.with_extension("link"));
+        fs::hard_link(&original.0, &link.0)?;
+
+        let message = error_of(BackupDir::open(tmp)?.open_file(link.name()));
+
         assert!(message.contains("a hard link to a file"), "{message}");
         Ok(())
     }
 
     /// Where the attributes of the backup directory cannot be read, its
-    /// owner is not known: a file with other links is refused, and one
-    /// without is read as before (#149, #218)
+    /// owner is not known: a backup file with other links is refused, and
+    /// one without is read, as is data in a directory whose owner can be
+    /// read (#149, #159, #218)
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_refuses_hard_links_where_the_backups_owner_is_unknown() -> Result<()> {
+    fn test_refuses_backup_files_with_links_where_the_backups_owner_is_unknown() -> Result<()> {
         use crate::application::test_acl;
         let temp = TempDir::new()?;
         let backup = temp.child("backup");
         backup.child("da").child(ID).write_str("data")?;
+        backup.child("Info.plist").write_str("info")?;
         backup.child("Manifest.plist").write_str("list")?;
         fs::hard_link(
             backup.child("Manifest.plist").path(),
             temp.child("copy").path(),
         )?;
+        let _denials = test_acl::Denials(temp.path());
         test_acl::deny(backup.path(), "list,readattr")?;
 
-        let unlinked = find(backup.path());
-        let linked = BackupDir::open(backup.path())
-            .and_then(|dir| dir.open_file("Manifest.plist").map(|_| ()));
-        test_acl::allow_attributes(temp.path())?;
+        let data = find(backup.path());
+        let dir = BackupDir::open(backup.path())?;
+        let unlinked = read_all(dir.open_file("Info.plist")?);
+        let linked = dir.open_file("Manifest.plist").map(|_| ());
 
-        assert_eq!(unlinked?, Some("data".to_owned()));
+        assert_eq!(data?, Some("data".to_owned()));
+        assert_eq!(unlinked?, Some("info".to_owned()));
         let message = error_of(linked);
         assert!(message.contains("cannot be compared"), "{message}");
         Ok(())
     }
 
     /// A copy of a backup made with hard links, as `cp -al` and
-    /// `rsync --link-dest` make, is read, as its files are its owner's. So
-    /// is a file of someone else that has no other link, which no one could
-    /// have linked from elsewhere (#218).
+    /// `rsync --link-dest` make, is read if whoever made it owns the
+    /// backup's files. A backup's own file without other links is read
+    /// whoever owns it, as it was before #218.
     #[test]
-    fn test_reads_hard_links_to_files_of_the_backups_owner() -> Result<()> {
+    fn test_reads_a_copy_made_with_hard_links_by_the_backups_owner() -> Result<()> {
         let temp = TempDir::new()?;
         let backup = temp.child("backup");
         backup.child("da").child(ID).write_str("data")?;
+        backup.child("Manifest.plist").write_str("list")?;
         let copy = temp.child("copy");
         copy.child("da").create_dir_all()?;
-        fs::hard_link(
-            backup.child("da").child(ID).path(),
-            copy.child("da").child(ID).path(),
-        )?;
+        for name in [format!("da/{ID}"), "Manifest.plist".to_owned()] {
+            fs::hard_link(backup.child(&name).path(), copy.child(&name).path())?;
+        }
         let unlinked = temp.child("unlinked");
-        unlinked.child("da").child(ID).write_str("unlinked")?;
+        unlinked.child("Info.plist").write_str("info")?;
         let someone_else = geteuid().as_raw().wrapping_add(1);
 
-        assert_eq!(find(backup.path())?, Some("data".to_owned()));
+        let copied = BackupDir::open(copy.path())?;
         assert_eq!(find(copy.path())?, Some("data".to_owned()));
         assert_eq!(
-            read_all(owned_by(unlinked.path(), someone_else)?.stored_file(&FileId::new(ID)?)?)?,
-            Some("unlinked".to_owned())
+            read_all(copied.open_file("Manifest.plist")?)?,
+            Some("list".to_owned())
+        );
+        assert_eq!(
+            read_all(owned_by(unlinked.path(), someone_else)?.open_file("Info.plist")?)?,
+            Some("info".to_owned())
         );
         Ok(())
     }
