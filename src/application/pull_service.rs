@@ -1094,7 +1094,7 @@ mod tests {
 
     /// Two directories on the device whose names differ only in case are one
     /// on a volume such as exFAT, and each is sorted by itself, so
-    /// `._report.pdf` can come first. `report.pdf` is then the one refused,
+    /// `._REPORT.PDF` can come first. `report.pdf` is then the one refused,
     /// rather than written over it (#154).
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -1107,7 +1107,8 @@ mod tests {
                 .dir("/Top")
                 .dir("/Top/Docs")
                 .dir("/Top/docs")
-                .file("/Top/Docs/._report.pdf", "attributes")
+                // Its case differs too, which exFAT does not tell apart.
+                .file("/Top/Docs/._REPORT.PDF", "attributes")
                 .file("/Top/docs/report.pdf", "report");
             let output = volume.join("out");
             fs::create_dir(&output)?;
@@ -1137,7 +1138,7 @@ mod tests {
                     "{shown}"
                 );
                 assert_eq!(
-                    fs::read_to_string(output.join("Top/Docs/._report.pdf"))?,
+                    fs::read_to_string(output.join("Top/Docs/._REPORT.PDF"))?,
                     "attributes",
                     "{shown}"
                 );

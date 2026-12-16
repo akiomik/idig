@@ -1929,10 +1929,14 @@ mod tests {
             (exfat.mount.as_path(), false),
             (fat.mount.as_path(), false),
         ];
-        let names = ["report.pdf", "._report.pdf"];
+        // The last pair differs in case, which exFAT and FAT do not tell apart.
+        let pairs = [
+            ("._report.pdf", "report.pdf"),
+            ("._._report.pdf", "._report.pdf"),
+            ("._REPORT.PDF", "report.pdf"),
+        ];
         for (volume, stores_attributes) in volumes {
-            for (index, file) in names.into_iter().enumerate() {
-                let attributes = format!("._{file}");
+            for (index, (attributes, file)) in pairs.into_iter().enumerate() {
                 let output = volume.join(format!("out-{index}"));
                 fs::create_dir(&output)?;
 
@@ -1944,10 +1948,10 @@ mod tests {
                 .await?;
 
                 let docs = output.join("HomeDomain/Docs");
-                let shown = docs.join(&attributes);
+                let shown = docs.join(attributes);
                 let shown = shown.display();
                 assert_eq!(fs::read_to_string(docs.join(file))?, "second", "{shown}");
-                let kept = fs::read_to_string(docs.join(&attributes)).ok();
+                let kept = fs::read_to_string(docs.join(attributes)).ok();
                 let messages = error_messages(&result);
                 if stores_attributes {
                     assert_eq!(result.extracted_count, 2, "{shown}: {messages:?}");
@@ -1973,6 +1977,32 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// On APFS, which stores extended attributes with each file, `._report.pdf`
+    /// has nothing to do with `report.pdf`, so it is written even where an
+    /// earlier `report.pdf` in the output directory cannot be checked (#154)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_does_not_look_at_the_file_of_attributes_on_apfs() -> Result<()> {
+        use crate::application::test_acl;
+        let output = TempDir::new()?;
+        let earlier = output.child("HomeDomain/Docs/report.pdf");
+        earlier.write_str("earlier")?;
+        let _denials = test_acl::Denials(output.path());
+        test_acl::deny(earlier.path(), "read,readattr")?;
+
+        let result = extract_pair(
+            ("HomeDomain", "Docs/._report.pdf"),
+            ("HomeDomain", "Docs/notes.txt"),
+            output.path(),
+        )
+        .await?;
+
+        let messages = error_messages(&result);
+        assert_eq!(result.extracted_count, 2, "{messages:?}");
+        output.child("HomeDomain/Docs/._report.pdf").assert("first");
         Ok(())
     }
 

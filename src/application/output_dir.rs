@@ -148,18 +148,26 @@ impl WrittenFiles {
     /// file is written, and the one at `._X` refused. `run` names the run in
     /// the message, such as "extraction".
     ///
+    /// On a volume that stores extended attributes with each file, `X` and
+    /// `._X` are two ordinary files, so nothing is looked up there, and
+    /// nothing can fail. Where the volume's capabilities cannot be read, it
+    /// is taken to be one that keeps attributes in `._` files, as
+    /// [`AtomicFile::create`](crate::application::confined::AtomicFile::create)
+    /// does: refusing such a pair is better than failing every file.
+    ///
     /// # Errors
-    /// Returns an error if writing `name` would replace such a file, if a
-    /// file there cannot be identified, or if the volume's capabilities
-    /// cannot be read where that matters
+    /// Returns an error if writing `name` would replace such a file, or if a
+    /// file there cannot be identified
     pub fn ensure_apart_from_attributes(&self, dir: &Root, name: &Name, run: &str) -> Result<()> {
+        if dir.stores_extended_attributes().unwrap_or(false) {
+            return Ok(());
+        }
         let file = name
             .as_str()
             .strip_prefix("._")
             .and_then(|file| Name::parse(file).ok());
         if let Some(file) = file
             && let Some(earlier) = self.written_to(dir, &file)?
-            && !stores_extended_attributes(dir)?
         {
             anyhow::bail!(
                 "{} is where macOS keeps the extended attributes of {}, which holds {earlier} \
@@ -167,9 +175,6 @@ impl WrittenFiles {
                 dir.path_of(name).display(),
                 dir.path_of(&file).display()
             );
-        }
-        if stores_extended_attributes(dir)? {
-            return Ok(());
         }
         let attributes = Name::parse(&format!("._{}", name.as_str()))?;
         let identity = match dir.identity_of(&attributes) {
@@ -192,19 +197,6 @@ impl WrittenFiles {
         }
         Ok(())
     }
-}
-
-/// Whether the volume of `dir` stores extended attributes with each file
-///
-/// # Errors
-/// Returns an error if the volume's capabilities cannot be read
-fn stores_extended_attributes(dir: &Root) -> Result<bool> {
-    dir.stores_extended_attributes().with_context(|| {
-        format!(
-            "Failed to check whether the volume of {} stores extended attributes",
-            dir.path().display()
-        )
-    })
 }
 
 /// How many times `name` starts with `._`: 0 for `report.pdf`, 1 for
