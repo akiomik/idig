@@ -7,6 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security
+
+- `extract` refuses the data of a file in a backup unless whoever owns the
+  directory that holds it owns it too. Someone else with an account on the
+  Mac who gave you a backup could link one of your files into it with a
+  hard link, which needs no permission to read the file, and have `extract`
+  copy it into your output. Their link stays when you delete the file or
+  replace it, as many programs do when they save one. A copy of a backup
+  made with hard links, as `cp -al` or `rsync --link-dest` makes, is still
+  read if whoever made it owns the backup's files. Data in a directory
+  whose attributes cannot be read is refused. Every command refuses a
+  backup's own file, such as `Info.plist`, that has other links and that
+  the owner of the backup's directory does not own. Not covered yet: a
+  directory of yours in which someone else can create files, and an
+  unencrypted backup's `Manifest.db`, which SQLite opens by its path
+  ([#218](https://github.com/akiomik/idig/issues/218)).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

@@ -1158,6 +1158,36 @@ mod tests {
         Ok(())
     }
 
+    /// Nor is the data a hard link to a file that the owner of its directory
+    /// does not own, such as one that someone else linked into a backup of
+    /// theirs (#218). Here the file is root's, and the backup is yours.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_refuses_a_hard_link_to_a_file_of_another_user() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup.child("da").create_dir_all()?;
+        fs::hard_link(
+            "/private/etc/hosts",
+            backup.child("da").child(LINK_TEST_ID).path(),
+        )?;
+        let output = temp.child("out");
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        let messages = error_messages(&result);
+        assert_eq!(result.extracted_count, 0, "{messages:?}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.contains("owned by different users")),
+            "{messages:?}"
+        );
+        output.child("HomeDomain/notes.txt").assert(path::missing());
+        Ok(())
+    }
+
     /// A link that someone placed in the output directory, for example one
     /// that a backup extracted into its own directory ships, must not
     /// redirect a write outside it (#133). Nor may one in place of a domain's
