@@ -100,7 +100,8 @@ const MAX_LEVELS: usize = 1 << 16;
 /// rename moves that file too. macOS attaches attributes such as
 /// `com.apple.provenance` to files that idig writes, so writing `name`
 /// replaces a file written at `._name` before. See
-/// [`WrittenFiles::attributes_kept_at`] and [`apple_double_depth`] (#154).
+/// [`WrittenFiles::ensure_apart_from_attributes`] and [`apple_double_depth`]
+/// (#154).
 #[derive(Default)]
 pub struct WrittenFiles {
     sources: HashMap<FileIdentity, String>,
@@ -135,38 +136,75 @@ impl WrittenFiles {
         Ok(identity.and_then(|identity| self.sources.get(&identity).map(String::as_str)))
     }
 
-    /// Returns the file `name` without its leading `._`, if this run wrote
-    /// it in `dir`, where it came from, and the volume keeps its extended
-    /// attributes at `name`, as it cannot store them with the file
+    /// Checks that writing `name` in `dir` does not replace a file that this
+    /// run wrote there, through what macOS keeps of extended attributes
     ///
-    /// A file written at `name` would then be taken for those attributes,
-    /// and replaced by them whenever that file is replaced (#154). A run
-    /// writes the files whose names start with `._` after the others in the
-    /// same directory (see [`apple_double_depth`]), so that the file comes
-    /// first, and the one at `name` is refused.
+    /// On a volume that cannot store extended attributes with a file, macOS
+    /// keeps those of `X` in `._X`, and moving a file into place at `X` moves
+    /// its `._` file over `._X` (#154). So where this run wrote `X`, a file
+    /// for `._X` is refused, and where it wrote `._X`, a file for `X` is. A
+    /// run writes files whose names start with `._` after the others in the
+    /// same directory where it can (see [`apple_double_depth`]), so that the
+    /// file is written, and the one at `._X` refused. `run` names the run in
+    /// the message, such as "extraction".
     ///
     /// # Errors
-    /// Returns an error if the file cannot be identified, or if it was
-    /// written in this run and the volume's capabilities cannot be read
-    pub fn attributes_kept_at(&self, dir: &Root, name: &Name) -> Result<Option<(Name, &str)>> {
-        let Some(file) = name
+    /// Returns an error if writing `name` would replace such a file, if a
+    /// file there cannot be identified, or if the volume's capabilities
+    /// cannot be read where that matters
+    pub fn ensure_apart_from_attributes(&self, dir: &Root, name: &Name, run: &str) -> Result<()> {
+        let file = name
             .as_str()
             .strip_prefix("._")
-            .and_then(|file| Name::parse(file).ok())
-        else {
-            return Ok(None);
+            .and_then(|file| Name::parse(file).ok());
+        if let Some(file) = file
+            && let Some(earlier) = self.written_to(dir, &file)?
+            && !stores_extended_attributes(dir)?
+        {
+            anyhow::bail!(
+                "{} is where macOS keeps the extended attributes of {}, which holds {earlier} \
+                 from this {run}, as this volume cannot store them with the file",
+                dir.path_of(name).display(),
+                dir.path_of(&file).display()
+            );
+        }
+        if stores_extended_attributes(dir)? {
+            return Ok(());
+        }
+        let attributes = Name::parse(&format!("._{}", name.as_str()))?;
+        let identity = match dir.identity_of(&attributes) {
+            // No file has a name that long, so this run wrote none there.
+            Err(error) if error.kind() == io::ErrorKind::InvalidFilename => None,
+            result => result.with_context(|| {
+                format!(
+                    "Failed to check whether {} holds a file written earlier in this run",
+                    dir.path_of(&attributes).display()
+                )
+            })?,
         };
-        let Some(source) = self.written_to(dir, &file)? else {
-            return Ok(None);
-        };
-        let stores = dir.stores_extended_attributes().with_context(|| {
-            format!(
-                "Failed to check whether the volume of {} stores extended attributes",
-                dir.path().display()
-            )
-        })?;
-        Ok((!stores).then_some((file, source)))
+        if let Some(earlier) = identity.and_then(|identity| self.sources.get(&identity)) {
+            anyhow::bail!(
+                "{} would have macOS write its extended attributes over {}, which holds \
+                 {earlier} from this {run}, as this volume cannot store them with the file",
+                dir.path_of(name).display(),
+                dir.path_of(&attributes).display()
+            );
+        }
+        Ok(())
     }
+}
+
+/// Whether the volume of `dir` stores extended attributes with each file
+///
+/// # Errors
+/// Returns an error if the volume's capabilities cannot be read
+fn stores_extended_attributes(dir: &Root) -> Result<bool> {
+    dir.stores_extended_attributes().with_context(|| {
+        format!(
+            "Failed to check whether the volume of {} stores extended attributes",
+            dir.path().display()
+        )
+    })
 }
 
 /// How many times `name` starts with `._`: 0 for `report.pdf`, 1 for

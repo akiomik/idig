@@ -1221,7 +1221,8 @@ impl<'dir> AtomicFile<'dir> {
     /// On a volume that keeps extended attributes in `._name` files, macOS
     /// writes those of the temporary file at its name with `._` in front, over
     /// any file there, such as one that this run wrote (#154). So a temporary
-    /// name is also passed over if that name is taken, or is `name`.
+    /// name is also passed over if that name is `name`, or, on such a volume,
+    /// is taken. Where the volume cannot be checked, it is taken to be one.
     ///
     /// # Errors
     /// Returns an error if no temporary name is free, or the file cannot be
@@ -1235,7 +1236,8 @@ impl<'dir> AtomicFile<'dir> {
                 continue;
             }
             // Something there that cannot even be checked counts as taken.
-            if !matches!(dir.stat_of(&attributes), Ok(None)) {
+            let taken = !matches!(dir.stat_of(&attributes), Ok(None));
+            if taken && !dir.stores_extended_attributes().unwrap_or(false) {
                 continue;
             }
             let fd = match openat(&dir.fd, temp.as_str(), CREATE_FLAGS, FILE_MODE) {
@@ -2617,28 +2619,45 @@ mod tests {
         Ok(())
     }
 
-    /// A temporary name is passed over if its name with `._` in front is
-    /// taken, where macOS would write the temporary file's extended
-    /// attributes on a volume such as exFAT, or is the file's own name (#154)
+    /// On a volume such as exFAT, a temporary name is passed over if its name
+    /// with `._` in front, where macOS would write the temporary file's
+    /// extended attributes, is taken, at any attempt. On APFS it is not. Nor
+    /// is the file's own name ever taken for that (#154).
     #[test]
     fn test_atomic_file_passes_over_names_whose_attribute_file_is_taken() -> Result<()> {
+        let pid = process::id();
+        let attributes = |attempt| format!("._{}", partial_name(pid, attempt));
+        #[cfg(target_os = "macos")]
+        {
+            let volume = DiskImage::attach("ExFAT")?;
+            let dir = volume.mount.join("out");
+            fs::create_dir(&dir)?;
+            let root = Root::open_ambient(&dir)?;
+            for (name, contents) in [
+                (attributes(0), "first"),
+                (partial_name(pid, 1), "second"),
+                (attributes(2), "third"),
+            ] {
+                fs::write(dir.join(name), contents)?;
+            }
+
+            let mut file = AtomicFile::create(&root, &name("x"))?;
+            file.file().write_all(b"new")?;
+            let temp_path = file.temp_path();
+            file.commit()?;
+
+            assert_eq!(temp_path, dir.join(partial_name(pid, 3)));
+            assert_eq!(fs::read_to_string(dir.join(attributes(0)))?, "first");
+            assert_eq!(fs::read_to_string(dir.join(attributes(2)))?, "third");
+        }
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
-        let pid = process::id();
-        let taken = |attempt| {
-            temp.path()
-                .join(format!("._{}", partial_name(pid, attempt)))
-        };
-        fs::write(taken(0), "written before")?;
+        fs::write(temp.path().join(attributes(0)), "first")?;
 
-        let mut file = AtomicFile::create(&root, &name("x"))?;
-        file.file().write_all(b"new")?;
-        let temp_path = file.temp_path();
-        file.commit()?;
-        let own = AtomicFile::create(&root, &name(&format!("._{}", partial_name(pid, 1))))?;
+        let file = AtomicFile::create(&root, &name("x"))?;
+        let own = AtomicFile::create(&root, &name(&attributes(1)))?;
 
-        assert_eq!(temp_path, temp.path().join(partial_name(pid, 1)));
-        assert_eq!(fs::read_to_string(taken(0))?, "written before");
+        assert_eq!(file.temp_path(), temp.path().join(partial_name(pid, 0)));
         assert_eq!(own.temp_path(), temp.path().join(partial_name(pid, 2)));
         Ok(())
     }

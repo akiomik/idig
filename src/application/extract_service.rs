@@ -203,14 +203,7 @@ impl ExtractService {
                 dir.path_of(&name).display()
             );
         }
-        if let Some((attributes_of, earlier)) = written.attributes_kept_at(&dir, &name)? {
-            anyhow::bail!(
-                "{} is where macOS keeps the extended attributes of {}, which holds {earlier} \
-                 from this extraction, as this volume cannot store them with the file",
-                dir.path_of(&name).display(),
-                dir.path_of(&attributes_of).display()
-            );
-        }
+        written.ensure_apart_from_attributes(&dir, &name, "extraction")?;
         let mut output = AtomicFile::create(&dir, &name)?;
         match source.write_file(file, data, output.file()) {
             Ok(()) => output.commit()?,
@@ -1982,11 +1975,11 @@ mod tests {
         Ok(())
     }
 
-    /// A file named `._` and the name of a temporary file is kept: macOS
-    /// keeps the extended attributes of that temporary file there, on a
-    /// volume such as exFAT, so a later file is written through another
-    /// temporary file. A `._` file whose file is not in the backup is written
-    /// on such a volume too (#154).
+    /// A file whose name is that of a temporary file with `._` in front is
+    /// kept: on a volume such as exFAT, macOS keeps the extended attributes of
+    /// that temporary file there, so a later file is written through another
+    /// temporary file. A file named `._notes.txt`, whose `notes.txt` is not in
+    /// the backup, is written on such a volume too (#154).
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_extract_keeps_files_named_like_attributes_of_temporary_files() -> Result<()> {

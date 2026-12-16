@@ -14,12 +14,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the file `name`, and moves that file along with it. `extract` and
   `device pull` wrote `report.pdf` over a `._report.pdf` written just
   before, as macOS attaches attributes to the files that idig writes, and
-  counted both. They now write each file before the files named after it
-  with `._` in front, and refuse those in the same directory as a file that
-  they wrote, on such a volume. Elsewhere both are written, as before. Of a
-  file and a directory whose names a volume does not tell apart, the other
-  one can now be the one reported, as the order changes. A temporary file
-  no longer takes a name whose `._` name is a file
+  counted both. On such a volume, they now refuse the second of a file and
+  its `._` file in one directory. They write each file before its `._` file
+  where the order lets them, so that the file is the one written.
+  Elsewhere both are written, as before. Of a file and a directory whose
+  names a volume does not tell apart, the other one can now be the one
+  reported, as the order changes. On such a volume, a temporary file no
+  longer takes a name whose `._` name is a file
   ([#154](https://github.com/akiomik/idig/issues/154)).
 
 ### Security

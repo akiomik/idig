@@ -109,14 +109,7 @@ impl PullService {
                 dir.path_of(&name).display()
             );
         }
-        if let Some((attributes_of, earlier)) = written.attributes_kept_at(&dir, &name)? {
-            anyhow::bail!(
-                "{} is where macOS keeps the extended attributes of {}, which holds {earlier} \
-                 from this pull, as this volume cannot store them with the file",
-                dir.path_of(&name).display(),
-                dir.path_of(&attributes_of).display()
-            );
-        }
+        written.ensure_apart_from_attributes(&dir, &name, "pull")?;
 
         let mut output = AtomicFile::create(&dir, &name)?;
         match file_system.copy_file(path, output.file()).await {
@@ -815,18 +808,40 @@ mod tests {
 
     #[tokio::test]
     async fn test_pull_file_with_longest_name() -> Result<()> {
+        let output = TempDir::new()?;
+        pull_longest_name(output.path()).await
+    }
+
+    /// On exFAT, which keeps extended attributes in `._name` files, the name
+    /// with `._` in front is too long for any file to have, so no file of
+    /// this run is there (#154)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_file_with_longest_name_on_exfat() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let volume = DiskImage::attach("ExFAT")?;
+        let output = volume.mount.join("out");
+        fs::create_dir(&output)?;
+        pull_longest_name(&output).await
+    }
+
+    /// Pulls a file whose name is as long as a volume allows into `output`
+    async fn pull_longest_name(output: &Path) -> Result<()> {
         let name = format!("{}.txt", "a".repeat(251));
         let mut file_system = MockFileSystem::new()
             .dir("/Media")
             .file(&format!("/Media/{name}"), "long");
-        let output = TempDir::new()?;
 
         let result = PullService::new()
-            .pull(&mut file_system, "/Media", Output::Existing(output.path()))
+            .pull(&mut file_system, "/Media", Output::Existing(output))
             .await?;
 
-        assert_eq!(result.pulled_count, 1);
-        output.child(format!("Media/{name}")).assert("long");
+        let failed: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+        assert_eq!(result.pulled_count, 1, "{failed:?}");
+        assert_eq!(
+            fs::read_to_string(output.join("Media").join(&name))?,
+            "long"
+        );
         Ok(())
     }
 
@@ -1074,6 +1089,58 @@ mod tests {
         let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(failed, vec!["/DCIM/100APPLE/IMG_0001.HEIC"]);
         assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Two directories on the device whose names differ only in case are one
+    /// on a volume such as exFAT, and each is sorted by itself, so
+    /// `._report.pdf` can come first. `report.pdf` is then the one refused,
+    /// rather than written over it (#154).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_pull_refuses_a_file_whose_attributes_it_wrote_first() -> Result<()> {
+        use crate::application::test_disk_image::DiskImage;
+        let apfs = TempDir::new()?;
+        let exfat = DiskImage::attach("ExFAT")?;
+        for (volume, stores_attributes) in [(apfs.path(), true), (exfat.mount.as_path(), false)] {
+            let mut file_system = MockFileSystem::new()
+                .dir("/Top")
+                .dir("/Top/Docs")
+                .dir("/Top/docs")
+                .file("/Top/Docs/._report.pdf", "attributes")
+                .file("/Top/docs/report.pdf", "report");
+            let output = volume.join("out");
+            fs::create_dir(&output)?;
+            let distinct = fs::create_dir(output.join("probe"))
+                .and_then(|()| fs::create_dir(output.join("PROBE")))
+                .is_ok();
+
+            let result = PullService::new()
+                .pull(&mut file_system, "/Top", Output::Existing(&output))
+                .await?;
+
+            let shown = output.display();
+            let failed: Vec<&str> = result.errors.iter().map(|e| e.path.as_str()).collect();
+            if distinct || stores_attributes {
+                assert_eq!(result.pulled_count, 2, "{shown}: {failed:?}");
+                assert!(failed.is_empty(), "{shown}: {failed:?}");
+            } else {
+                assert_eq!(result.pulled_count, 1, "{shown}");
+                assert_eq!(failed, vec!["/Top/docs/report.pdf"], "{shown}");
+                assert!(
+                    result
+                        .errors
+                        .iter()
+                        .all(|e| e.error.contains("extended attributes")),
+                    "{shown}"
+                );
+                assert_eq!(
+                    fs::read_to_string(output.join("Top/Docs/._report.pdf"))?,
+                    "attributes",
+                    "{shown}"
+                );
+            }
+        }
         Ok(())
     }
 
