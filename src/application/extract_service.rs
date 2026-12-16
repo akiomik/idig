@@ -322,6 +322,7 @@ mod tests {
     use crate::domain::queries::FileQuery;
     use crate::domain::repositories::FileRepository;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
+    use crate::test_file_size;
     use anyhow::Result;
     use assert_fs::TempDir;
     use assert_fs::fixture::ChildPath;
@@ -1176,6 +1177,36 @@ mod tests {
         Ok(())
     }
 
+    /// Nor is the data a hard link to a file that the owner of its directory
+    /// does not own, such as one that someone else linked into a backup of
+    /// theirs (#218). Here the file is root's, and the backup is yours.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_extract_refuses_a_hard_link_to_a_file_of_another_user() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup.child("da").create_dir_all()?;
+        fs::hard_link(
+            "/private/etc/hosts",
+            backup.child("da").child(LINK_TEST_ID).path(),
+        )?;
+        let output = temp.child("out");
+
+        let result = extract_to(backup.path(), "notes.txt", output.path()).await?;
+
+        let messages = error_messages(&result);
+        assert_eq!(result.extracted_count, 0, "{messages:?}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.contains("owned by different users")),
+            "{messages:?}"
+        );
+        output.child("HomeDomain/notes.txt").assert(path::missing());
+        Ok(())
+    }
+
     /// A link that someone placed in the output directory, for example one
     /// that a backup extracted into its own directory ships, must not
     /// redirect a write outside it (#133). Nor may one in place of a domain's
@@ -1308,11 +1339,15 @@ mod tests {
 
     /// A file that fails to extract keeps an earlier copy and leaves no
     /// temporary file behind
+    ///
+    /// Here the data cannot be opened, so it fails before the new file is
+    /// created. `test_extract_write_failure_leaves_nothing_behind` fails
+    /// after.
     #[tokio::test]
     async fn test_extract_failure_keeps_earlier_copy_and_leaves_nothing_behind() -> Result<()> {
         let temp = TempDir::new()?;
         let backup = temp.child("backup");
-        // The data exists, but as a directory, so copying it fails.
+        // The data exists, but as a directory, so opening it fails.
         backup.child("da").child(LINK_TEST_ID).create_dir_all()?;
         let output = temp.child("out");
         let domain = output.child("HomeDomain");
@@ -1322,6 +1357,46 @@ mod tests {
 
         assert_eq!(result.extracted_count, 0);
         assert_eq!(error_messages(&result).len(), 1);
+        domain.child("notes.txt").assert("earlier copy");
+        let names: Vec<_> = fs::read_dir(domain.path())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(names, vec!["notes.txt"]);
+        Ok(())
+    }
+
+    /// A file whose writing fails partway, here because it grows past the
+    /// size that files may have, keeps an earlier copy or leaves nothing at
+    /// its name, and leaves no temporary file behind (#192)
+    #[tokio::test]
+    async fn test_extract_write_failure_leaves_nothing_behind() -> Result<()> {
+        if !test_file_size::in_child(
+            module_path!(),
+            "test_extract_write_failure_leaves_nothing_behind",
+        )? {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let backup = temp.child("backup");
+        backup
+            .child("da")
+            .child(LINK_TEST_ID)
+            .write_binary(&[b'x'; 8192])?;
+        let output = temp.child("out");
+        let domain = output.child("HomeDomain");
+        domain.child("notes.txt").write_str("earlier copy")?;
+
+        let limit = test_file_size::limit(4096)?;
+        let replacing = extract_to(backup.path(), "notes.txt", output.path()).await?;
+        let new = extract_to(backup.path(), "new.txt", output.path()).await?;
+        drop(limit);
+
+        for result in [&replacing, &new] {
+            assert_eq!(result.extracted_count, 0);
+            let messages = error_messages(result);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].contains("File too large"), "{messages:?}");
+        }
         domain.child("notes.txt").assert("earlier copy");
         let names: Vec<_> = fs::read_dir(domain.path())?
             .map(|entry| entry.map(|entry| entry.file_name()))

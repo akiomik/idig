@@ -1643,6 +1643,7 @@ mod tests {
     use crate::application::output_dir::partial_path;
     use crate::domain::value_objects::MetadataId;
     use crate::infrastructure::plist::entities::BackupInfo;
+    use crate::test_file_size;
     use chrono::{DateTime, Utc};
     use pretty_assertions::assert_eq;
     use std::fs::{
@@ -2418,6 +2419,47 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(read_to_string(dir.join("earlier"))?, "earlier");
         assert_eq!(read_dir(&dir)?.count(), 2);
+        Ok(())
+    }
+
+    /// A copy whose writing fails partway, here because it grows past the
+    /// size that files may have, keeps the file it would have replaced or
+    /// leaves nothing at its name, and leaves no temporary file behind (#192)
+    #[tokio::test]
+    async fn test_delegate_copy_write_failure_leaves_nothing_behind() -> anyhow::Result<()> {
+        if !test_file_size::in_child(
+            module_path!(),
+            "test_delegate_copy_write_failure_leaves_nothing_behind",
+        )? {
+            return Ok(());
+        }
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("00008140-001234567890801E");
+        create_dir_all(&dir)?;
+        write(dir.join("source"), [b'x'; 8192])?;
+        write(dir.join("earlier"), "earlier")?;
+        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
+
+        let limit = test_file_size::limit(4096)?;
+        let replacing = delegate
+            .copy(&dir.join("source"), &dir.join("earlier"))
+            .await;
+        let new = delegate.copy(&dir.join("source"), &dir.join("new")).await;
+        drop(limit);
+
+        // Each copy fails at the write, not before it creates the new file.
+        for result in [&replacing, &new] {
+            assert!(
+                matches!(result, Err(IdeviceError::InternalError(message)) if message.contains("File too large")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(read_to_string(dir.join("earlier"))?, "earlier");
+        let mut names = read_dir(&dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        names.sort();
+        assert_eq!(names, ["earlier", "source"]);
         Ok(())
     }
 
@@ -3878,6 +3920,50 @@ mod tests {
             assert_eq!(metadata(&info_path)?.permissions().mode() & 0o777, mode);
             let info: BackupInfo = plist::from_file(&info_path)?;
             assert_eq!(info.device_name, "My iPhone");
+        }
+        Ok(())
+    }
+
+    /// Info.plist whose writing fails partway, here because it grows past
+    /// the size that files may have, keeps the earlier one or leaves none,
+    /// and leaves no temporary file behind (#192)
+    #[test]
+    fn test_finalize_write_failure_leaves_nothing_behind() -> anyhow::Result<()> {
+        if !test_file_size::in_child(
+            module_path!(),
+            "test_finalize_write_failure_leaves_nothing_behind",
+        )? {
+            return Ok(());
+        }
+        for earlier in [Some("earlier"), None] {
+            let (_temp, device_dir, finder) = finalize_fixture()?;
+            write_status(&device_dir, "finished")?;
+            if let Some(earlier) = earlier {
+                write(device_dir.join("Info.plist"), earlier)?;
+            }
+
+            let limit = test_file_size::limit(16)?;
+            let result = finalize_backup(
+                &Root::open_ambient(&device_dir)?,
+                &test_device(),
+                SystemTime::UNIX_EPOCH,
+                Some(&finder),
+            );
+            drop(limit);
+
+            let error = format!("{:#}", result.err().context("finalizing succeeded")?);
+            assert!(error.contains("Failed to write"), "{error}");
+            assert!(error.contains("File too large"), "{error}");
+            let mut names = read_dir(&device_dir)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            names.sort();
+            if let Some(earlier) = earlier {
+                assert_eq!(names, ["Info.plist", "Status.plist"]);
+                assert_eq!(read_to_string(device_dir.join("Info.plist"))?, earlier);
+            } else {
+                assert_eq!(names, ["Status.plist"]);
+            }
         }
         Ok(())
     }

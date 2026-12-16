@@ -16,6 +16,8 @@ pub mod application;
 pub mod cli;
 pub mod domain;
 pub mod infrastructure;
+#[cfg(test)]
+mod test_file_size;
 
 // Re-exports for convenience
 pub use application::{
