@@ -1913,9 +1913,10 @@ mod tests {
     /// as exFAT or FAT, macOS keeps them in `._name` beside it, and moving a
     /// file into place moves that file too. Writing `report.pdf` replaced an
     /// extracted `._report.pdf`, and both were counted as extracted (#154).
-    /// Here `._report.pdf` comes first, as it does in the order of paths:
-    /// `report.pdf` is written, and `._report.pdf` refused. The same holds
-    /// for `._report.pdf` and `._._report.pdf`. On APFS, all are written.
+    /// Here the backup lists `._report.pdf` first, as the order of paths
+    /// does: `report.pdf` is written first all the same, and `._report.pdf`
+    /// refused. The same holds for `._report.pdf` and `._._report.pdf`. On
+    /// APFS, all are written.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_extract_does_not_write_where_macos_keeps_extended_attributes() -> Result<()> {

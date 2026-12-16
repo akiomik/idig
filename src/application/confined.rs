@@ -1220,9 +1220,9 @@ impl<'dir> AtomicFile<'dir> {
     ///
     /// On a volume that keeps extended attributes in `._name` files, macOS
     /// writes those of the temporary file at its name with `._` in front, over
-    /// any file there, such as one that this run wrote (#154). So a temporary
-    /// name is also passed over if that name is `name`, or, on such a volume,
-    /// is taken. Where the volume cannot be checked, it is taken to be one.
+    /// any file there, such as one that this run wrote (#154). So on such a
+    /// volume, a temporary name is also passed over if that name is taken, or
+    /// is `name`. Where the volume cannot be checked, it is taken to be one.
     ///
     /// # Errors
     /// Returns an error if no temporary name is free, or the file cannot be
@@ -1231,13 +1231,15 @@ impl<'dir> AtomicFile<'dir> {
         let pid = process::id();
         for attempt in 0..TEMP_NAME_ATTEMPTS {
             let temp = Name(partial_name(pid, attempt));
-            let attributes = Name(format!("._{}", temp.0));
-            if temp == *name || attributes == *name {
+            if temp == *name {
                 continue;
             }
             // Something there that cannot even be checked counts as taken.
-            let taken = !matches!(dir.stat_of(&attributes), Ok(None));
-            if taken && !dir.stores_extended_attributes().unwrap_or(false) {
+            // Such volumes may not tell apart names that differ in case.
+            let attributes = Name(format!("._{}", temp.0));
+            let in_the_way = attributes.0.eq_ignore_ascii_case(&name.0)
+                || !matches!(dir.stat_of(&attributes), Ok(None));
+            if in_the_way && !dir.stores_extended_attributes().unwrap_or(false) {
                 continue;
             }
             let fd = match openat(&dir.fd, temp.as_str(), CREATE_FLAGS, FILE_MODE) {
@@ -2621,8 +2623,8 @@ mod tests {
 
     /// On a volume such as exFAT, a temporary name is passed over if its name
     /// with `._` in front, where macOS would write the temporary file's
-    /// extended attributes, is taken, at any attempt. On APFS it is not. Nor
-    /// is the file's own name ever taken for that (#154).
+    /// extended attributes, is taken, at any attempt, or is the name of the
+    /// file. On APFS neither is passed over (#154).
     #[test]
     fn test_atomic_file_passes_over_names_whose_attribute_file_is_taken() -> Result<()> {
         let pid = process::id();
@@ -2646,9 +2648,13 @@ mod tests {
             let temp_path = file.temp_path();
             file.commit()?;
 
+            // exFAT does not tell apart names that differ only in case.
+            let own = AtomicFile::create(&root, &name(&attributes(3).to_uppercase()))?;
+
             assert_eq!(temp_path, dir.join(partial_name(pid, 3)));
             assert_eq!(fs::read_to_string(dir.join(attributes(0)))?, "first");
             assert_eq!(fs::read_to_string(dir.join(attributes(2)))?, "third");
+            assert_eq!(own.temp_path(), dir.join(partial_name(pid, 4)));
         }
         let temp = TempDir::new()?;
         let root = Root::open_ambient(temp.path())?;
@@ -2658,7 +2664,7 @@ mod tests {
         let own = AtomicFile::create(&root, &name(&attributes(1)))?;
 
         assert_eq!(file.temp_path(), temp.path().join(partial_name(pid, 0)));
-        assert_eq!(own.temp_path(), temp.path().join(partial_name(pid, 2)));
+        assert_eq!(own.temp_path(), temp.path().join(partial_name(pid, 1)));
         Ok(())
     }
 

@@ -1114,6 +1114,8 @@ mod tests {
             let distinct = fs::create_dir(output.join("probe"))
                 .and_then(|()| fs::create_dir(output.join("PROBE")))
                 .is_ok();
+            // exFAT does not tell apart names that differ only in case.
+            assert!(stores_attributes || !distinct, "{}", output.display());
 
             let result = PullService::new()
                 .pull(&mut file_system, "/Top", Output::Existing(&output))
