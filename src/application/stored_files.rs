@@ -24,7 +24,9 @@
 //! A [`BackupDir`] is the backup's directory, opened once. Its files are
 //! opened through it, and the kernel refuses a link anywhere below it in the
 //! same call that opens the file, so no check comes before the open that
-//! could be outdated by then (#198).
+//! could be outdated by then (#198). The data of a file is opened through
+//! its directory `XX`, opened the same way, and both owners are read through
+//! those descriptors, so neither can be changed for another in between.
 
 use anyhow::{Context as _, Result, bail};
 #[cfg(target_os = "macos")]
@@ -228,10 +230,11 @@ impl BackupDir {
     /// Opens the data that the backup holds for the file `id`, or returns
     /// `None` if it holds none
     ///
-    /// Opening `XX/fileID` needs only search permission on `XX`, so a
-    /// directory that denies reading its attributes, for example through an
-    /// inherited access control list, is read, while a link there is
-    /// refused by the kernel (#149).
+    /// `XX` is opened for reading, which a directory that denies reading its
+    /// attributes, for example through an inherited access control list,
+    /// still allows, and its owner is read through it (#149). One that also
+    /// denies listing it is opened only to search it, which gives no owner,
+    /// so its data is refused (#218). A link there is refused by the kernel.
     ///
     /// # Errors
     /// Returns an error if the data, or the directory holding it, is a
