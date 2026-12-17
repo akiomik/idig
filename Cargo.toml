@@ -9,6 +9,10 @@ authors = ["Akiomi Kamakura <akiomik@gmail.com>"]
 keywords = ["iphone", "backup"]
 categories = ["command-line-utilities"]
 readme = "README.md"
+# idig is distributed as binaries on its release page, not through
+# crates.io. Its library exists for the binary and its tests, and is not an
+# API with a semver contract.
+publish = false
 
 [dependencies]
 aes = { version = "0.8", features = ["zeroize"] }
