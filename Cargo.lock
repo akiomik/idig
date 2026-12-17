@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "idig"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes",
  "aes-kw",

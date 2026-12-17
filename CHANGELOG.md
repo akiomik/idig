@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-17
+
 ### Fixed
 
 - On a volume that cannot store extended attributes with a file, such as
@@ -534,7 +536,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/akiomik/idig/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/akiomik/idig/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/akiomik/idig/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/akiomik/idig/compare/v0.4.0...v0.4.1
