@@ -5,8 +5,7 @@
 //! wrapped (RFC 3394) with a key derived from the backup password, and they in
 //! turn wrap the keys of Manifest.db and of each file.
 
-use aes::cipher::generic_array::GenericArray;
-use aes_kw::KekAes256;
+use aes_kw::{KeyInit as _, KwAes256};
 use anyhow::{Context as _, Result, bail};
 use ring::pbkdf2;
 use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox, SecretString};
@@ -227,9 +226,9 @@ fn unwrap(key_encryption_key: &Key, wrapped: &[u8]) -> Result<Key> {
             wrapped.len()
         );
     }
-    let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key.expose_secret()));
+    let kek = KwAes256::new(key_encryption_key.expose_secret().into());
     let mut key = new_key();
-    kek.unwrap(wrapped, key.expose_secret_mut())
+    kek.unwrap_key(wrapped, key.expose_secret_mut())
         .map_err(|_| anyhow::anyhow!("The key failed its integrity check"))?;
     Ok(key)
 }
@@ -307,9 +306,9 @@ pub(super) mod tests {
     /// Wraps `key` with `key_encryption_key` (RFC 3394), with the crate that
     /// `unwrap` uses; `test_unwrap_fixed_key` checks that crate (#195)
     pub fn wrap(key_encryption_key: &[u8; KEY_LEN], key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
-        let kek = KekAes256::new(GenericArray::from_slice(key_encryption_key));
+        let kek = KwAes256::new(key_encryption_key.into());
         let mut wrapped = vec![0; WRAPPED_KEY_LEN];
-        kek.wrap(key, &mut wrapped)
+        kek.wrap_key(key, &mut wrapped)
             .map_err(|_| anyhow::anyhow!("Failed to wrap a key"))?;
         Ok(wrapped)
     }
@@ -568,6 +567,7 @@ pub(super) mod tests {
         fn clears_on_drop<T: ZeroizeOnDrop>() {}
         clears_on_drop::<Aes256>();
         clears_on_drop::<Decryptor<Aes256>>();
+        clears_on_drop::<KwAes256>();
     }
 
     #[test]

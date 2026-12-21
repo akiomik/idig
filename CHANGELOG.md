@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- On Macs with Apple silicon, an encrypted backup is decrypted with the
+  processor's AES instructions, rather than in software. This comes with
+  updating the RustCrypto crates `aes` to 0.9, `aes-kw` to 0.3 and `cbc` to
+  0.2; what is decrypted does not change
+  ([#250](https://github.com/akiomik/idig/pull/250)).
+
 ## [0.5.1] - 2026-12-17
 
 ### Fixed
