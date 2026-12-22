@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Changed
 
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
@@ -83,10 +85,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   count, where the volume shows them. This bounds memory only in part: idig
   holds several times what it counts, and a file that macOS, a volume or a
   disk image compresses, or one on a network share, counts at its full
-  length, so it can still take far more memory than it costs to send. SQLite itself may
-  hold at most 256 MiB, and keeps the tables it makes to answer a query in
-  that memory rather than in temporary files, which a crafted file could make
-  as large as it liked. The files are no longer sorted by SQLite
+  length, so it can still take far more memory than it costs to send. SQLite
+  itself may hold at most 256 MiB, and keeps the tables it makes to answer a
+  query in that memory rather than in temporary files, which a crafted file
+  could make as large as it liked. The files are no longer sorted by SQLite
   ([#169](https://github.com/akiomik/idig/issues/169),
   [#251](https://github.com/akiomik/idig/pull/251)).
 - A panic while reading `Manifest.db` ends idig. Before, it could end the
@@ -623,7 +625,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/akiomik/idig/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/akiomik/idig/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/akiomik/idig/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/akiomik/idig/compare/v0.4.1...v0.4.2
