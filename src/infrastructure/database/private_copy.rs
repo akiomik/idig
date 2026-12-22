@@ -262,20 +262,23 @@ impl CopyDir {
 /// How many bytes the copy may take on disk, at most, for a database that
 /// holds `database` bytes of data beside a log that holds `log`
 ///
-/// The log counts twice: once copied, and once more as `SQLite` writes its
-/// pages into the copy of the database, which rolling a journal back or a
-/// checkpoint of a write-ahead log does, into holes that the copy left.
-/// `SQLite` also makes a `-shm` file for a write-ahead log, of 32 KiB for
-/// every 4096 frames, and each frame takes at least 536 bytes: less than a
-/// 64th of the log, and 32 KiB more for its first part.
+/// A journal counts twice: once copied, and once more as `SQLite` rolls it
+/// back, writing its pages into the copy of the database, into holes that
+/// the copy left. Rolling back can also grow the copy past that, as
+/// `check_room` in `connection.rs` says. A write-ahead log counts once:
+/// `SQLite` reads it where it is, and nothing checkpoints it into the copy,
+/// as the copy is opened with `query_only` and with no checkpoint on close
+/// (#261). `SQLite` makes a `-shm` file for it, of 32 KiB for every 4096
+/// frames, and each frame takes at least 536 bytes: less than a 64th of the
+/// log, and 32 KiB more for its first part.
 pub(super) const fn needed(database: u64, log: u64, wal: bool) -> u64 {
-    let shm = if wal {
-        (log >> 6).saturating_add(64 << 10)
+    let (copies, shm) = if wal {
+        (1, (log >> 6).saturating_add(64 << 10))
     } else {
-        0
+        (2, 0)
     };
     database
-        .saturating_add(log.saturating_mul(2))
+        .saturating_add(log.saturating_mul(copies))
         .saturating_add(shm)
 }
 
@@ -588,10 +591,10 @@ mod tests {
     }
 
     #[test]
-    fn test_needed_counts_the_log_twice_and_the_shm_of_a_wal() {
+    fn test_needed_counts_a_journal_twice_and_the_shm_of_a_wal() {
         assert_eq!(needed(1000, 0, false), 1000);
         assert_eq!(needed(1000, 100, false), 1200);
-        assert_eq!(needed(1000, 6400, true), 1000 + 12_800 + 100 + 65_536);
+        assert_eq!(needed(1000, 6400, true), 1000 + 6400 + 100 + 65_536);
         assert_eq!(needed(u64::MAX, u64::MAX, true), u64::MAX);
     }
 

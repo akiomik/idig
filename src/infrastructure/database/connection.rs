@@ -760,13 +760,16 @@ impl Source {
 /// Fails unless the volume of `copy` has room for copies of `database` and
 /// the `log` beside it
 ///
-/// Other programs can take the room meanwhile, so this only refuses early:
-/// running out of room while copying fails too. The copy takes only what
-/// the sources hold, but a crafted source can hold as much as the room
-/// allows, without holes, as a compressed disk image can show it. It then
+/// This only refuses early, and bounds nothing. Other programs can take the
+/// room meanwhile, and running out of room while copying fails too. The
+/// copy takes what the sources hold, but a crafted source can hold as much
+/// as the room allows, without holes, as a compressed disk image can show
+/// it. Rolling back a journal can also grow the copy past what is counted
+/// here, which takes room on a volume that keeps no holes. The copy then
 /// takes that room until idig ends, and time spent waiting for the disk,
-/// which the time limit does not count. No limit on the size of a source
-/// would keep large real backups readable, so this is left as it is.
+/// which the time limit does not count. A bound would have to cover what
+/// `SQLite` writes too, and no limit on the size of a source would keep
+/// large real backups readable, so this is left as it is (#261).
 fn check_room(
     copy: &PrivateCopy,
     database: &Source,
@@ -1041,11 +1044,14 @@ fn open_in_place(file: &fs::File) -> anyhow::Result<Connection> {
 /// [`PrivateCopy`] made, to read it
 ///
 /// It is opened to be written, so that `SQLite` can apply a log beside it:
-/// roll back a journal that holds an unfinished change, or read and
-/// checkpoint a write-ahead log. Opened only to be read, it refuses the
-/// journal. It is never created, and no link is followed to it. No
-/// statement writes it: `query_only` refuses them, but not what `SQLite`
-/// itself writes as it applies the log.
+/// roll back a journal that holds an unfinished change, or read a
+/// write-ahead log. Opened only to be read, it refuses the journal. It is
+/// never created, and no link is followed to it. No statement writes it:
+/// `query_only` refuses them, but not what `SQLite` itself writes as it
+/// applies the log. Closing it checkpoints nothing: a write-ahead log is
+/// read where it is, and its checkpoint would write it into the copy once
+/// more, which takes room, outside the time limit, for a copy that is then
+/// removed (#261). Rolling back a journal still writes the copy, as it must.
 ///
 /// The path is canonical, and so has no link in it, and is absolute, and so
 /// is never a URI.
@@ -1057,6 +1063,7 @@ fn open_copy(path: &Path) -> anyhow::Result<Connection> {
     )]
     let connection = Connection::open_with_flags(path, flags)?;
     connection.pragma_update(None, "query_only", true)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Ok(connection)
 }
 
@@ -2049,6 +2056,43 @@ mod tests {
 
             assert_eq!(read_from_a_copy(dir.path()).await?, "in the log", "{shm}");
         }
+        Ok(())
+    }
+
+    /// Closing the connection to a copy read with its write-ahead log writes
+    /// nothing into the copy's database: no checkpoint, which would take room
+    /// for the log once more, outside the time limit (#261)
+    #[tokio::test]
+    async fn test_open_backup_checkpoints_no_copy_on_close() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write_committed_log(dir.path(), false)?;
+        let kept = Arc::new(Mutex::new(None));
+        let keeping = Arc::clone(&kept);
+        let hooks = Hooks {
+            at: Arc::new(move |moment| {
+                if let Moment::Copied(copy) = moment {
+                    let file = fs::File::open(copy.join("Manifest.db"));
+                    assert!(file.is_ok(), "{file:?}");
+                    *keeping.lock().unwrap_or_else(PoisonError::into_inner) = file.ok();
+                }
+            }),
+            ..Hooks::none()
+        };
+
+        let connection = open_backup_hooked(dir.path(), hooks, &mut 0).await?;
+        let name = read_marker(connection).await?;
+
+        let mut copied = Vec::new();
+        kept.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("no copy was made")?
+            .read_to_end(&mut copied)?;
+        assert_eq!(name, "in the log");
+        assert!(
+            copied == fs::read(dir.path().join("Manifest.db"))?,
+            "the copy was checkpointed"
+        );
         Ok(())
     }
 
