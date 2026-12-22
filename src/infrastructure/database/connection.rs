@@ -684,10 +684,12 @@ fn open_by_path(file_name: &Path) -> anyhow::Result<Connection> {
 /// file through `/dev/fd`, which on macOS duplicates the descriptor, so it
 /// reads the file that `file` opened, whatever is at its path now.
 ///
-/// Linux, where only the tests run, has `/dev/fd/N` link to the file's
-/// path, which `SQLite` follows and opens again. Another program could
-/// put a different file there in between, which the check after each
-/// read would not see. idig supports only macOS, so this is left as it is.
+/// On Linux, `/dev/fd/N` links to the file's path, which `SQLite` follows
+/// and opens again. Another program could put a different file there in
+/// between, which the check after each read would not see: the race of
+/// opening it by its path, as idig did before. idig supports only macOS,
+/// and has no release for Linux, where CI runs the tests, so this is left
+/// as it is.
 ///
 /// The name is a URI, which needs no escaping, as it holds only digits of
 /// its own.
