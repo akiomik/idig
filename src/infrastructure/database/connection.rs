@@ -682,22 +682,25 @@ fn open_by_path(file_name: &Path) -> anyhow::Result<Connection> {
 /// `immutable=1` makes `SQLite` read the file without locking it, and
 /// without looking for or making any file beside it (#234). It reads the
 /// file through `/dev/fd`, which on macOS duplicates the descriptor, so it
-/// reads the file that `file` opened, whatever is at its path now. Linux,
-/// where only the tests run, opens the file again at the path that its
-/// descriptor leads to.
+/// reads the file that `file` opened, whatever is at its path now.
+///
+/// Linux, where only the tests run, has `/dev/fd/N` link to the file's
+/// path, which `SQLite` follows and opens again. Another program could
+/// put a different file there in between, which the check after each
+/// read would not see. idig supports only macOS, so this is left as it is.
 ///
 /// The name is a URI, which needs no escaping, as it holds only digits of
 /// its own.
 fn open_in_place(file: &fs::File) -> anyhow::Result<Connection> {
     let uri = format!("file:/dev/fd/{}?immutable=1", file.as_raw_fd());
+    // The bundled SQLite reads every name that starts with `file:` as a
+    // URI, so the flag only says what the name is.
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_URI);
     #[expect(
         clippy::disallowed_methods,
         reason = "SQLite opens the descriptor that `BackupDir::open_file` opened, and nothing at a path"
     )]
-    let connection = Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
+    let connection = Connection::open_with_flags(&uri, flags)?;
     Ok(connection)
 }
 
@@ -1366,6 +1369,7 @@ mod tests {
 
         let connection = open_backup(dir.path()).await?;
 
+        assert!(connection.in_place.is_some());
         assert_eq!(connection.stored_bytes(), fs::metadata(&db)?.len());
         assert_eq!(read_marker(connection).await?, "found");
         assert_eq!(state(dir.path())?, before);
@@ -1385,6 +1389,7 @@ mod tests {
 
         let connection = open_backup(dir.path()).await?;
 
+        assert!(connection.in_place.is_some());
         assert_eq!(connection.stored_bytes(), fs::metadata(&db)?.len());
         assert_eq!(read_marker(connection).await?, "found");
         assert_eq!(state(dir.path())?, before);
@@ -1406,6 +1411,7 @@ mod tests {
 
         let connection = open_backup(dir.path()).await?;
 
+        assert!(connection.in_place.is_some());
         assert_eq!(read_marker(connection).await?, "found");
         assert_eq!(state(dir.path())?, before);
         Ok(())
