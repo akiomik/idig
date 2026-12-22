@@ -1,4 +1,9 @@
+use super::private_copy::{
+    CopyDir, CopyError, DATABASE_LOCKS, PrivateCopy, SHM_LOCKS, copy, has_room, locked_for_writing,
+    names_a_super_journal, needed,
+};
 use crate::application::stored_files::{BackupDir, open_backup_file};
+use crate::infrastructure::private_files::DIRECTORY_DATABASE;
 use anyhow::Context as _;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -7,6 +12,7 @@ use rustix::fs::{SeekFrom, seek};
 use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::fs;
 use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
@@ -66,7 +72,7 @@ const INSTRUCTIONS_PER_CHECK: i32 = 1000;
 const WAIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Why reading Manifest.db was stopped
-const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor time \
+pub(super) const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more processor time \
                         than a backup needs. A crafted backup can make it run until it is \
                         stopped.";
 
@@ -113,11 +119,13 @@ const HEAP_LIMIT: i64 = 256 << 20;
 /// rather than run code of its own, following `SQLite`'s advice
 ///
 /// - Defensive mode refuses statements that can corrupt the file, such as
-///   writes to the schema. idig opens it read-only anyway.
+///   writes to the schema. idig makes no write anyway: it opens a backup's
+///   database read-only, or a private copy of it, where `query_only`
+///   refuses every statement that writes.
 /// - Views are refused: a backup's `Files` is a table, and a view in its
 ///   place made a query that never ends (#148, #153), or one that ended
 ///   early (#194). Triggers are refused too. They run only on writes, which
-///   a read-only connection never makes.
+///   idig never makes.
 /// - The schema is not trusted, so that functions and virtual tables that
 ///   `SQLite` does not mark as harmless cannot be used from it.
 /// - A name in double quotes in idig's own statements must name a column.
@@ -159,7 +167,7 @@ async fn until_deadline<T>(deadline: Duration, read: impl Future<Output = T>) ->
 }
 
 /// The processor time that idig has used, on all its threads
-fn processor_time() -> Duration {
+pub(super) fn processor_time() -> Duration {
     let time = clock_gettime(ClockId::ProcessCPUTime);
     // Neither is negative: the clock counts up from when idig started.
     Duration::from_secs(u64::try_from(time.tv_sec).unwrap_or_default()).saturating_add(
@@ -231,6 +239,12 @@ pub struct DatabaseConnection {
     /// The backup's database, if `SQLite` reads it in place, which every
     /// read then checks for changes
     in_place: Option<InPlace>,
+    /// The private copy that `SQLite` reads, if it reads one, kept to be
+    /// removed after the connection is closed: fields are dropped in order.
+    /// A worker thread that the time limit left behind may still hold the
+    /// connection, and make a file in the copy's directory after it is
+    /// removed, which then stays.
+    _copy: Option<PrivateCopy>,
 }
 
 impl DatabaseConnection {
@@ -238,107 +252,192 @@ impl DatabaseConnection {
     ///
     /// With neither a `-wal` nor a `-journal` beside it, as Finder leaves a
     /// backup, `SQLite` reads the file that `backup` opened, in place, and
-    /// ignores everything beside it (#198, #234). Otherwise, `SQLite` still
-    /// opens it by its path, as [`DatabaseConnection::open`] does, until the
-    /// rest of step 4 of #198.
+    /// ignores everything beside it (#198, #234). With one of them, `SQLite`
+    /// reads a copy of the database and that file, in a directory of its own
+    /// in the temporary directory, so that it can apply the change that the
+    /// file holds without writing the backup. `copying` runs before the copy
+    /// is made, as `main` then sets up what removes it if idig is stopped.
+    /// With both, the backup is refused, as is a journal that names another
+    /// file, which `SQLite` would look for and delete.
     ///
     /// Nothing may write the backup while idig reads it. `SQLite` reads it
     /// without locking it, so it cannot tell, and a database that is being
-    /// written may give rows that do not match or an error. Each read checks
-    /// afterwards that the database's size and times have not changed, and
-    /// that neither a `-wal` nor a `-journal` has appeared, and fails if
-    /// they have. That is only a check after the fact: a change that keeps
-    /// all of these the same is not seen. The backup itself is never
-    /// written.
+    /// written may give rows that do not match or an error. idig refuses a
+    /// backup that it sees change:
+    /// - read in place, each read checks afterwards that the database's size
+    ///   and times have not changed, and that neither a `-wal` nor a
+    ///   `-journal` has appeared;
+    /// - read from a copy, it checks before copying that no other program
+    ///   holds a lock that `SQLite` takes to write, and after copying that
+    ///   neither file's size and times have changed.
+    ///
+    /// These are only checks: a change that keeps all of these the same is
+    /// not seen, nor a writer that starts after the check. The backup itself
+    /// is never written.
     ///
     /// Reading it gives up once idig has spent `READ_TIME_LIMIT` of processor
-    /// time since it was opened.
+    /// time since it was opened, copying included.
     ///
     /// # Errors
     ///
     /// Returns an error if the backup has no `Manifest.db`, Finder would not
-    /// store what is there or beside it, or it cannot be opened
+    /// store what is there or beside it, it cannot be opened, or `copying`
+    /// fails
     ///
     /// # Panics
     ///
     /// Panics if opening the database panics
     #[inline]
-    pub async fn open_backup(backup: &BackupDir) -> anyhow::Result<Self> {
-        Self::open_backup_within(backup, READ_TIME_LIMIT).await
+    pub async fn open_backup(
+        backup: &BackupDir,
+        copying: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        Self::open_backup_with(backup, READ_TIME_LIMIT, copying, Hooks::none()).await
     }
 
     /// Opens the `Manifest.db` of `backup`, which reading gives up on once
     /// idig has spent `limit` of processor time since it was opened
+    #[cfg(test)]
     pub(crate) async fn open_backup_within(
         backup: &BackupDir,
         limit: Duration,
     ) -> anyhow::Result<Self> {
-        Self::open_backup_with(backup, limit, || ()).await
+        Self::open_backup_with(backup, limit, || Ok(()), Hooks::none()).await
     }
 
-    /// Opens the `Manifest.db` of `backup` as [`Self::open_backup_within`]
-    /// does, running `opening` once the database is open, before `SQLite`
-    /// reads it, as a test can then change it
+    /// Opens the `Manifest.db` of `backup` as [`Self::open_backup`] does,
+    /// with `hooks` in place of what tests change
     async fn open_backup_with(
         backup: &BackupDir,
         limit: Duration,
-        opening: impl FnOnce() + Send + 'static,
+        copying: impl FnOnce() -> anyhow::Result<()>,
+        hooks: Hooks,
     ) -> anyhow::Result<Self> {
         let deadline = processor_time().saturating_add(limit);
         let file_name = backup.path().join(DATABASE);
         // Finder stores only regular files here, and `open_file` refuses
-        // anything else, a link included. The files beside the database are
-        // opened only for that.
+        // anything else, a link included.
         let Some(database) = backup.open_file(DATABASE)? else {
             anyhow::bail!(
                 "Manifest.db not found in backup directory: {}",
                 backup.path().display()
             );
         };
-        let opened = Stamp::of(&database, &file_name)?;
-        let mut logs = false;
+        let source = Source::of(database, file_name.clone())?;
+        let mut beside = Vec::new();
         for suffix in FILES_BESIDE {
-            let beside = backup.open_file(&format!("{DATABASE}{suffix}"))?;
-            logs |= beside.is_some() && LOGS.contains(&suffix);
+            let name = format!("{DATABASE}{suffix}");
+            beside.push(backup.open_file(&name)?.map(|file| (suffix, file)));
         }
-        if logs {
-            // SQLite applies its own rules to the log or journal, which it
-            // finds only by the database's path.
-            return Self::open_within(&file_name, limit).await;
-        }
-        if opened.size == 0 {
+        let [journal, wal, shm] = <[_; 3]>::try_from(beside)
+            .map_err(|_| anyhow::anyhow!("one file for each name beside the database"))?;
+        // An empty file holds no backup's file list, and SQLite would delete
+        // a write-ahead log beside it.
+        if source.opened.size == 0 {
             anyhow::bail!("{} is empty", file_name.display());
         }
-        let stored_bytes = data_size(&database, &file_name)?;
-        let in_place = InPlace {
-            backup: backup.try_clone()?,
-            database,
-            opened,
+        let log = match (journal, wal) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "{} has both a -wal and a -journal beside it, which neither Finder nor a \
+                 device leaves.",
+                file_name.display()
+            ),
+            (Some((suffix, file)), None) | (None, Some((suffix, file))) => {
+                let mut path = file_name.clone().into_os_string();
+                path.push(suffix);
+                Some((suffix, Source::of(file, PathBuf::from(path))?))
+            }
+            (None, None) => None,
         };
-        let held = in_place
-            .database
-            .try_clone()
-            .with_context(|| format!("Failed to open {}", file_name.display()))?;
-        let shown = file_name.clone();
+        let mut stored_bytes = source.data_size()?;
+        if let Some((_, log)) = &log {
+            stored_bytes = stored_bytes.saturating_add(log.data_size()?);
+        }
+        if log.is_none()
+            && let Some(connection) =
+                Self::open_in_place(backup, &source, deadline, stored_bytes, &hooks).await?
+        {
+            return Ok(connection);
+        }
+        let locked = locked_for_writing(&source.file, DATABASE_LOCKS)
+            .with_context(|| format!("Failed to check {}", file_name.display()))?;
+        let shm_locked = shm
+            .map(|(_, shm)| locked_for_writing(&shm, SHM_LOCKS))
+            .transpose()
+            .with_context(|| format!("Failed to check {}-shm", file_name.display()))?;
+        if locked || shm_locked == Some(true) {
+            return Err(written(&file_name));
+        }
+        copying()?;
+        let copy = PrivateCopy::create()?;
+        check_room(&copy, &source, log.as_ref(), &*hooks.available)?;
+        let dir = copy.dir().try_clone()?;
+        let at = Arc::clone(&hooks.at);
         let connection = on_worker(deadline, move || {
-            opening();
-            let connection = open_in_place(&held)?;
-            // SQLite has opened a descriptor of its own.
-            drop(held);
-            harden(connection, &shown, deadline)
+            copy_and_open(&dir, &source, log.as_ref(), deadline, &*at)
         })
-        .await;
-        // A change while the schema was read can make SQLite fail, and is
-        // what to report then.
-        in_place.check(&file_name)?;
-        let connection = connection.map_err(|failure| explain(&file_name, failure))?;
+        .await
+        .map_err(|failure| explain(&file_name, failure))?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             deadline,
             file_name,
             stored_bytes,
-            in_place: Some(in_place),
+            in_place: None,
+            _copy: Some(copy),
         })
+    }
+
+    /// Opens the database of `source`, from `backup`, in place, or gives
+    /// `None` if `SQLite` cannot open it through `/dev/fd`
+    ///
+    /// Opening it there relies on how macOS opens `/dev/fd/N`, which idig
+    /// is tested with only on the latest macOS. If an older one refuses it,
+    /// the database is read from a copy instead, which needs no such name:
+    /// slower, and with room for the copy, but read.
+    async fn open_in_place(
+        backup: &BackupDir,
+        source: &Source,
+        deadline: Duration,
+        stored_bytes: u64,
+        hooks: &Hooks,
+    ) -> anyhow::Result<Option<Self>> {
+        let file_name = source.path.clone();
+        let in_place = InPlace {
+            backup: backup.try_clone()?,
+            database: source.try_clone_file()?,
+            opened: source.opened,
+        };
+        let held = source.try_clone_file()?;
+        let shown = file_name.clone();
+        let at = Arc::clone(&hooks.at);
+        let open = hooks.in_place;
+        let connection = on_worker(deadline, move || {
+            at(Moment::Opening);
+            let connection = match open(&held) {
+                Ok(connection) => connection,
+                Err(error) if is_code(&error, ErrorCode::CannotOpen) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            // SQLite has opened a descriptor of its own.
+            drop(held);
+            harden(connection, &shown, deadline).map(Some)
+        })
+        .await;
+        // A change while the schema was read can make SQLite fail, and is
+        // what to report then.
+        in_place.check(&file_name)?;
+        let Some(connection) = connection.map_err(|failure| explain(&file_name, failure))? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            deadline,
+            file_name,
+            stored_bytes,
+            in_place: Some(in_place),
+            _copy: None,
+        }))
     }
 
     /// Opens the `SQLite` database at `path`, such as the decrypted copy of
@@ -415,6 +514,7 @@ impl DatabaseConnection {
             file_name,
             stored_bytes,
             in_place: None,
+            _copy: None,
         })
     }
 
@@ -448,6 +548,7 @@ impl DatabaseConnection {
             file_name: PathBuf::from(":memory:"),
             stored_bytes: u64::MAX,
             in_place: None,
+            _copy: None,
         }
     }
 
@@ -530,14 +631,215 @@ impl InPlace {
                 Ok(None)
             )
         });
-        anyhow::ensure!(
-            unchanged && alone,
-            "{} is being written by another program. idig reads a backup only while nothing \
-             writes it; read it again once that has finished.",
-            file_name.display()
-        );
-        Ok(())
+        if unchanged && alone {
+            Ok(())
+        } else {
+            Err(written(file_name))
+        }
     }
+}
+
+/// The error for the backup's database at `file_name`, which another
+/// program writes or wrote while idig read it
+fn written(file_name: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is being written by another program. idig reads a backup only while nothing \
+         writes it; read it again once that has finished.",
+        file_name.display()
+    )
+}
+
+/// Whether `error` is one from `SQLite` with `code`
+fn is_code(error: &anyhow::Error, code: ErrorCode) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(code)
+}
+
+/// When a test can change a backup, or see its copy, while
+/// [`DatabaseConnection::open_backup_with`] opens it
+#[derive(Debug, Clone, Copy)]
+enum Moment<'a> {
+    /// Before `SQLite` opens the database in place
+    Opening,
+    /// Once the database and its log are copied into the directory at this
+    /// path, before the sources are checked for changes
+    Copied(
+        #[cfg_attr(not(test), expect(dead_code, reason = "only tests look at the copy"))] &'a Path,
+    ),
+}
+
+/// Says how many bytes the copy in a directory may take
+type Available = dyn Fn(&CopyDir) -> anyhow::Result<u64> + Send + Sync;
+
+/// What tests change in how [`DatabaseConnection::open_backup_with`] opens
+/// a backup
+#[derive(Clone)]
+struct Hooks {
+    /// Runs on the worker thread at each [`Moment`]
+    at: Arc<dyn Fn(Moment<'_>) + Send + Sync>,
+    /// Opens the database in place, as [`open_in_place`] does
+    in_place: fn(&fs::File) -> anyhow::Result<Connection>,
+    /// How many bytes the copy may take, as [`CopyDir::available`] says
+    available: Arc<Available>,
+}
+
+impl Hooks {
+    /// What idig itself does
+    fn none() -> Self {
+        Self {
+            at: Arc::new(|_| ()),
+            in_place: open_in_place,
+            available: Arc::new(CopyDir::available),
+        }
+    }
+}
+
+/// A file of the backup that `SQLite` reads, or a copy of, as it was opened
+#[derive(Debug)]
+struct Source {
+    file: fs::File,
+    /// Where it was opened, to name it in messages
+    path: PathBuf,
+    /// What it was like when it was opened
+    opened: Stamp,
+}
+
+impl Source {
+    fn of(file: fs::File, path: PathBuf) -> anyhow::Result<Self> {
+        let opened = Stamp::of(&file, &path)?;
+        Ok(Self { file, path, opened })
+    }
+
+    fn try_clone_file(&self) -> anyhow::Result<fs::File> {
+        self.file
+            .try_clone()
+            .with_context(|| format!("Failed to open {}", self.path.display()))
+    }
+
+    /// How many bytes of it hold data, as [`data_size`] counts them, which
+    /// is also how many [`copy`] writes
+    fn data_size(&self) -> anyhow::Result<u64> {
+        data_size(&self.file, &self.path)
+    }
+
+    /// Whether it is still as it was opened
+    fn unchanged(&self) -> anyhow::Result<bool> {
+        Ok(Stamp::of(&self.file, &self.path)? == self.opened)
+    }
+
+    /// Copies the length it had when it was opened into a new file `name`
+    /// in `dir`, and returns the copy
+    fn copy_into(&self, dir: &CopyDir, name: &str, deadline: Duration) -> anyhow::Result<fs::File> {
+        let to = dir.create_file(name)?;
+        let metadata = self
+            .file
+            .metadata()
+            .with_context(|| format!("Failed to check {}", self.path.display()))?;
+        match copy(
+            &self.file,
+            &to,
+            self.opened.size,
+            compressed(&metadata),
+            deadline,
+        ) {
+            Ok(()) => Ok(to),
+            Err(CopyError::TooLong) => Err(anyhow::anyhow!(TOO_LONG)),
+            // Cut short since it was opened
+            Err(CopyError::Ended) => Err(written(&self.path)),
+            Err(CopyError::Io(error)) => Err(anyhow::Error::from(error).context(format!(
+                "Failed to copy {} to {}",
+                self.path.display(),
+                dir.path().display()
+            ))),
+        }
+    }
+}
+
+/// Fails unless the volume of `copy` has room for copies of `database` and
+/// the `log` beside it
+///
+/// Other programs can take the room meanwhile, so this only refuses early:
+/// running out of room while copying fails too. The copy takes only what
+/// the sources hold, but a crafted source can hold as much as the room
+/// allows, without holes, as a compressed disk image can show it. It then
+/// takes that room until idig ends, and time spent waiting for the disk,
+/// which the time limit does not count. No limit on the size of a source
+/// would keep large real backups readable, so this is left as it is.
+fn check_room(
+    copy: &PrivateCopy,
+    database: &Source,
+    log: Option<&(&str, Source)>,
+    available: &Available,
+) -> anyhow::Result<()> {
+    let log_data = log.map(|(_, log)| log.data_size()).transpose()?;
+    let wal = log.is_some_and(|(suffix, _)| *suffix == "-wal");
+    let needed = needed(database.data_size()?, log_data.unwrap_or_default(), wal);
+    let available = available(copy.dir())?;
+    if has_room(available, needed) {
+        return Ok(());
+    }
+    let what = match log {
+        Some((suffix, _)) => format!("{} and the {suffix} beside it", database.path.display()),
+        None => database.path.display().to_string(),
+    };
+    let temporary = copy
+        .dir()
+        .path()
+        .parent()
+        .unwrap_or_else(|| copy.dir().path());
+    anyhow::bail!(
+        "There is not enough free space in {} for a copy of {what}, which idig reads: it \
+         needs about {} MiB, and {} MiB are free.",
+        temporary.display(),
+        needed.div_ceil(1 << 20),
+        available >> 20
+    )
+}
+
+/// Copies `database`, and the `log` beside it, into `dir`, checks the
+/// copies, and opens the copy of the database with the hardening
+///
+/// Runs on the worker thread, under `deadline`.
+fn copy_and_open(
+    dir: &CopyDir,
+    database: &Source,
+    log: Option<&(&str, Source)>,
+    deadline: Duration,
+    at: &(dyn Fn(Moment<'_>) + Send + Sync),
+) -> anyhow::Result<Connection> {
+    let copied = database.copy_into(dir, DIRECTORY_DATABASE, deadline)?;
+    let copied_log = log
+        .map(|(suffix, log)| {
+            let name = format!("{DIRECTORY_DATABASE}{suffix}");
+            log.copy_into(dir, &name, deadline)
+                .map(|file| (*suffix, file))
+        })
+        .transpose()?;
+    at(Moment::Copied(dir.path()));
+    let mut unchanged = database.unchanged()?;
+    if let Some((_, log)) = log {
+        unchanged &= log.unchanged()?;
+    }
+    if !unchanged {
+        return Err(written(&database.path));
+    }
+    // SQLite finds the name of a super-journal from the end of the journal,
+    // and checks nothing before it, so neither is this (#234, rule 4).
+    if let Some(("-journal", journal)) = &copied_log
+        && names_a_super_journal(journal)
+            .with_context(|| format!("Failed to check {}", dir.path().display()))?
+    {
+        anyhow::bail!(
+            "{}-journal names another file as part of a transaction across databases, which \
+             a backup never holds.",
+            database.path.display()
+        );
+    }
+    drop((copied, copied_log));
+    let connection = open_copy(&dir.database())?;
+    harden(connection, &database.path, deadline)
 }
 
 /// What a file's status says of its contents: its size, and when it was
@@ -613,46 +915,68 @@ fn compressed(metadata: &fs::Metadata) -> bool {
 }
 
 /// Adds up the parts of a file of `length` bytes that hold data, as `seek`,
-/// with `SEEK_DATA` and `SEEK_HOLE`, finds them
+/// with `SEEK_DATA` and `SEEK_HOLE`, finds them, as [`each_data_run`] does
+///
+/// Where nothing shows where the holes are, the whole length counts.
+fn count_data(length: u64, seek: impl FnMut(SeekFrom) -> Result<u64, Errno>) -> u64 {
+    let mut data = 0_u64;
+    let complete = each_data_run(length, seek, |start, end| {
+        data = data.saturating_add(end.saturating_sub(start));
+        Ok::<(), Infallible>(())
+    });
+    if matches!(complete, Ok(true)) {
+        data
+    } else {
+        length
+    }
+}
+
+/// Calls `visit` with the start and end of each part of a file of `length`
+/// bytes that holds data, as `seek`, with `SEEK_DATA` and `SEEK_HOLE`, finds
+/// them, and returns whether those were all of its data
 ///
 /// It asks where the next hole is first, and looks for data only from
 /// within a hole, as gnulib's `lseek` does: from within data, `SEEK_DATA`
 /// gives the start of the next data on macOS 14, which would leave data out.
 /// Where no hole follows but the end of the file, `SEEK_HOLE` can fail with
 /// ENXIO on macOS, so the rest is data. Any other failure, or answers that
-/// contradict each other, such as data that starts at the end, give the
-/// whole length, as nothing then shows where the holes are. Each step moves
-/// forward, so it ends.
-fn count_data(length: u64, mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>) -> u64 {
-    let mut data = 0_u64;
+/// contradict each other, such as data that starts at the end, return
+/// `false`, as nothing then shows where the holes are: none of the parts
+/// given can be trusted, and the whole file is to be taken as data. Each
+/// step moves forward, so it ends.
+///
+/// # Errors
+/// Returns the first error from `visit`
+pub(super) fn each_data_run<E>(
+    length: u64,
+    mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>,
+    mut visit: impl FnMut(u64, u64) -> Result<(), E>,
+) -> Result<bool, E> {
     let mut offset = 0_u64;
     while offset < length {
         let hole = match seek(SeekFrom::Hole(offset)) {
             Ok(hole) => hole,
-            // No hole follows but the end of the file.
-            Err(Errno::NXIO) => return data.saturating_add(length.saturating_sub(offset)),
-            Err(_) => return length,
+            Err(Errno::NXIO) => {
+                visit(offset, length)?;
+                return Ok(true);
+            }
+            Err(_) => return Ok(false),
         };
-        // Each case is spelled out, so that none can be left to one that
-        // never moves forward.
         match hole.cmp(&offset) {
-            // Data from `offset` up to the hole
             Ordering::Greater => {
                 let end = hole.min(length);
-                data = data.saturating_add(end.saturating_sub(offset));
+                visit(offset, end)?;
                 offset = end;
             }
-            // `offset` is within a hole.
             Ordering::Equal => match seek(SeekFrom::Data(offset)) {
                 Ok(start) if start > offset && start < length => offset = start,
-                // No data after `offset`
                 Err(Errno::NXIO) => break,
-                _ => return length,
+                _ => return Ok(false),
             },
-            Ordering::Less => return length,
+            Ordering::Less => return Ok(false),
         }
     }
-    data
+    Ok(true)
 }
 
 /// Returns the size of `file`, which was opened at `path`
@@ -710,6 +1034,29 @@ fn open_in_place(file: &fs::File) -> anyhow::Result<Connection> {
         reason = "SQLite opens the descriptor that `BackupDir::open_file` opened, and nothing at a path"
     )]
     let connection = Connection::open_with_flags(&uri, flags)?;
+    Ok(connection)
+}
+
+/// Opens the private copy of a backup's database at `path`, which
+/// [`PrivateCopy`] made, to read it
+///
+/// It is opened to be written, so that `SQLite` can apply a log beside it:
+/// roll back a journal that holds an unfinished change, or read and
+/// checkpoint a write-ahead log. Opened only to be read, it refuses the
+/// journal. It is never created, and no link is followed to it. No
+/// statement writes it: `query_only` refuses them, but not what `SQLite`
+/// itself writes as it applies the log.
+///
+/// The path is canonical, and so has no link in it, and is absolute, and so
+/// is never a URI.
+fn open_copy(path: &Path) -> anyhow::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "idig's own copy, in a directory that only its user can enter, which it has just made"
+    )]
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.pragma_update(None, "query_only", true)?;
     Ok(connection)
 }
 
@@ -820,11 +1167,14 @@ fn explain(file_name: &Path, failure: Failure) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::application::stored_files::tests::without_blocking;
+    use crate::infrastructure::database::private_copy;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
+    use std::any::Any;
+    use std::env;
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-    use std::process::Command;
+    use std::process::{Child, ChildStdout, Command};
     use tokio::time::timeout;
 
     /// Creates or changes the database at `path` with `sql`, on a connection
@@ -901,7 +1251,7 @@ mod tests {
 
     /// Opens the backup in `dir` as `main` does
     async fn open_backup(dir: &Path) -> anyhow::Result<DatabaseConnection> {
-        DatabaseConnection::open_backup(&BackupDir::open(dir)?).await
+        DatabaseConnection::open_backup(&BackupDir::open(dir)?, || Ok(())).await
     }
 
     #[tokio::test]
@@ -1029,7 +1379,9 @@ mod tests {
 
     /// A journal beside the database holds a change that was never finished,
     /// for example by an interrupted backup. `SQLite` would roll it back into
-    /// the database when reading it, so it is reported and left as it is.
+    /// the database when reading it, so a database opened by its path, as the
+    /// decrypted copy of an encrypted backup's is, is reported and left as it
+    /// is. A backup's is rolled back in a copy.
     #[tokio::test]
     async fn test_open_reports_an_unfinished_change_without_rolling_it_back() -> anyhow::Result<()>
     {
@@ -1037,16 +1389,11 @@ mod tests {
         write_interrupted_change(backup.path())?;
         let before = state(backup.path())?;
 
-        for opening in OPENINGS {
-            let error = open_error(opening, &backup.path().join("Manifest.db")).await;
+        let error = open_error(Opening::Path, &backup.path().join("Manifest.db")).await;
 
-            assert!(
-                error.contains("Manifest.db-journal"),
-                "{opening:?}: {error}"
-            );
-            assert!(error.contains("unfinished change"), "{opening:?}: {error}");
-            assert_eq!(state(backup.path())?, before, "{opening:?}");
-        }
+        assert!(error.contains("Manifest.db-journal"), "{error}");
+        assert!(error.contains("unfinished change"), "{error}");
+        assert_eq!(state(backup.path())?, before);
         Ok(())
     }
 
@@ -1060,22 +1407,27 @@ mod tests {
     /// `super_journal` lists the journal, as `SQLite` 3.54 and later require
     /// before they delete it. They also require its name to end in
     /// `SUPER_JOURNAL_SUFFIX`.
-    fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
+    fn write_journal_naming(
+        dir: &Path,
+        super_journal: &Path,
+        marker: [u8; 4],
+    ) -> anyhow::Result<()> {
         use std::ffi::c_char;
         const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
         write(
             &dir.join("Manifest.db"),
             "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
         )?;
-        // The journal ends with the name, its length, its checksum and the
-        // magic number. SQLite sums the name as C `char`s, which are signed
-        // on some platforms.
+        // The journal ends with a marker, the name, its length, its checksum
+        // and the magic number. SQLite sums the name as C `char`s, which are
+        // signed on some platforms.
         let name = super_journal.as_os_str().as_encoded_bytes();
         let checksum = name.iter().fold(0_u32, |sum, &byte| {
             sum.wrapping_add(i32::from(c_char::from_ne_bytes([byte])).cast_unsigned())
         });
         let mut journal = JOURNAL_MAGIC.to_vec();
-        journal.resize(512, 0);
+        journal.resize(508, 0);
+        journal.extend_from_slice(&marker);
         journal.extend_from_slice(name);
         journal.extend_from_slice(&u32::try_from(name.len())?.to_be_bytes());
         journal.extend_from_slice(&checksum.to_be_bytes());
@@ -1105,7 +1457,7 @@ mod tests {
         let control = dir.child(format!("control{SUPER_JOURNAL_SUFFIX}"));
         let control_backup = dir.child("control");
         control_backup.create_dir_all()?;
-        write_journal_naming(control_backup.path(), control.path())?;
+        write_journal_naming(control_backup.path(), control.path(), SUPER_JOURNAL_MARKER)?;
         control.assert(path::exists());
         write(
             &control_backup.path().join("Manifest.db"),
@@ -1115,18 +1467,15 @@ mod tests {
         let target = dir.child(format!("notes{SUPER_JOURNAL_SUFFIX}"));
         let backup = dir.child("backup");
         backup.create_dir_all()?;
-        write_journal_naming(backup.path(), target.path())?;
+        write_journal_naming(backup.path(), target.path(), SUPER_JOURNAL_MARKER)?;
         let before = fs::read(target.path())?;
 
-        for opening in OPENINGS {
-            let error = open_error(opening, &backup.path().join("Manifest.db")).await;
+        // A backup's is refused before SQLite opens it, as another test
+        // checks.
+        let error = open_error(Opening::Path, &backup.path().join("Manifest.db")).await;
 
-            assert!(
-                error.contains("may hold an unfinished change"),
-                "{opening:?}: {error}"
-            );
-            assert_eq!(fs::read(target.path())?, before, "{opening:?}");
-        }
+        assert!(error.contains("may hold an unfinished change"), "{error}");
+        assert_eq!(fs::read(target.path())?, before);
         Ok(())
     }
 
@@ -1184,7 +1533,8 @@ mod tests {
 
     /// A backup folder may be a link, for example to an external drive.
     /// `SQLite` looks for the journal beside the file that links lead to, so
-    /// that is the journal the error names.
+    /// that is the journal the error names, when the database is opened by
+    /// its path. A backup's is rolled back in a copy.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_open_names_the_journal_in_a_linked_backup_folder() -> anyhow::Result<()> {
@@ -1196,14 +1546,9 @@ mod tests {
         symlink(target.path(), &backup)?;
 
         let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
-        for opening in OPENINGS {
-            let error = open_error(opening, &backup.join("Manifest.db")).await;
+        let error = open_error(Opening::Path, &backup.join("Manifest.db")).await;
 
-            assert!(
-                error.contains(&journal.display().to_string()),
-                "{opening:?}: {error}"
-            );
-        }
+        assert!(error.contains(&journal.display().to_string()), "{error}");
         Ok(())
     }
 
@@ -1446,7 +1791,7 @@ mod tests {
             "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('replaced');",
         )?;
 
-        let connection = DatabaseConnection::open_backup(&backup).await?;
+        let connection = DatabaseConnection::open_backup(&backup, || Ok(())).await?;
 
         assert_eq!(read_marker(connection).await?, "opened");
         Ok(())
@@ -1538,8 +1883,9 @@ mod tests {
             let backup = BackupDir::open(dir.path())?;
 
             let changed = db.clone();
-            let opened =
-                DatabaseConnection::open_backup_with(&backup, READ_TIME_LIMIT, move || {
+            let hooks = Hooks {
+                at: Arc::new(move |moment| {
+                    assert!(matches!(moment, Moment::Opening), "{moment:?}");
                     // Cut within the first page, SQLite cannot read the schema.
                     let changing = if cut {
                         fs::OpenOptions::new()
@@ -1551,12 +1897,686 @@ mod tests {
                         write(&changed, "UPDATE marker SET name = 'changed'")
                     };
                     assert!(changing.is_ok(), "{cut}: {changing:?}");
-                })
-                .await;
+                }),
+                ..Hooks::none()
+            };
+            let opened =
+                DatabaseConnection::open_backup_with(&backup, READ_TIME_LIMIT, || Ok(()), hooks)
+                    .await;
 
             let error = opened.err().map_or_default(|error| format!("{error:#}"));
             assert_eq!(error, being_written(&db), "cut: {cut}");
         }
+        Ok(())
+    }
+
+    /// Where [`Hooks::at`] saw the private copy, if it saw one
+    type SeenCopy = Arc<Mutex<Option<PathBuf>>>;
+
+    /// Hooks that keep where the copy was made
+    fn seeing_the_copy() -> (Hooks, SeenCopy) {
+        let seen = SeenCopy::default();
+        let kept = Arc::clone(&seen);
+        let hooks = Hooks {
+            at: Arc::new(move |moment| {
+                if let Moment::Copied(dir) = moment {
+                    *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir.to_path_buf());
+                }
+            }),
+            ..Hooks::none()
+        };
+        (hooks, seen)
+    }
+
+    /// Where the copy was made, which must have been
+    fn seen(copy: &SeenCopy) -> anyhow::Result<PathBuf> {
+        copy.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .context("no copy was made")
+    }
+
+    /// Opens the backup in `dir` with `hooks`, counting how often `copying`
+    /// runs in `copies`
+    async fn open_backup_hooked(
+        dir: &Path,
+        hooks: Hooks,
+        copies: &mut u32,
+    ) -> anyhow::Result<DatabaseConnection> {
+        DatabaseConnection::open_backup_with(
+            &BackupDir::open(dir)?,
+            READ_TIME_LIMIT,
+            || {
+                *copies = copies.saturating_add(1);
+                Ok(())
+            },
+            hooks,
+        )
+        .await
+    }
+
+    /// Reads the backup in `dir` from a copy, and checks that the backup is
+    /// left as it was, and the copy removed once the connection is closed:
+    /// what every row of #234's state matrix asserts
+    async fn read_from_a_copy(dir: &Path) -> anyhow::Result<String> {
+        let before = state(dir)?;
+        let (hooks, copy) = seeing_the_copy();
+        let mut copies = 0;
+
+        let connection = open_backup_hooked(dir, hooks, &mut copies).await?;
+
+        let copy = seen(&copy)?;
+        assert!(copy.join("Manifest.db").exists(), "{}", copy.display());
+        assert_eq!(copies, 1);
+        assert!(connection.in_place.is_none());
+        let name = read_marker(connection).await?;
+        assert!(!copy.exists(), "{} is left behind", copy.display());
+        assert_eq!(state(dir)?, before);
+        Ok(name)
+    }
+
+    /// Refuses to open the backup in `dir`, and checks that the backup is
+    /// left as it was, and any copy removed, returning the error and whether
+    /// a copy was made
+    async fn refused(dir: &Path, hooks: Hooks) -> anyhow::Result<(String, bool)> {
+        let before = state(dir)?;
+        let seen = SeenCopy::default();
+        let kept = Arc::clone(&seen);
+        let at = Arc::clone(&hooks.at);
+        let hooks = Hooks {
+            at: Arc::new(move |moment| {
+                if let Moment::Copied(copy) = moment {
+                    *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy.to_path_buf());
+                }
+                at(moment);
+            }),
+            ..hooks
+        };
+        let mut copies = 0;
+
+        let error = open_backup_hooked(dir, hooks, &mut copies)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .context("the backup was read")?;
+
+        let copy = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(copy) = &copy {
+            assert!(!copy.exists(), "{} is left behind", copy.display());
+        }
+        assert_eq!(state(dir)?, before);
+        Ok((error, copy.is_some()))
+    }
+
+    /// Writes into `dir` a database in write-ahead log mode whose log holds
+    /// committed changes, with the `-shm` beside it if `shm`: the rows are
+    /// `committed` in the database, and `in the log` once the log is applied
+    fn write_committed_log(dir: &Path, shm: bool) -> anyhow::Result<()> {
+        write_committed_log_padded(dir, shm, 0)
+    }
+
+    /// Writes what [`write_committed_log`] writes, with `padding` bytes of
+    /// zeros in the database, in a table of their own
+    fn write_committed_log_padded(dir: &Path, shm: bool, padding: u32) -> anyhow::Result<()> {
+        let source = TempDir::new()?;
+        let writer = Connection::open(source.path().join("Manifest.db"))?;
+        writer.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE marker (name TEXT);
+             INSERT INTO marker VALUES ('committed');
+             CREATE TABLE padding (data BLOB);
+             INSERT INTO padding VALUES (zeroblob({padding}));
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE marker SET name = 'in the log';"
+        ))?;
+        // Copied while the writer is open, before closing it applies the log.
+        copy_files(source.path(), dir, &["Manifest.db", "Manifest.db-wal"])?;
+        if shm {
+            copy_files(source.path(), dir, &["Manifest.db-shm"])?;
+        }
+        writer.close().map_err(|(_, error)| error)?;
+        Ok(())
+    }
+
+    /// The committed changes in a write-ahead log are read from a copy, with
+    /// or without the `-shm` beside it, which nothing then adds (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_a_write_ahead_log_from_a_copy() -> anyhow::Result<()> {
+        for shm in [false, true] {
+            let dir = TempDir::new()?;
+            write_committed_log(dir.path(), shm)?;
+
+            assert_eq!(read_from_a_copy(dir.path()).await?, "in the log", "{shm}");
+        }
+        Ok(())
+    }
+
+    /// `SQLite` stops at a frame whose salts are not the log's, which leaves
+    /// the database's own rows when it is the first (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_no_frame_past_one_with_other_salts() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write_committed_log(dir.path(), false)?;
+        let wal = dir.path().join("Manifest.db-wal");
+        let mut log = fs::read(&wal)?;
+        // The first frame's header follows the log's, of 32 bytes, and has
+        // its salts at bytes 8 to 16.
+        let salt = log.get_mut(40).context("the log has a frame")?;
+        *salt ^= 0xff;
+        fs::write(&wal, log)?;
+
+        assert_eq!(read_from_a_copy(dir.path()).await?, "committed");
+        Ok(())
+    }
+
+    /// A journal that holds an unfinished change is rolled back in the copy,
+    /// which gives the rows from before the change (#234)
+    #[tokio::test]
+    async fn test_open_backup_rolls_back_an_unfinished_change_in_a_copy() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write_interrupted_change(dir.path())?;
+
+        assert_eq!(read_from_a_copy(dir.path()).await?, "before");
+        Ok(())
+    }
+
+    /// A journal that holds no change, empty or with no header, leaves the
+    /// committed rows (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_past_a_journal_that_is_not_hot() -> anyhow::Result<()> {
+        for journal in [Vec::new(), vec![0; 512]] {
+            let dir = TempDir::new()?;
+            write(
+                &dir.path().join("Manifest.db"),
+                "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+            )?;
+            fs::write(dir.path().join("Manifest.db-journal"), &journal)?;
+
+            assert_eq!(
+                read_from_a_copy(dir.path()).await?,
+                "found",
+                "{}",
+                journal.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// A backup's database with both a `-wal` and a `-journal` beside it is
+    /// refused, before anything is copied (#234, rule 3)
+    #[tokio::test]
+    async fn test_open_backup_refuses_both_a_log_and_a_journal() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write_committed_log(dir.path(), true)?;
+        fs::write(dir.path().join("Manifest.db-journal"), [])?;
+
+        let (error, copied) = refused(dir.path(), Hooks::none()).await?;
+
+        assert_eq!(
+            error,
+            format!(
+                "{} has both a -wal and a -journal beside it, which neither Finder nor a \
+                 device leaves.",
+                dir.path().join("Manifest.db").display()
+            )
+        );
+        assert!(!copied);
+        Ok(())
+    }
+
+    /// A source that changes while it is copied is refused, and the copy
+    /// removed (#234)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_source_that_changes_while_it_is_copied()
+    -> anyhow::Result<()> {
+        for changed in ["Manifest.db", "Manifest.db-wal"] {
+            let dir = TempDir::new()?;
+            write_committed_log(dir.path(), false)?;
+            let path = dir.path().join(changed);
+            let hooks = Hooks {
+                at: Arc::new(move |moment| {
+                    if matches!(moment, Moment::Copied(_)) {
+                        let appended = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .and_then(|mut file| io::Write::write_all(&mut file, b"more"));
+                        assert!(appended.is_ok(), "{appended:?}");
+                    }
+                }),
+                ..Hooks::none()
+            };
+            let before = state(dir.path())?;
+
+            let opened = open_backup_hooked(dir.path(), hooks, &mut 0).await;
+
+            let error = opened.err().map_or_default(|error| format!("{error:#}"));
+            assert_eq!(
+                error,
+                being_written(&dir.path().join("Manifest.db")),
+                "{changed}"
+            );
+            // Only the file that the test changed has changed.
+            let after = state(dir.path())?;
+            assert_eq!(after.len(), before.len());
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!(old == new, old.0 != changed, "{}", old.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The marker that `SQLite` writes in front of the name of a super-journal
+    /// for a database with pages of 4 KiB: the number of the page that holds
+    /// its lock bytes
+    const SUPER_JOURNAL_MARKER: [u8; 4] = ((0x4000_0000_u32 >> 12) + 1).to_be_bytes();
+
+    /// A journal that names a super-journal is refused, whatever the marker
+    /// in front of the name, and the file it names is left as it is (#234,
+    /// rule 4)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_journal_that_names_another_file() -> anyhow::Result<()> {
+        for marker in [SUPER_JOURNAL_MARKER, [0xff; 4]] {
+            let dir = TempDir::new()?;
+            let target = dir.child(format!("notes{SUPER_JOURNAL_SUFFIX}"));
+            let backup = dir.child("backup");
+            backup.create_dir_all()?;
+            write_journal_naming(backup.path(), target.path(), marker)?;
+            let before = fs::read(target.path())?;
+
+            let (error, copied) = refused(backup.path(), Hooks::none()).await?;
+
+            assert_eq!(
+                error,
+                format!(
+                    "{}-journal names another file as part of a transaction across databases, \
+                     which a backup never holds.",
+                    backup.path().join("Manifest.db").display()
+                ),
+                "{marker:?}"
+            );
+            assert!(copied, "{marker:?}");
+            assert_eq!(fs::read(target.path())?, before, "{marker:?}");
+        }
+        Ok(())
+    }
+
+    /// A backup's database is refused without a copy when the volume has no
+    /// room for it
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_copy_without_room() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write_committed_log(dir.path(), false)?;
+        let hooks = Hooks {
+            available: Arc::new(|_| Ok(private_copy::MARGIN)),
+            ..Hooks::none()
+        };
+
+        let (error, copied) = refused(dir.path(), hooks).await?;
+
+        assert!(
+            error.starts_with("There is not enough free space in "),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(&format!(
+                " for a copy of {} and the -wal beside it, which idig reads: it needs about 1 \
+                 MiB, and 64 MiB are free.",
+                dir.path().join("Manifest.db").display()
+            )),
+            "{error}"
+        );
+        assert!(!copied);
+        Ok(())
+    }
+
+    /// The room that a copy needs is what [`private_copy::needed`] counts
+    /// for the log beside the database, with the margin: a `-shm` for a
+    /// write-ahead log, none for a journal
+    #[tokio::test]
+    async fn test_open_backup_needs_room_for_what_it_copies() -> anyhow::Result<()> {
+        for (suffix, wal) in [("-wal", true), ("-journal", false)] {
+            for spare in [0, 1] {
+                let dir = TempDir::new()?;
+                if wal {
+                    write_committed_log(dir.path(), false)?;
+                } else {
+                    write(
+                        &dir.path().join("Manifest.db"),
+                        "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+                    )?;
+                    fs::write(dir.path().join("Manifest.db-journal"), [])?;
+                }
+                let size = |name: &str| fs::metadata(dir.path().join(name)).map(|file| file.len());
+                let needed = private_copy::needed(
+                    size("Manifest.db")?,
+                    size(&format!("Manifest.db{suffix}"))?,
+                    wal,
+                );
+                // One byte short, or just enough
+                let available = needed
+                    .saturating_add(private_copy::MARGIN)
+                    .saturating_add(spare)
+                    .saturating_sub(1);
+                let hooks = Hooks {
+                    available: Arc::new(move |_| Ok(available)),
+                    ..Hooks::none()
+                };
+
+                let opened = open_backup_hooked(dir.path(), hooks, &mut 0).await;
+
+                match opened {
+                    Ok(connection) => {
+                        assert_eq!(spare, 1, "{suffix}");
+                        let name = read_marker(connection).await?;
+                        assert_eq!(name, if wal { "in the log" } else { "found" }, "{suffix}");
+                    }
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        assert_eq!(spare, 0, "{suffix}: {error}");
+                        assert!(
+                            error.starts_with("There is not enough free space"),
+                            "{suffix}: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A backup's database is read from a copy when `SQLite` cannot open it
+    /// in place, as an older macOS might refuse its name (#198)
+    #[tokio::test]
+    async fn test_open_backup_reads_a_copy_when_it_cannot_read_in_place() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write(
+            &dir.path().join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
+        let before = state(dir.path())?;
+        let (hooks, copy) = seeing_the_copy();
+        let hooks = Hooks {
+            in_place: |_| {
+                Err(
+                    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CANTOPEN), None)
+                        .into(),
+                )
+            },
+            ..hooks
+        };
+        let mut copies = 0;
+
+        let connection = open_backup_hooked(dir.path(), hooks, &mut copies).await?;
+
+        assert_eq!(copies, 1);
+        assert!(connection.in_place.is_none());
+        assert_eq!(read_marker(connection).await?, "found");
+        assert!(!seen(&copy)?.exists());
+        assert_eq!(state(dir.path())?, before);
+        Ok(())
+    }
+
+    /// Any other failure to open it in place is reported, without a copy
+    #[tokio::test]
+    async fn test_open_backup_reports_other_failures_to_read_in_place() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write(
+            &dir.path().join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
+        let hooks = Hooks {
+            in_place: |_| {
+                Err(
+                    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_NOTADB), None)
+                        .into(),
+                )
+            },
+            ..Hooks::none()
+        };
+
+        let (error, copied) = refused(dir.path(), hooks).await?;
+
+        assert!(error.contains("file is not a database"), "{error}");
+        assert!(!copied);
+        Ok(())
+    }
+
+    /// A compressed database is copied whole, as it shows no holes
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_open_backup_copies_a_compressed_database() -> anyhow::Result<()> {
+        let source = TempDir::new()?;
+        let dir = TempDir::new()?;
+        // macOS compresses only what gets smaller.
+        write_committed_log_padded(source.path(), false, 600_000)?;
+        let compressed_copy = Command::new("/usr/bin/ditto")
+            .args(["--noclone", "--hfsCompression"])
+            .arg(source.path().join("Manifest.db"))
+            .arg(dir.path().join("Manifest.db"))
+            .status()?;
+        assert!(compressed_copy.success());
+        copy_files(source.path(), dir.path(), &["Manifest.db-wal"])?;
+        // Without it, the test would check only a plain file.
+        assert!(compressed(&fs::metadata(dir.path().join("Manifest.db"))?));
+
+        assert_eq!(read_from_a_copy(dir.path()).await?, "in the log");
+        Ok(())
+    }
+
+    /// Set in a child process of the test binary, to the database whose lock
+    /// [`test_lock_holder_in_a_child_process`] holds
+    const LOCK_HOLDER: &str = "IDIG_TEST_LOCK_HOLDER";
+
+    /// Set in that child process, to what it runs to take the lock
+    const LOCK_HOLDER_SQL: &str = "IDIG_TEST_LOCK_HOLDER_SQL";
+
+    /// Set in that child process instead, to the first byte that it locks
+    /// as a writer, by itself rather than through `SQLite`
+    const LOCK_HOLDER_BYTE: &str = "IDIG_TEST_LOCK_HOLDER_BYTE";
+
+    /// What the child prints once it holds the lock
+    const LOCK_HELD: &str = "idig-test-lock-held";
+
+    /// In the child process that [`hold_lock`] starts, holds a lock on a
+    /// database until its input ends, and otherwise does nothing
+    #[test]
+    fn test_lock_holder_in_a_child_process() -> anyhow::Result<()> {
+        use std::io::{Read as _, Write as _};
+        let Some(path) = env::var_os(LOCK_HOLDER) else {
+            return Ok(());
+        };
+        let held: Box<dyn Any> = if let Ok(byte) = env::var(LOCK_HOLDER_BYTE) {
+            let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+            private_copy::lock_for_writing(&file, (byte.parse()?, 1))?;
+            Box::new(file)
+        } else {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(&env::var(LOCK_HOLDER_SQL)?)?;
+            Box::new(connection)
+        };
+        let mut stdout = io::stdout();
+        writeln!(stdout, "{LOCK_HELD}")?;
+        stdout.flush()?;
+        io::stdin().read_to_end(&mut Vec::new())?;
+        drop(held);
+        Ok(())
+    }
+
+    /// A child process that holds the locks that `sql` takes in the
+    /// database at `path`, until it is dropped, and what it prints
+    struct LockHolder {
+        child: Child,
+        output: io::Lines<io::BufReader<ChildStdout>>,
+    }
+
+    impl Drop for LockHolder {
+        fn drop(&mut self) {
+            // Ending its input ends it. What it prints until then is read, so
+            // that it does not fail to print it.
+            drop(self.child.stdin.take());
+            for line in self.output.by_ref() {
+                drop(line);
+            }
+            drop(self.child.wait());
+        }
+    }
+
+    /// A child process that holds the locks that `sql` takes in the database
+    /// at `path`
+    fn hold_lock(path: &Path, sql: &str) -> anyhow::Result<LockHolder> {
+        hold(path, (LOCK_HOLDER_SQL, sql.to_owned()))
+    }
+
+    /// A child process that holds a writer's lock on byte `byte` of the
+    /// file at `path`
+    fn hold_byte(path: &Path, byte: i64) -> anyhow::Result<LockHolder> {
+        hold(path, (LOCK_HOLDER_BYTE, byte.to_string()))
+    }
+
+    /// A child process that holds the lock on the file at `path` that
+    /// `what` says
+    fn hold(path: &Path, (name, value): (&str, String)) -> anyhow::Result<LockHolder> {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        // The test binary names tests without the crate.
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let mut child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                &format!("{module}::test_lock_holder_in_a_child_process"),
+                "--nocapture",
+            ])
+            .env(LOCK_HOLDER, path)
+            .env(name, value)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().context("the child's output is piped")?;
+        let mut holder = LockHolder {
+            child,
+            output: io::BufReader::new(stdout).lines(),
+        };
+        while let Some(line) = holder.output.next() {
+            if line?.contains(LOCK_HELD) {
+                return Ok(holder);
+            }
+        }
+        anyhow::bail!("the child ended before it held the lock")
+    }
+
+    /// A backup that another program writes is refused before it is
+    /// copied, in rollback mode and in write-ahead log mode (#234)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_database_another_program_writes() -> anyhow::Result<()> {
+        for wal in [false, true] {
+            let dir = TempDir::new()?;
+            let db = dir.path().join("Manifest.db");
+            if wal {
+                write_in_wal_mode(&db)?;
+            } else {
+                write(
+                    &db,
+                    "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+                )?;
+            }
+            let _writer = hold_lock(
+                &db,
+                "BEGIN IMMEDIATE; INSERT INTO marker VALUES ('uncommitted');",
+            )?;
+            let beside = if wal {
+                "Manifest.db-wal"
+            } else {
+                "Manifest.db-journal"
+            };
+            assert!(dir.path().join(beside).exists(), "{beside}");
+
+            let (error, copied) = refused(dir.path(), Hooks::none()).await?;
+
+            assert_eq!(error, being_written(&db), "{wal}");
+            assert!(!copied, "{wal}");
+        }
+        Ok(())
+    }
+
+    /// Only the bytes that a writer locks count. A reader locks byte 128 of
+    /// the `-shm` for a moment while it sets it up, and nothing locks the
+    /// bytes around those of the database (#234)
+    #[tokio::test]
+    async fn test_open_backup_checks_only_the_bytes_that_a_writer_locks() -> anyhow::Result<()> {
+        let (start, length) = private_copy::DATABASE_LOCKS;
+        let last = start.saturating_add(length).saturating_sub(1);
+        for (file, byte, writing) in [
+            ("Manifest.db-shm", 119, false),
+            ("Manifest.db-shm", 120, true),
+            ("Manifest.db-shm", 127, true),
+            ("Manifest.db-shm", 128, false),
+            ("Manifest.db", start.saturating_sub(1), false),
+            ("Manifest.db", start, true),
+            ("Manifest.db", last, true),
+            ("Manifest.db", last.saturating_add(1), false),
+        ] {
+            let dir = TempDir::new()?;
+            write_committed_log(dir.path(), true)?;
+            let _holder = hold_byte(&dir.path().join(file), byte)?;
+
+            if writing {
+                let (error, copied) = refused(dir.path(), Hooks::none()).await?;
+                assert_eq!(
+                    error,
+                    being_written(&dir.path().join("Manifest.db")),
+                    "{file}, {byte}"
+                );
+                assert!(!copied, "{file}, {byte}");
+            } else {
+                let name = read_from_a_copy(dir.path()).await?;
+                assert_eq!(name, "in the log", "{file}, {byte}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A backup that another program only reads is read, as readers take
+    /// only shared locks
+    #[tokio::test]
+    async fn test_open_backup_reads_a_database_another_program_reads() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("Manifest.db");
+        write_in_wal_mode(&db)?;
+        let _reader = hold_lock(
+            &db,
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE marker SET name = 'in the log';
+             BEGIN;
+             CREATE TEMP TABLE seen AS SELECT * FROM marker;",
+        )?;
+
+        assert_eq!(read_from_a_copy(dir.path()).await?, "in the log");
+        Ok(())
+    }
+
+    /// A backup's database that is read in place is not copied, and the
+    /// handler that would remove a copy is not set up
+    #[tokio::test]
+    async fn test_open_backup_copies_nothing_to_read_in_place() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        write(
+            &dir.path().join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
+        let (hooks, copy) = seeing_the_copy();
+        let mut copies = 0;
+
+        let connection = open_backup_hooked(dir.path(), hooks, &mut copies).await?;
+
+        assert_eq!(read_marker(connection).await?, "found");
+        assert_eq!(copies, 0);
+        assert!(
+            copy.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
         Ok(())
     }
 
