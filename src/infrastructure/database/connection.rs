@@ -6,6 +6,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use rustix::fs::{SeekFrom, seek};
 use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
+use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, Read as _};
 use std::panic;
@@ -362,7 +363,8 @@ impl DatabaseConnection {
 }
 
 /// Returns how many bytes of `file`, which was opened at `path`, hold data:
-/// its length, without the holes of a sparse file
+/// its length, without the holes of a sparse file where the volume shows
+/// them
 ///
 /// A sparse file can claim to be exabytes long while it takes a few KiB on
 /// disk, as a crafted backup on a disk image or a drive can have it. Its
@@ -371,29 +373,81 @@ impl DatabaseConnection {
 /// compresses, such as a share on ZFS, reports fewer of them than a real
 /// `Manifest.db` holds, which would then be refused.
 ///
-/// A volume that cannot tell where the holes are, as over SMB, gives the
-/// length, so that nothing it serves is refused. A file that a volume or a
-/// disk image compresses counts in full, so a crafted file that compresses
-/// well still costs little to send, while it allows as much as it holds.
+/// This bounds only what a sparse file gets for free. A file that macOS,
+/// another volume or a disk image compresses counts in full, as does any
+/// file on a volume that does not show its holes, such as over SMB. A
+/// crafted file there costs far less to send than it allows, and a volume
+/// that a crafted backup controls can report any length. Bounding what a
+/// search keeps by itself is left to #169.
 fn data_size(file: &fs::File, path: &Path) -> anyhow::Result<u64> {
-    let length = size_of(file, path)?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to check {}", path.display()))?;
+    if compressed(&metadata) {
+        return Ok(metadata.len());
+    }
+    Ok(count_data(metadata.len(), |position| seek(file, position)))
+}
+
+/// Returns whether macOS compresses the file, which it then stores in its
+/// extended attributes or resource fork, and which then shows neither data
+/// nor holes where seeking looks for them
+///
+/// On the macOS that idig is tested on, `count_data` counts such a file in
+/// full anyway. Older ones, back to macOS 12.3, may report it otherwise.
+fn compressed(metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        metadata.st_flags() & libc::UF_COMPRESSED != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Adds up the parts of a file of `length` bytes that hold data, as `seek`,
+/// with `SEEK_DATA` and `SEEK_HOLE`, finds them
+///
+/// It asks where the next hole is first, and looks for data only from
+/// within a hole, as gnulib's `lseek` does: from within data, `SEEK_DATA`
+/// gives the start of the next data on macOS 14, which would leave data out.
+/// Where no hole follows but the end of the file, `SEEK_HOLE` can fail with
+/// ENXIO on macOS, so the rest is data. Any other failure, or answers that
+/// contradict each other, give the whole length, as nothing then shows
+/// where the holes are. Each step moves forward, so it ends.
+fn count_data(length: u64, mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>) -> u64 {
     let mut data = 0_u64;
     let mut offset = 0_u64;
     while offset < length {
-        let start = match seek(file, SeekFrom::Data(offset)) {
-            Ok(start) => start,
-            // No data after `offset`
-            Err(Errno::NXIO) => break,
-            Err(_) => return Ok(length),
+        let hole = match seek(SeekFrom::Hole(offset)) {
+            Ok(hole) => hole,
+            // No hole follows but the end of the file.
+            Err(Errno::NXIO) => return data.saturating_add(length.saturating_sub(offset)),
+            Err(_) => return length,
         };
-        let end = match seek(file, SeekFrom::Hole(start)) {
-            Ok(end) if end > start => end,
-            _ => return Ok(length),
-        };
-        data = data.saturating_add(end.saturating_sub(start));
-        offset = end;
+        // Each case is spelled out, so that none can be left to one that
+        // never moves forward.
+        match hole.cmp(&offset) {
+            // Data from `offset` up to the hole
+            Ordering::Greater => {
+                let end = hole.min(length);
+                data = data.saturating_add(end.saturating_sub(offset));
+                offset = end;
+            }
+            // `offset` is within a hole.
+            Ordering::Equal => match seek(SeekFrom::Data(offset)) {
+                Ok(start) if start > offset => offset = start,
+                // No data after `offset`
+                Err(Errno::NXIO) => break,
+                _ => return length,
+            },
+            Ordering::Less => return length,
+        }
     }
-    Ok(data)
+    data
 }
 
 /// Returns the size of `file`, which was opened at `path`
@@ -1076,15 +1130,177 @@ mod tests {
         full.write_all(&[b'a'; 10_000])?;
         let empty_path = dir.path().join("empty");
         let empty = fs::File::create_new(&empty_path)?;
+        let late_path = dir.path().join("late");
+        let mut late = fs::File::create_new(&late_path)?;
+        late.seek(SeekFrom::Start(1 << 20))?;
+        late.write_all(&block)?;
+        late.set_len(1 << 30)?;
 
         let sizes = [
             data_size(&sparse, &sparse_path)?,
             data_size(&full, &full_path)?,
             data_size(&empty, &empty_path)?,
+            data_size(&late, &late_path)?,
         ];
 
-        assert_eq!(sizes, [8192, 10_000, 0]);
+        assert_eq!(sizes, [8192, 10_000, 0, 4096]);
         Ok(())
+    }
+
+    /// A file that macOS compresses, as `ditto --hfsCompression` leaves it,
+    /// counts in full, though it takes less room than it holds and reports
+    /// no data where seeking looks for it
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_data_size_counts_a_compressed_file_in_full() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let plain = dir.path().join("plain");
+        fs::write(&plain, "notes ".repeat(100_000))?;
+        let path = dir.path().join("compressed");
+        let copied = Command::new("/usr/bin/ditto")
+            .args(["--noclone", "--hfsCompression"])
+            .arg(&plain)
+            .arg(&path)
+            .status()?;
+        assert!(copied.success());
+        let file = fs::File::open(&path)?;
+        // Without it, the test would check only a plain file.
+        assert!(compressed(&file.metadata()?));
+        assert!(!compressed(&fs::metadata(&plain)?));
+
+        let size = data_size(&file, &path)?;
+
+        assert_eq!(size, 600_000);
+        Ok(())
+    }
+
+    /// A file of `length` bytes that holds `data` at these extents, sorted and
+    /// apart, as a volume reports it to `SEEK_DATA` and `SEEK_HOLE`
+    #[derive(Clone, Copy)]
+    struct SparseFile<'a> {
+        length: u64,
+        data: &'a [(u64, u64)],
+        /// `SEEK_DATA` from within data gives the start of the next data, as
+        /// gnulib reports of macOS 14
+        data_skips_ahead: bool,
+        /// `SEEK_HOLE` fails with ENXIO when only the end of the file
+        /// follows, as gnulib reports of macOS
+        no_hole_at_end: bool,
+    }
+
+    impl SparseFile<'_> {
+        fn seek(self, position: SeekFrom) -> Result<u64, Errno> {
+            let within = |offset: u64| {
+                self.data
+                    .iter()
+                    .find(|&&(start, end)| start <= offset && offset < end)
+            };
+            match position {
+                SeekFrom::Hole(offset) if offset < self.length => match within(offset) {
+                    Some(&(_, end)) if end == self.length && self.no_hole_at_end => {
+                        Err(Errno::NXIO)
+                    }
+                    Some(&(_, end)) => Ok(end),
+                    None => Ok(offset),
+                },
+                SeekFrom::Data(offset) if offset < self.length => {
+                    if within(offset).is_some() && !self.data_skips_ahead {
+                        return Ok(offset);
+                    }
+                    self.data
+                        .iter()
+                        .map(|&(start, _)| start)
+                        .find(|&start| start > offset)
+                        .ok_or(Errno::NXIO)
+                }
+                // No answer is needed there.
+                _ => panic!("sought at or past the end"),
+            }
+        }
+    }
+
+    /// Counts the data of a file of `length` bytes with `seek`, and fails
+    /// rather than seek far more often than a few extents need, so that a
+    /// walk that never ends fails instead
+    fn count_with(length: u64, mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>) -> u64 {
+        let mut calls = 0_u32;
+        count_data(length, |position| {
+            calls = calls.saturating_add(1);
+            assert!(calls <= 100, "seeking did not end");
+            seek(position)
+        })
+    }
+
+    /// The data between the holes adds up the same, whichever of the faults
+    /// that macOS has in seeking the volume shows
+    #[test]
+    fn test_count_data_adds_up_the_data_between_holes() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // The length, the extents that hold data, and how much they hold
+        type Case = (u64, &'static [(u64, u64)], u64);
+        let files: [Case; 6] = [
+            (0, &[], 0),
+            (10_000, &[(0, 10_000)], 10_000),
+            (GIB, &[], 0),
+            (GIB, &[(0, 4096), (MIB, MIB + 4096)], 8192),
+            (GIB, &[(4096, 8192)], 4096),
+            (
+                GIB,
+                &[(0, 4096), (MIB, MIB + 8192), (GIB - 4096, GIB)],
+                16_384,
+            ),
+        ];
+
+        for (length, extents, held) in files {
+            for (data_skips_ahead, no_hole_at_end) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let file = SparseFile {
+                    length,
+                    data: extents,
+                    data_skips_ahead,
+                    no_hole_at_end,
+                };
+                assert_eq!(
+                    count_with(length, |position| file.seek(position)),
+                    held,
+                    "{extents:?} of {length}, skipping ahead: {data_skips_ahead}, \
+                     no hole at the end: {no_hole_at_end}"
+                );
+            }
+        }
+    }
+
+    /// When seeking fails, or its answers contradict each other, the file
+    /// counts in full, as nothing then shows where its holes are
+    #[test]
+    fn test_count_data_counts_the_length_when_seeking_tells_nothing() {
+        const LENGTH: u64 = 1 << 30;
+        let fails = |_| Err(Errno::IO);
+        // As a file that macOS compresses reports
+        let finds_nothing = |_| Err(Errno::NXIO);
+        let both_at_start = |_| Ok(0);
+        let hole_before = |position| match position {
+            SeekFrom::Hole(_) => Ok(0),
+            SeekFrom::Data(offset) => Ok(offset.saturating_add(4096)),
+            _ => Err(Errno::INVAL),
+        };
+        let data_before = |position| match position {
+            SeekFrom::Hole(offset) if offset < 4096 => Ok(4096),
+            SeekFrom::Hole(offset) => Ok(offset),
+            _ => Ok(0),
+        };
+
+        let counts = [
+            count_with(LENGTH, fails),
+            count_with(LENGTH, finds_nothing),
+            count_with(LENGTH, both_at_start),
+            count_with(LENGTH, hole_before),
+            count_with(LENGTH, data_before),
+        ];
+
+        assert_eq!(counts, [LENGTH; 5]);
     }
 
     /// Each setting of `open_hardened`, as `SQLite` reports it

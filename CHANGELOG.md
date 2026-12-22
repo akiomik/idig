@@ -29,16 +29,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Security
 
-- A crafted `Manifest.db` can no longer make `search` and `extract` hold far
-  more memory than the file's size. Its pages can share their contents, and
-  its columns can be computed, or take defaults that its rows do not store,
-  so a small file could list many gigabytes. Reading now stops once the files
-  listed come to more than the data that `Manifest.db` and its `-wal` file
-  hold, without the holes of a sparse file, which a real backup never does.
-  SQLite itself may hold at most 256 MiB, and keeps the tables it makes to
-  answer a query in that memory rather than in temporary files, which a
-  crafted file could make as large as it liked. The files are no longer
-  sorted by SQLite ([#169](https://github.com/akiomik/idig/issues/169),
+- `search` and `extract` now stop reading a crafted `Manifest.db` once the
+  files it lists come to more than the data that it and its `-wal` file hold,
+  which a real backup never does. Its pages can share their contents, and its
+  columns can be computed, or take defaults that its rows do not store, so a
+  small file could list many gigabytes. The holes of a sparse file do not
+  count, where the volume shows them. This bounds memory only in part: idig
+  holds several times what it counts, and a file that a volume or a disk
+  image compresses, or one on a network share, counts at its full length, so
+  it can still take far more memory than it costs to send. SQLite itself may
+  hold at most 256 MiB, and keeps the tables it makes to answer a query in
+  that memory rather than in temporary files, which a crafted file could make
+  as large as it liked. The files are no longer sorted by SQLite
+  ([#169](https://github.com/akiomik/idig/issues/169),
   [#251](https://github.com/akiomik/idig/pull/251)).
 - A panic while reading `Manifest.db` ends idig. Before, it could end the
   query as if it had found no more files, which `search` and `extract`

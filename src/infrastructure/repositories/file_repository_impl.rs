@@ -731,6 +731,39 @@ mod tests {
         Ok(())
     }
 
+    /// A `Manifest.db` that macOS compresses, as `ditto --hfsCompression`
+    /// leaves it, is read in full, though it takes less room than it holds
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_search_reads_a_compressed_file() -> Result<()> {
+        use std::process::Command;
+        let dir = assert_fs::TempDir::new()?;
+        let plain = dir.path().join("plain.db");
+        write_file(
+            &plain,
+            &format!(
+                "{FILES}
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                 INSERT INTO Files SELECT printf('%040x', i), 'HomeDomain', 'notes' || i, 1, x''
+                 FROM n;"
+            ),
+        )?;
+        let path = dir.path().join("Manifest.db");
+        let copied = Command::new("/usr/bin/ditto")
+            .args(["--noclone", "--hfsCompression"])
+            .arg(&plain)
+            .arg(&path)
+            .status()?;
+        assert!(copied.success());
+
+        let listing = search_path(&path, Duration::from_secs(60))
+            .await?
+            .map_err(anyhow::Error::msg)?;
+
+        assert_eq!(listing.files.len(), 1000, "{:?}", listing.failures);
+        Ok(())
+    }
+
     /// The smallest rows that a table can hold fit in the file as the search
     /// counts them, so that a real backup is always read in full (#169)
     ///
