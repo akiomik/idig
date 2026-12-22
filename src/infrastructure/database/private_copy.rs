@@ -6,7 +6,7 @@ use super::connection::{each_data_run, processor_time};
 use crate::infrastructure::private_files::{self, DIRECTORY_DATABASE};
 use anyhow::{Context as _, ensure};
 use rustix::fd::OwnedFd;
-use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, fstatvfs, openat, seek};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, fstatvfs, openat, seek, statat};
 use rustix::process::geteuid;
 use std::env;
 use std::fs::{self, File};
@@ -35,10 +35,13 @@ const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 /// how many it locks: that one, `RESERVED_BYTE` and the 510 shared bytes
 pub(super) const DATABASE_LOCKS: (i64, i64) = (0x4000_0000, 512);
 
-/// The bytes of a `-shm` file that `SQLite` locks: the write, checkpoint,
-/// recovery and five reader locks from byte 120, and the lock held while it
-/// is set up, at byte 128
-pub(super) const SHM_LOCKS: (i64, i64) = (120, 9);
+/// The bytes of a `-shm` file that `SQLite` locks to change the log or the
+/// database: the write, checkpoint, recovery and five reader locks, from
+/// byte 120
+///
+/// Byte 128 is left out. A reader locks it for a moment while it sets the
+/// `-shm` up, and a writer takes byte 120 before it writes.
+pub(super) const SHM_LOCKS: (i64, i64) = (120, 8);
 
 /// A directory in the temporary directory that only idig's user can enter,
 /// which holds a copy of a backup's database, and is removed when dropped
@@ -79,14 +82,19 @@ impl PrivateCopy {
     /// directory, and checks that it is idig's own
     ///
     /// The path is canonical so that it stays the path of the directory that
-    /// was checked, as `SQLite` opens the copy by its path. A program of
-    /// idig's own user could still move a directory above it. It could read
-    /// the backup anyway, so this does not guard against it, as for the
-    /// decrypted copy of an encrypted backup.
+    /// was checked, as `SQLite` opens the copy by its path, to write it. So
+    /// no other user may be able to change the temporary directory or one
+    /// above it, as [`check_ancestors`] checks: they could rename the
+    /// private directory and put one of theirs in its place, with a hard
+    /// link to a file of yours that `SQLite` would then write. A program of
+    /// idig's own user could still do so. It could read the backup anyway,
+    /// so this does not guard against it, as for the decrypted copy of an
+    /// encrypted backup.
     pub(super) fn create() -> anyhow::Result<Self> {
         let temp = env::temp_dir();
         let temp = fs::canonicalize(&temp)
             .with_context(|| format!("Failed to resolve {}", temp.display()))?;
+        check_ancestors(&temp)?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
@@ -145,6 +153,38 @@ impl PrivateCopy {
     pub(super) const fn dir(&self) -> &CopyDir {
         &self.dir
     }
+}
+
+/// Fails unless only idig's user or the system can change `dir` and each
+/// directory above it, or rename what they hold
+///
+/// Each must be a directory, not a link, owned by idig's user or by root,
+/// that only its owner can write to, or that is sticky, as `/tmp` is: then
+/// others can add to it, but not rename or remove what is not theirs. These
+/// only their owners can change. `dir` is canonical, so a link on the way
+/// would have been put there since.
+///
+/// Access control lists that let others write are not seen, as for a
+/// backup's own directories.
+fn check_ancestors(dir: &Path) -> anyhow::Result<()> {
+    let user = geteuid().as_raw();
+    for ancestor in dir.ancestors() {
+        let stat = statat(CWD, ancestor, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)
+            .with_context(|| format!("Failed to check {}", ancestor.display()))?;
+        let owned = stat.st_uid == user || stat.st_uid == 0;
+        let others_write = stat.st_mode & 0o022 != 0;
+        let sticky = stat.st_mode & 0o1000 != 0;
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                && owned
+                && (!others_write || sticky),
+            "{} is not a directory that only you or the system can change, so idig makes no \
+             copy of Manifest.db in it. Set TMPDIR to one that is.",
+            ancestor.display()
+        );
+    }
+    Ok(())
 }
 
 impl Drop for PrivateCopy {
@@ -307,8 +347,28 @@ pub(super) fn names_a_super_journal(file: &File) -> io::Result<bool> {
 /// It asks for the lock that a reader takes, which only a writer's lock
 /// conflicts with: `SQLite`'s readers hold shared locks. The kernel reports
 /// only other processes' locks, and idig holds none on a backup.
-pub(super) fn locked_for_writing(file: &File, (start, length): (i64, i64)) -> io::Result<bool> {
-    let (read_lock, unlocked) = LOCK_TYPES;
+pub(super) fn locked_for_writing(file: &File, range: (i64, i64)) -> io::Result<bool> {
+    let [read_lock, _, unlocked] = LOCK_TYPES;
+    let lock = fcntl_lock(file, libc::F_GETLK, read_lock, range)?;
+    Ok(lock.l_type != unlocked)
+}
+
+/// Takes the lock that a writer takes on `range` bytes of `file`, which is
+/// open for writing, as another program would
+#[cfg(test)]
+pub(super) fn lock_for_writing(file: &File, range: (i64, i64)) -> io::Result<()> {
+    let [_, write_lock, _] = LOCK_TYPES;
+    fcntl_lock(file, libc::F_SETLK, write_lock, range).map(drop)
+}
+
+/// Runs `command` of `fcntl`, such as `F_GETLK`, for a lock of `kind` on
+/// `(start, length)` bytes of `file`, and returns the lock as it gives it
+fn fcntl_lock(
+    file: &File,
+    command: libc::c_int,
+    kind: libc::c_short,
+    (start, length): (i64, i64),
+) -> io::Result<libc::flock> {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "`SEEK_SET` is 0, of type `c_int`, which `flock` holds as `c_short`"
@@ -317,34 +377,35 @@ pub(super) fn locked_for_writing(file: &File, (start, length): (i64, i64)) -> io
         l_start: start,
         l_len: length,
         l_pid: 0,
-        l_type: read_lock,
+        l_type: kind,
         l_whence: libc::SEEK_SET as libc::c_short,
     };
     // SAFETY: `lock` is a valid `flock` that lives for the call, which
-    // `F_GETLK` only reads and writes.
-    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &raw mut lock) };
+    // `fcntl` only reads and writes.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut lock) };
     if result == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(lock.l_type != unlocked)
+    Ok(lock)
 }
 
-/// `F_RDLCK` and `F_UNLCK`, as `flock` holds them, which libc gives as
-/// `c_short` on macOS
+/// `F_RDLCK`, `F_WRLCK` and `F_UNLCK`, as `flock` holds them, which libc
+/// gives as `c_short` on macOS
 #[cfg(target_os = "macos")]
-const LOCK_TYPES: (libc::c_short, libc::c_short) = (libc::F_RDLCK, libc::F_UNLCK);
+const LOCK_TYPES: [libc::c_short; 3] = [libc::F_RDLCK, libc::F_WRLCK, libc::F_UNLCK];
 
-/// `F_RDLCK` and `F_UNLCK`, as `flock` holds them, which libc gives as
-/// `c_int` on Linux
+/// `F_RDLCK`, `F_WRLCK` and `F_UNLCK`, as `flock` holds them, which libc
+/// gives as `c_int` on Linux
 #[cfg(not(target_os = "macos"))]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "small constants, which `flock` holds as `c_short`"
 )]
-const LOCK_TYPES: (libc::c_short, libc::c_short) = (
+const LOCK_TYPES: [libc::c_short; 3] = [
     libc::F_RDLCK as libc::c_short,
+    libc::F_WRLCK as libc::c_short,
     libc::F_UNLCK as libc::c_short,
-);
+];
 
 #[cfg(test)]
 mod tests {
@@ -520,6 +581,55 @@ mod tests {
         assert!(has_room(MARGIN + 100, 100));
         assert!(!has_room(MARGIN + 99, 100));
         assert!(!has_room(u64::MAX, u64::MAX));
+    }
+
+    /// A directory that another user could change, or the one above it, is
+    /// refused for the copy, as they could rename the private directory and
+    /// put another in its place (#259)
+    #[test]
+    fn test_check_ancestors_refuses_a_directory_that_others_can_change() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = assert_fs::TempDir::new()?;
+        let root = fs::canonicalize(dir.path())?;
+        let shared = root.join("shared");
+        let temp = shared.join("temp");
+        fs::create_dir(&shared)?;
+        fs::create_dir(&temp)?;
+
+        // Sticky, as `/tmp` is: others can add files, but not rename or
+        // remove the ones of others.
+        for (mode, refused) in [
+            (0o755, false),
+            (0o775, true),
+            (0o757, true),
+            (0o1777, false),
+        ] {
+            fs::set_permissions(&shared, fs::Permissions::from_mode(mode))?;
+
+            let checked = check_ancestors(&temp);
+
+            assert_eq!(checked.is_err(), refused, "{mode:o}: {checked:?}");
+        }
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755))?;
+        let link = root.join("link");
+        symlink(&shared, &link)?;
+        assert!(
+            check_ancestors(&link.join("temp")).is_err(),
+            "a link on the way"
+        );
+        let error = check_ancestors(&link).err().map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                format!(
+                    "{} is not a directory that only you or the system can change, so idig makes \
+                     no copy of Manifest.db in it. Set TMPDIR to one that is.",
+                    link.display()
+                )
+                .as_str()
+            )
+        );
+        Ok(())
     }
 
     #[test]

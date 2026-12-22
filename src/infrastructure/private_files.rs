@@ -81,7 +81,10 @@ impl Entry {
             Self::Directory(path) => {
                 remove_database_files(&path.join(DIRECTORY_DATABASE));
                 // Empty once the files above are removed, unless something
-                // else was made in it
+                // made a file in it since. A worker thread that the time
+                // limit left behind can still make one, and the directory
+                // then stays in the temporary directory, which only you can
+                // enter and which macOS clears.
                 drop(fs::remove_dir(path));
             }
         }
@@ -148,17 +151,19 @@ impl Registry {
     }
 
     /// Removes and forgets what was registered at `path`
+    ///
+    /// It is removed while the lock is held, so that [`Self::remove_all`],
+    /// as a signal handler runs it meanwhile, waits for it to be gone
+    /// rather than find it forgotten but still there.
     fn remove(&self, path: &Path) {
         let mut state = self.lock();
-        let (removed, kept) = state
-            .entries
-            .drain(..)
-            .partition::<Vec<_>, _>(|entry| entry.path() == path);
-        state.entries = kept;
-        drop(state);
-        for entry in removed {
-            entry.remove();
-        }
+        state.entries.retain(|entry| {
+            let removed = entry.path() == path;
+            if removed {
+                entry.remove();
+            }
+            !removed
+        });
     }
 
     #[cfg(test)]
@@ -206,6 +211,7 @@ fn remove_database_files(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_file_size::in_child;
     use anyhow::Result;
     use std::fs::write;
 
@@ -279,6 +285,33 @@ mod tests {
         assert!(registry.create_directory(&late_dir).is_err());
         assert!(!late.exists());
         assert!(!late_dir.exists());
+        Ok(())
+    }
+
+    /// Removing them all removes what is registered and refuses more, for
+    /// the whole process, so this runs in a child process of its own, as
+    /// the tests of #192 do
+    #[test]
+    fn test_remove_private_files_removes_them_and_refuses_more() -> Result<()> {
+        if !in_child(
+            module_path!(),
+            "test_remove_private_files_removes_them_and_refuses_more",
+        )? {
+            return Ok(());
+        }
+        let temp = assert_fs::TempDir::new()?;
+        let dir = temp.path().join("copy");
+        let database = temp.path().join("decrypted.db");
+        create_directory(&dir)?;
+        write(dir.join(DIRECTORY_DATABASE), "data")?;
+        drop(create_database(&database)?);
+
+        remove_private_files();
+
+        assert!(!dir.exists());
+        assert!(!database.exists());
+        assert!(create_directory(&temp.path().join("late")).is_err());
+        assert!(!is_registered(&dir));
         Ok(())
     }
 

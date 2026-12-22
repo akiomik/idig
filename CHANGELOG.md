@@ -44,7 +44,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `-journal` that names another file as part of a transaction across
   databases, and one that another program holds a lock on to write it. They
   also refuse to copy it, with a `-wal` or `-journal`, where the temporary
-  directory has too little room for the copy
+  directory has too little room for the copy, or where another user could
+  change it or a directory on the way to it
   ([#198](https://github.com/akiomik/idig/issues/198),
   [#234](https://github.com/akiomik/idig/issues/234)).
 - While `search` and `extract` read such a copy, SIGINT, SIGTERM, SIGHUP and

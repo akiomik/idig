@@ -90,7 +90,10 @@ what it holds.
 Finder leaves nothing beside a backup's `Manifest.db`. When a `-wal` or
 `-journal` file is there, as an interrupted backup or another tool can leave
 it, idig reads a copy of both, which it makes in a folder of its own in the
-temporary directory and removes afterwards. That needs room for both there.
+temporary directory and removes afterwards. That needs room for both there,
+and a temporary directory that no one else can change, nor any directory on
+the way to it, as the one that macOS gives each user is. Set `TMPDIR` to
+choose another.
 
 ### How Names Are Shown
 

@@ -233,7 +233,10 @@ pub struct DatabaseConnection {
     /// read then checks for changes
     in_place: Option<InPlace>,
     /// The private copy that `SQLite` reads, if it reads one, kept to be
-    /// removed after the connection is closed: fields are dropped in order
+    /// removed after the connection is closed: fields are dropped in order.
+    /// A worker thread that the time limit left behind may still hold the
+    /// connection, and make a file in the copy's directory after it is
+    /// removed, which then stays.
     _copy: Option<PrivateCopy>,
 }
 
@@ -360,7 +363,7 @@ impl DatabaseConnection {
         }
         copying()?;
         let copy = PrivateCopy::create()?;
-        check_room(&copy, &source, log.as_ref(), hooks.available)?;
+        check_room(&copy, &source, log.as_ref(), &*hooks.available)?;
         let dir = copy.dir().try_clone()?;
         let at = Arc::clone(&hooks.at);
         let connection = on_worker(deadline, move || {
@@ -660,6 +663,9 @@ enum Moment<'a> {
     ),
 }
 
+/// Says how many bytes the copy in a directory may take
+type Available = dyn Fn(&CopyDir) -> anyhow::Result<u64> + Send + Sync;
+
 /// What tests change in how [`DatabaseConnection::open_backup_with`] opens
 /// a backup
 #[derive(Clone)]
@@ -669,7 +675,7 @@ struct Hooks {
     /// Opens the database in place, as [`open_in_place`] does
     in_place: fn(&fs::File) -> anyhow::Result<Connection>,
     /// How many bytes the copy may take, as [`CopyDir::available`] says
-    available: fn(&CopyDir) -> anyhow::Result<u64>,
+    available: Arc<Available>,
 }
 
 impl Hooks {
@@ -678,7 +684,7 @@ impl Hooks {
         Self {
             at: Arc::new(|_| ()),
             in_place: open_in_place,
-            available: CopyDir::available,
+            available: Arc::new(CopyDir::available),
         }
     }
 }
@@ -758,7 +764,7 @@ fn check_room(
     copy: &PrivateCopy,
     database: &Source,
     log: Option<&(&str, Source)>,
-    available: fn(&CopyDir) -> anyhow::Result<u64>,
+    available: &Available,
 ) -> anyhow::Result<()> {
     let log_data = log.map(|(_, log)| log.data_size()).transpose()?;
     let wal = log.is_some_and(|(suffix, _)| *suffix == "-wal");
@@ -1158,6 +1164,7 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
+    use std::any::Any;
     use std::env;
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::process::{Child, ChildStdout, Command};
@@ -2194,7 +2201,7 @@ mod tests {
         let dir = TempDir::new()?;
         write_committed_log(dir.path(), false)?;
         let hooks = Hooks {
-            available: |_| Ok(private_copy::MARGIN),
+            available: Arc::new(|_| Ok(private_copy::MARGIN)),
             ..Hooks::none()
         };
 
@@ -2213,6 +2220,52 @@ mod tests {
             "{error}"
         );
         assert!(!copied);
+        Ok(())
+    }
+
+    /// The room that a copy needs is what [`private_copy::needed`] counts
+    /// for the log beside the database, with the margin: a `-shm` for a
+    /// write-ahead log, none for a journal
+    #[tokio::test]
+    async fn test_open_backup_needs_room_for_what_it_copies() -> anyhow::Result<()> {
+        for (suffix, wal) in [("-wal", true), ("-journal", false)] {
+            for spare in [0, 1] {
+                let dir = TempDir::new()?;
+                if wal {
+                    write_committed_log(dir.path(), false)?;
+                } else {
+                    write(
+                        &dir.path().join("Manifest.db"),
+                        "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+                    )?;
+                    fs::write(dir.path().join("Manifest.db-journal"), [])?;
+                }
+                let size = |name: &str| fs::metadata(dir.path().join(name)).map(|file| file.len());
+                let needed = private_copy::needed(
+                    size("Manifest.db")?,
+                    size(&format!("Manifest.db{suffix}"))?,
+                    wal,
+                );
+                // One byte short, or just enough
+                let available = needed
+                    .saturating_add(private_copy::MARGIN)
+                    .saturating_add(spare)
+                    .saturating_sub(1);
+                let hooks = Hooks {
+                    available: Arc::new(move |_| Ok(available)),
+                    ..Hooks::none()
+                };
+
+                let opened = open_backup_hooked(dir.path(), hooks, &mut 0).await;
+
+                let error = opened.err().map(|error| format!("{error:#}"));
+                assert_eq!(
+                    error.is_some_and(|error| error.starts_with("There is not enough free space")),
+                    spare == 0,
+                    "{suffix}, {spare}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2302,6 +2355,10 @@ mod tests {
     /// Set in that child process, to what it runs to take the lock
     const LOCK_HOLDER_SQL: &str = "IDIG_TEST_LOCK_HOLDER_SQL";
 
+    /// Set in that child process instead, to the first byte that it locks
+    /// as a writer, by itself rather than through `SQLite`
+    const LOCK_HOLDER_BYTE: &str = "IDIG_TEST_LOCK_HOLDER_BYTE";
+
     /// What the child prints once it holds the lock
     const LOCK_HELD: &str = "idig-test-lock-held";
 
@@ -2310,16 +2367,23 @@ mod tests {
     #[test]
     fn test_lock_holder_in_a_child_process() -> anyhow::Result<()> {
         use std::io::{Read as _, Write as _};
-        let (Some(path), Ok(sql)) = (env::var_os(LOCK_HOLDER), env::var(LOCK_HOLDER_SQL)) else {
+        let Some(path) = env::var_os(LOCK_HOLDER) else {
             return Ok(());
         };
-        let connection = Connection::open(path)?;
-        connection.execute_batch(&sql)?;
+        let held: Box<dyn Any> = if let Ok(byte) = env::var(LOCK_HOLDER_BYTE) {
+            let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+            private_copy::lock_for_writing(&file, (byte.parse()?, 1))?;
+            Box::new(file)
+        } else {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(&env::var(LOCK_HOLDER_SQL)?)?;
+            Box::new(connection)
+        };
         let mut stdout = io::stdout();
         writeln!(stdout, "{LOCK_HELD}")?;
         stdout.flush()?;
         io::stdin().read_to_end(&mut Vec::new())?;
-        drop(connection);
+        drop(held);
         Ok(())
     }
 
@@ -2342,7 +2406,21 @@ mod tests {
         }
     }
 
+    /// A child process that holds the locks that `sql` takes in the database
+    /// at `path`
     fn hold_lock(path: &Path, sql: &str) -> anyhow::Result<LockHolder> {
+        hold(path, (LOCK_HOLDER_SQL, sql.to_owned()))
+    }
+
+    /// A child process that holds a writer's lock on byte `byte` of the
+    /// file at `path`
+    fn hold_byte(path: &Path, byte: i64) -> anyhow::Result<LockHolder> {
+        hold(path, (LOCK_HOLDER_BYTE, byte.to_string()))
+    }
+
+    /// A child process that holds the lock on the file at `path` that
+    /// `what` says
+    fn hold(path: &Path, (name, value): (&str, String)) -> anyhow::Result<LockHolder> {
         use std::io::BufRead as _;
         use std::process::Stdio;
         // The test binary names tests without the crate.
@@ -2355,7 +2433,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(LOCK_HOLDER, path)
-            .env(LOCK_HOLDER_SQL, sql)
+            .env(name, value)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -2402,6 +2480,43 @@ mod tests {
 
             assert_eq!(error, being_written(&db), "{wal}");
             assert!(!copied, "{wal}");
+        }
+        Ok(())
+    }
+
+    /// Only the bytes that a writer locks count. A reader locks byte 128 of
+    /// the `-shm` for a moment while it sets it up, and nothing locks the
+    /// bytes around those of the database (#234)
+    #[tokio::test]
+    async fn test_open_backup_checks_only_the_bytes_that_a_writer_locks() -> anyhow::Result<()> {
+        let (start, length) = private_copy::DATABASE_LOCKS;
+        let last = start.saturating_add(length).saturating_sub(1);
+        for (file, byte, writing) in [
+            ("Manifest.db-shm", 119, false),
+            ("Manifest.db-shm", 120, true),
+            ("Manifest.db-shm", 127, true),
+            ("Manifest.db-shm", 128, false),
+            ("Manifest.db", start.saturating_sub(1), false),
+            ("Manifest.db", start, true),
+            ("Manifest.db", last, true),
+            ("Manifest.db", last.saturating_add(1), false),
+        ] {
+            let dir = TempDir::new()?;
+            write_committed_log(dir.path(), true)?;
+            let _holder = hold_byte(&dir.path().join(file), byte)?;
+
+            if writing {
+                let (error, copied) = refused(dir.path(), Hooks::none()).await?;
+                assert_eq!(
+                    error,
+                    being_written(&dir.path().join("Manifest.db")),
+                    "{file}, {byte}"
+                );
+                assert!(!copied, "{file}, {byte}");
+            } else {
+                let name = read_from_a_copy(dir.path()).await?;
+                assert_eq!(name, "in the log", "{file}, {byte}");
+            }
         }
         Ok(())
     }
