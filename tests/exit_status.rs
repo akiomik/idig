@@ -10,9 +10,8 @@ use anyhow::Result;
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use plist::{Dictionary, Uid, Value};
+use rusqlite::Connection;
 use rustix::fs::{OFlags, fcntl_setfl};
-use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
 use std::fmt::Write as _;
 use std::fs::{File, read_to_string};
 use std::io::{self, ErrorKind, PipeWriter, Write as _};
@@ -65,20 +64,14 @@ const LIBRARY_ID: &str = "1111111111111111111111111111111111111111";
 
 /// Creates an unencrypted backup in `dir` whose Manifest.db lists `rows`, as
 /// SQL values of `(fileID, domain, relativePath, flags, file)`
-async fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new()
-            .filename(dir.join("Manifest.db"))
-            .create_if_missing(true),
-    )
-    .await?;
-    db.execute(raw_sql(AssertSqlSafe(format!(
+fn create_backup_listing(dir: &Path, rows: &str) -> Result<()> {
+    let db = Connection::open(dir.join("Manifest.db"))?;
+    db.execute_batch(&format!(
         "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
          flags INTEGER, file BLOB);
          INSERT INTO Files VALUES {rows};"
-    ))))
-    .await?;
-    db.close().await?;
+    ))?;
+    db.close().map_err(|(_, error)| error)?;
     Ok(())
 }
 
@@ -128,12 +121,11 @@ fn file_column(size: u64) -> Result<String> {
 
 /// Creates an unencrypted backup in `dir` whose Manifest.db lists one file,
 /// `notes.txt`, without its data
-async fn create_backup(dir: &Path) -> Result<()> {
+fn create_backup(dir: &Path) -> Result<()> {
     create_backup_listing(
         dir,
         &format!("('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x'')"),
     )
-    .await
 }
 
 /// Runs `idig extract` on all of `backup`'s files in `HomeDomain`, into
@@ -173,8 +165,8 @@ fn count<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
 /// `extract` extracts the files it can, shows the ones it could not, and
 /// then exits with 1, so that a script can tell that the extraction is
 /// incomplete (#151)
-#[tokio::test]
-async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
+#[test]
+fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
     let backup = TempDir::new()?;
     let escaping = "0000000000000000000000000000000000000000";
     create_backup_listing(
@@ -183,8 +175,7 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
             "('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x''), \
              ('{escaping}', 'HomeDomain', '../escaping.txt', 1, x'')"
         ),
-    )
-    .await?;
+    )?;
     backup
         .child(&NOTES_ID[..2])
         .child(NOTES_ID)
@@ -217,8 +208,8 @@ async fn test_extract_exits_with_1_when_files_fail() -> Result<()> {
 
 /// Files that the backup rightly holds no data for, a directory and an empty
 /// file, are skipped and do not fail the extraction (#151)
-#[tokio::test]
-async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
+#[test]
+fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
     let backup = TempDir::new()?;
     create_backup_listing(
         backup.path(),
@@ -227,8 +218,7 @@ async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
              ('{LIBRARY_ID}', 'HomeDomain', 'Library', 2, x'')",
             file_column(0)?
         ),
-    )
-    .await?;
+    )?;
     let temp = TempDir::new()?;
 
     let result = extract_home_domain(backup.path(), &temp.path().join("out"), &[])?;
@@ -245,8 +235,8 @@ async fn test_extract_exits_with_0_when_files_are_only_skipped() -> Result<()> {
 /// A file that the backup holds no data for, although its metadata records
 /// a size, is an error, so that a script can tell that the backup, and so
 /// the extraction, is incomplete (#178)
-#[tokio::test]
-async fn test_extract_exits_with_1_when_data_is_missing() -> Result<()> {
+#[test]
+fn test_extract_exits_with_1_when_data_is_missing() -> Result<()> {
     let backup = TempDir::new()?;
     create_backup_listing(
         backup.path(),
@@ -254,8 +244,7 @@ async fn test_extract_exits_with_1_when_data_is_missing() -> Result<()> {
             "('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, {})",
             file_column(5)?
         ),
-    )
-    .await?;
+    )?;
     let temp = TempDir::new()?;
 
     let result = extract_home_domain(backup.path(), &temp.path().join("out"), &[])?;
@@ -272,14 +261,13 @@ async fn test_extract_exits_with_1_when_data_is_missing() -> Result<()> {
 
 /// `extract` writes into a new output directory, and refuses one that
 /// already exists unless `--into-existing` is given (#200)
-#[tokio::test]
-async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Result<()> {
+#[test]
+fn test_extract_writes_into_an_existing_directory_only_when_told() -> Result<()> {
     let backup = TempDir::new()?;
     create_backup_listing(
         backup.path(),
         &format!("('{NOTES_ID}', 'HomeDomain', 'notes.txt', 1, x'')"),
-    )
-    .await?;
+    )?;
     backup
         .child(&NOTES_ID[..2])
         .child(NOTES_ID)
@@ -319,10 +307,10 @@ async fn test_extract_writes_into_an_existing_directory_only_when_told() -> Resu
 /// When the reader of stdout has gone, as in `idig search … | head -1`, the
 /// rest of the results is dropped and the search ends as it would have,
 /// rather than with a panic's 101 (#164)
-#[tokio::test]
-async fn test_search_exits_with_0_when_the_reader_of_stdout_has_gone() -> Result<()> {
+#[test]
+fn test_search_exits_with_0_when_the_reader_of_stdout_has_gone() -> Result<()> {
     let backup = TempDir::new()?;
-    create_backup(backup.path()).await?;
+    create_backup(backup.path())?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_idig"))
         .arg("search")

@@ -37,8 +37,10 @@ exclude_re = [
     # rather than taken for no file (#154).
     '^src/application/output_dir\.rs:\d+:\d+: replace match guard error\.kind\(\) == io::ErrorKind::InvalidFilename with true in WrittenFiles::ensure_apart_from_attributes$',
     # Equivalent mutants: idig's processor time would have to equal the
-    # deadline to the nanosecond for `<=` to differ from `<` (#157).
-    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace < with <= in (DatabaseConnection::open_within|until_deadline)$',
+    # deadline to the nanosecond for `<=` to differ from `<`, or `>` from
+    # `>=` (#157).
+    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace < with <= in until_deadline$',
+    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace >= with > in open_hardened$',
     # Equivalent mutants: `|` and `^` give the same value for flags whose bits
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.
