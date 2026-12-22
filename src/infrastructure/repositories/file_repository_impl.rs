@@ -681,6 +681,29 @@ mod tests {
     /// A file ID for tests that need one valid file
     const ID: &str = "356a192b7913b04c54574d18c28d46e6395428ab";
 
+    /// A `Files` table that lacks a column is refused, rather than read with
+    /// the column's name as each row's value, as `SQLite` would read a name
+    /// in double quotes that matches no column as a string (#252)
+    #[tokio::test]
+    async fn test_search_refuses_a_files_table_that_lacks_a_column() -> Result<()> {
+        let result = search_file(
+            &format!(
+                "CREATE TABLE Files (fileID TEXT, domain TEXT, flags INTEGER, file BLOB);
+                 INSERT INTO Files VALUES ('{ID}', 'HomeDomain', 1, x'');"
+            ),
+            Duration::from_secs(60),
+        )
+        .await?;
+
+        // SQLite goes on to suggest single quotes, and quotes the statement.
+        let error = result.err().unwrap_or_default();
+        assert!(
+            error.starts_with(r#"Failed to read Manifest.db: no such column: "relativePath""#),
+            "{error}"
+        );
+        Ok(())
+    }
+
     /// A value longer than `SQLite`'s limit fails the search, rather than
     /// being read into memory
     #[tokio::test]

@@ -120,11 +120,18 @@ const HEAP_LIMIT: i64 = 256 << 20;
 ///   a read-only connection never makes.
 /// - The schema is not trusted, so that functions and virtual tables that
 ///   `SQLite` does not mark as harmless cannot be used from it.
-const DB_CONFIG: [(DbConfig, bool); 4] = [
+/// - A name in double quotes in idig's own statements must name a column.
+///   Otherwise `SQLite` would read it as a string, and a `Files` table that
+///   lacks a column would give the column's name as each row's value
+///   (#252). The schema's own statements may still use double quotes for
+///   strings, as `DQS_DDL` stays on: turning it off could refuse the schema
+///   of a real backup.
+const DB_CONFIG: [(DbConfig, bool); 5] = [
     (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
     (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
     (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
     (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+    (DbConfig::SQLITE_DBCONFIG_DQS_DML, false),
 ];
 
 /// Runs `read`, which reads the database, and gives up on it once idig's
@@ -1895,6 +1902,8 @@ mod tests {
                     ("enable_view", DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW),
                     ("enable_trigger", DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER),
                     ("trusted_schema", DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA),
+                    ("dqs_dml", DbConfig::SQLITE_DBCONFIG_DQS_DML),
+                    ("dqs_ddl", DbConfig::SQLITE_DBCONFIG_DQS_DDL),
                 ] {
                     settings.push((name, i64::from(connection.db_config(config)?)));
                 }
@@ -1930,6 +1939,8 @@ mod tests {
                 ("enable_view", 0),
                 ("enable_trigger", 0),
                 ("trusted_schema", 0),
+                ("dqs_dml", 0),
+                ("dqs_ddl", 1),
                 ("length", 16_777_216),
                 ("sql_length", 1_048_576),
                 ("column", 100),
