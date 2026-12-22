@@ -34,6 +34,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   ([#198](https://github.com/akiomik/idig/issues/198),
   [#234](https://github.com/akiomik/idig/issues/234)).
 
+### Fixed
+
+- `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
+  column, with SQLite's "no such column". Before, they listed the column's
+  name as each file's value, as SQLite reads a name in double quotes that
+  matches no column as a string. Only a damaged or crafted file lacks one
+  ([#252](https://github.com/akiomik/idig/issues/252)).
+
 ### Security
 
 - `search` and `extract` read a `Manifest.db` with neither a `-wal` nor a
