@@ -7,6 +7,40 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
+  settings that SQLite advises for a database from someone else
+  ([#198](https://github.com/akiomik/idig/issues/198)).
+- `search` and `extract` refuse a `Manifest.db` in which `Files` is a view,
+  which a backup made by Finder never has. Before, a view was read like a
+  table, so a crafted backup could make it return files without end, until
+  the time limit stopped it, or end early
+  ([#148](https://github.com/akiomik/idig/issues/148),
+  [#194](https://github.com/akiomik/idig/pull/194)). They also refuse a
+  schema of more than 1000 tables, indexes and triggers, a table of more than
+  100 columns, a statement in it longer than 1 MiB or an expression nested
+  more than 100 deep, and stop at a value longer than 16 MiB. Finder writes
+  far less.
+- A `Manifest.db` whose schema has names that are not valid UTF-8 is read as
+  others are. Before, it was refused, as sqlx would have panicked on it
+  ([#194](https://github.com/akiomik/idig/pull/194)).
+
+### Security
+
+- A crafted `Manifest.db` can no longer make `search` and `extract` hold far
+  more memory than the file's size. Its pages can share their contents, and
+  its columns can be computed, or take defaults that its rows do not store,
+  so a small file could list many gigabytes. Reading now stops once the files
+  listed come to more than `Manifest.db` and its `-wal` file hold, which a
+  real backup never does, and SQLite itself may hold at most 256 MiB. The
+  files are no longer sorted by SQLite, which first wrote them all to
+  temporary files ([#169](https://github.com/akiomik/idig/issues/169)).
+- A panic while reading `Manifest.db` ends idig. Before, it could end the
+  query as if it had found no more files, which `search` and `extract`
+  reported with exit status 0
+  ([#196](https://github.com/akiomik/idig/issues/196)).
+
 ## [0.5.1] - 2026-12-17
 
 ### Fixed

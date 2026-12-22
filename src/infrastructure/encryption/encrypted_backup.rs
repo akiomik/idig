@@ -609,30 +609,24 @@ mod tests {
     async fn extract_from_encrypted_backup(denied: Option<&str>) -> Result<()> {
         use crate::application::{ExtractService, SearchParams};
         use crate::infrastructure::database::DatabaseConnection;
-        use crate::infrastructure::database::entities::files::{ActiveModel, Entity};
         use crate::infrastructure::repositories::FileRepositoryImpl;
-        use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
+        use rusqlite::{Connection, params};
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = assert_fs::TempDir::new()?;
         let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let contents = b"notes from the encrypted backup";
         let plain_db = temp.path().join("plain.db");
-        let plain = Database::connect(format!("sqlite://{}?mode=rwc", plain_db.display())).await?;
-        let schema = sea_orm::Schema::new(sea_orm::DatabaseBackend::Sqlite);
-        plain
-            .execute(&schema.create_table_from_entity(Entity))
-            .await?;
-        ActiveModel {
-            file_id: Set(id.to_owned()),
-            domain: Set("HomeDomain".to_owned()),
-            relative_path: Set("Library/Notes/notes.txt".to_owned()),
-            flags: Set(1),
-            file: Set(file_metadata(contents)?),
-        }
-        .insert(&plain)
-        .await?;
-        plain.close().await?;
+        let plain = Connection::open(&plain_db)?;
+        plain.execute_batch(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);",
+        )?;
+        plain.execute(
+            "INSERT INTO Files VALUES (?1, 'HomeDomain', 'Library/Notes/notes.txt', 1, ?2)",
+            params![id, file_metadata(contents)?],
+        )?;
+        plain.close().map_err(|(_, error)| error)?;
         let backup_dir = temp.path().join("backup");
         fs::create_dir_all(&backup_dir)?;
         write_backup(&backup_dir, &read(&plain_db)?, id, contents)?;

@@ -15,8 +15,7 @@
 
 use anyhow::{Result, ensure};
 use assert_fs::TempDir;
-use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-use sea_orm::sqlx::{AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql};
+use rusqlite::Connection;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -26,23 +25,18 @@ use std::process::{Command, Output};
 const FILE_ID: &str = "da4b9237bacccdf19c0760cab7aec4a8359010b0";
 
 /// Creates an unencrypted backup in `dir` that holds `notes.txt`
-async fn create_backup(dir: &Path) -> Result<()> {
+fn create_backup(dir: &Path) -> Result<()> {
     let stored = dir.join(&FILE_ID[..2]);
     fs::create_dir_all(&stored)?;
     fs::write(stored.join(FILE_ID), "hello")?;
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new()
-            .filename(dir.join("Manifest.db"))
-            .create_if_missing(true),
-    )
-    .await?;
+    let db = Connection::open(dir.join("Manifest.db"))?;
     let sql = format!(
         "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
          flags INTEGER, file BLOB);
          INSERT INTO Files VALUES ('{FILE_ID}', 'HomeDomain', 'notes.txt', 1, x'');"
     );
-    db.execute(raw_sql(AssertSqlSafe(sql))).await?;
-    db.close().await?;
+    db.execute_batch(&sql)?;
+    db.close().map_err(|(_, error)| error)?;
     Ok(())
 }
 
@@ -83,11 +77,11 @@ impl Drop for Denials<'_> {
 /// even when a directory above the current directory denies reading its
 /// attributes, which resolving `.` by its path would need (#159). So is a
 /// new output directory, which is not created in the backup.
-#[tokio::test]
-async fn test_extract_into_the_current_directory_below_a_denied_directory() -> Result<()> {
+#[test]
+fn test_extract_into_the_current_directory_below_a_denied_directory() -> Result<()> {
     let temp = TempDir::new()?;
     let backup = temp.path().join("backup");
-    create_backup(&backup).await?;
+    create_backup(&backup)?;
     let inside = backup.join("denied").join("cwd");
     let outside = temp.path().join("denied").join("cwd");
     fs::create_dir_all(&inside)?;

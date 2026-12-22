@@ -1,15 +1,17 @@
 use crate::application::stored_files::open_backup_file;
-use futures_util::future::{Either, select};
+use anyhow::Context as _;
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use rustix::time::{ClockId, clock_gettime};
-use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sea_orm::sqlx::{Error, query, query_as, query_scalar};
-use sea_orm::{DatabaseConnection as SeaOrmConnection, DbErr, RuntimeErr, SqlxSqliteConnector};
 use std::fs;
 use std::io::{self, Read as _};
+use std::panic;
 use std::path::{self, Path, PathBuf};
-use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::interval;
 
 /// The first 16 bytes of every `SQLite` 3 database file
@@ -19,35 +21,27 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// journal, a write-ahead log, and the log's shared-memory index
 const FILES_BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
 
-/// `SQLite`'s extended result code `SQLITE_READONLY_ROLLBACK`, as sqlx reports it
-const SQLITE_READONLY_ROLLBACK: &str = "776";
-
-/// `SQLite`'s result code `SQLITE_INTERRUPT`, as sqlx reports it
-const SQLITE_INTERRUPT: &str = "9";
-
 /// How much processor time idig may spend reading a backup's Manifest.db,
 /// from when it is opened
 ///
 /// A crafted Manifest.db can make a query run until it is stopped (#157).
-/// `Files` can be a view over a recursive query that never ends, or a
-/// virtual table whose module runs queries of its own. It can have columns
-/// computed each time they are read, and a single call of `instr`, `replace`
-/// or `trim` on long values can take days. Checking the schema for all of
-/// these is fragile, as `SQLite` prepares and connects other objects while it
-/// answers. So reading gives up once idig has spent this much processor time
-/// since it opened the database. Opening a Manifest.db of a million files
-/// and listing every file in it takes about five seconds of it on a recent
-/// Mac, so the limit leaves about sixty times as much room. A real backup
-/// that is far larger, or a slow computer, should not reach it.
+/// `Files` can have columns computed each time they are read, and a single
+/// call of `instr`, `replace` or `trim` on long values can take days.
+/// Checking the schema for all of these is fragile, as `SQLite` prepares
+/// and connects other objects while it answers. So reading gives up once
+/// idig has spent this much processor time since it opened the database.
+/// Opening a Manifest.db of a million files and listing every file in it
+/// takes about five seconds of it on a recent Mac, so the limit leaves
+/// about sixty times as much room. A real backup that is far larger, or a
+/// slow computer, should not reach it.
 ///
 /// Time spent waiting for the disk does not count, so a large backup on a
 /// slow disk or a network share is read as before.
 ///
-/// The limit bounds time, not memory: a search collects every row it reads,
-/// and a query that never ends can return many cheap rows before the limit
-/// is reached (#169). It covers only the queries, not the property lists
-/// that idig parses from what they return, such as each file's `file`
-/// value (#170).
+/// The limit bounds time, not memory. Memory is bounded by [`LIMITS`], by
+/// [`HEAP_LIMIT`], and by the size of the file for what a search keeps
+/// (#169). It covers only the queries, not the property lists that idig
+/// parses from what they return, such as each file's `file` value (#170).
 const READ_TIME_LIMIT: Duration = Duration::from_secs(300);
 
 /// How many `SQLite` instructions run between its checks of the time limit
@@ -61,6 +55,63 @@ const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more pro
                         than a backup needs. A crafted backup can make it run until it is \
                         stopped.";
 
+/// Limits on what the database may hold, following `SQLite`'s advice for
+/// databases from someone else (<https://www.sqlite.org/security.html>)
+///
+/// Finder's `Manifest.db` has two tables of at most five columns, a few
+/// indexes, and rows of a path and a keyed archive of a few KiB. Each limit
+/// leaves room for far more, while a crafted file that goes past one fails
+/// to open or to be read, rather than making `SQLite` use memory or time in
+/// proportion to it:
+/// - the length of a value: 16 MiB;
+/// - the length of a statement, including those of the schema: 1 MiB;
+/// - the number of columns in a table, an index or a result: 100;
+/// - the depth of an expression, as in a column computed from others: 100.
+///   A search has at most four conditions, so its own query needs about ten;
+/// - the number of tables, indexes and triggers in the schema: 1000;
+/// - no attached databases. idig attaches none, and this keeps it so.
+const LIMITS: [(Limit, i32); 6] = [
+    (Limit::SQLITE_LIMIT_LENGTH, 16 << 20),
+    (Limit::SQLITE_LIMIT_SQL_LENGTH, 1 << 20),
+    (Limit::SQLITE_LIMIT_COLUMN, 100),
+    (Limit::SQLITE_LIMIT_EXPR_DEPTH, 100),
+    (Limit::SQLITE_LIMIT_SCHEMA, 1000),
+    (Limit::SQLITE_LIMIT_ATTACHED, 0),
+];
+
+/// The most memory, in bytes, that `SQLite` may hold at once in idig
+///
+/// Reading Finder's `Manifest.db` takes a few MiB of it: the page cache, the
+/// schema, and the row being read. A crafted file can make `SQLite` hold far
+/// more, as its pages can share their contents: statistics that are loaded
+/// with the schema, such as the samples in `sqlite_stat4`, or what `SQLite`
+/// collects to answer a query. Past the limit, reading fails with "out of
+/// memory" instead (#169). It leaves room for several values of the length
+/// that [`LIMITS`] allows. It holds for the whole process, which opens one
+/// database.
+///
+/// The rows that a search keeps are idig's own memory, which this does not
+/// bound. `FileRepositoryImpl` bounds them by the size of the file.
+const HEAP_LIMIT: i64 = 256 << 20;
+
+/// Settings that make a crafted database fail to open or to be read,
+/// rather than run code of its own, following `SQLite`'s advice
+///
+/// - Defensive mode refuses statements that can corrupt the file, such as
+///   writes to the schema. idig opens it read-only anyway.
+/// - Views are refused: a backup's `Files` is a table, and a view in its
+///   place made a query that never ends (#148, #153), or one that ended
+///   early (#194). Triggers are refused too. They run only on writes, which
+///   a read-only connection never makes.
+/// - The schema is not trusted, so that functions and virtual tables that
+///   `SQLite` does not mark as harmless cannot be used from it.
+const DB_CONFIG: [(DbConfig, bool); 4] = [
+    (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+    (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
+    (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+    (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+];
+
 /// Runs `read`, which reads the database, and gives up on it once idig's
 /// processor time has passed `deadline`, giving `None`
 ///
@@ -70,10 +121,6 @@ const TOO_LONG: &str = "Reading Manifest.db was stopped, as it took far more pro
 /// while `read` waits for `SQLite`, and then gives up without waiting for the
 /// instruction to end. `SQLite` goes on until it does, and stops at its next
 /// check. idig exits on the error, which ends it.
-///
-/// While rows keep coming, `read` may not wait, so that this check does not
-/// run. `SQLite` is then going through its instructions, and checks the
-/// deadline itself.
 async fn until_deadline<T>(deadline: Duration, read: impl Future<Output = T>) -> Option<T> {
     let passed = async {
         let mut checks = interval(WAIT_CHECK_INTERVAL);
@@ -82,9 +129,10 @@ async fn until_deadline<T>(deadline: Duration, read: impl Future<Output = T>) ->
         }
     };
     // `read` comes first, so that it wins if both are ready.
-    match select(pin!(read), pin!(passed)).await {
-        Either::Left((output, _)) => Some(output),
-        Either::Right(((), _)) => None,
+    tokio::select! {
+        biased;
+        output = read => Some(output),
+        () = passed => None,
     }
 }
 
@@ -97,17 +145,74 @@ fn processor_time() -> Duration {
     )
 }
 
+/// Why a read of the database gave no result
+#[derive(Debug)]
+enum Failure {
+    /// idig's processor time passed the deadline while it waited
+    TooLong,
+    /// The read failed, as `SQLite` or the read itself reported
+    Read(anyhow::Error),
+}
+
+/// Runs `job` on a thread of its own, and waits for its result until idig's
+/// processor time passes `deadline`
+///
+/// The thread is what lets idig give up on an instruction that `SQLite`
+/// cannot interrupt (#157): this waits for it, and checks the deadline
+/// while it waits. Once the deadline has passed, the thread is left
+/// running, and ends when idig exits. #196 proposed running the query on
+/// the calling thread, which could not give up on such an instruction.
+///
+/// A panic in `job` is a panic here too, so that a failed read can never
+/// look like one that found nothing (#196).
+async fn on_worker<T: Send + 'static>(
+    deadline: Duration,
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Failure> {
+    let (sender, receiver) = oneshot::channel();
+    // Not a task of the runtime, which would wait for the job at shutdown.
+    let worker = thread::Builder::new()
+        .name("Manifest.db".to_owned())
+        .spawn(move || {
+            // Nothing waits for the result once the deadline has passed.
+            drop(sender.send(job()));
+        })
+        .map_err(|error| {
+            Failure::Read(anyhow::Error::new(error).context("Failed to start reading Manifest.db"))
+        })?;
+    match until_deadline(deadline, receiver).await {
+        None => Err(Failure::TooLong),
+        Some(Ok(result)) => result.map_err(Failure::Read),
+        // The thread ended without sending its result, so `job` panicked.
+        Some(Err(_)) => match worker.join() {
+            Err(payload) => panic::resume_unwind(payload),
+            Ok(()) => Err(Failure::Read(anyhow::anyhow!(
+                "Reading Manifest.db ended without a result"
+            ))),
+        },
+    }
+}
+
+/// A backup's `Manifest.db`, open for reading
+///
+/// It can only be read through [`DatabaseConnection::read`], which runs
+/// every query under the time limit.
 pub struct DatabaseConnection {
-    connection: SeaOrmConnection,
-    /// The processor time of idig after which reading gives up, if any
-    deadline: Option<Duration>,
+    /// The connection, which only worker threads use, one at a time
+    connection: Arc<Mutex<Connection>>,
+    /// The processor time of idig after which reading gives up
+    deadline: Duration,
+    /// The database's file name, as `SQLite` opened it
+    file_name: PathBuf,
+    /// How many bytes the database and its write-ahead log held
+    stored_bytes: u64,
 }
 
 impl DatabaseConnection {
     /// Opens the `SQLite` database at `path`
     ///
-    /// The path is passed as a file name rather than in a `sqlite://` URL, so
-    /// characters such as `?`, `#` and `%` in folder names need no escaping.
+    /// The path is passed as an absolute file name, so characters such as
+    /// `?`, `#` and `%` in folder names need no escaping.
     ///
     /// Reading it gives up once idig has spent `READ_TIME_LIMIT` of processor
     /// time since it was opened.
@@ -116,21 +221,21 @@ impl DatabaseConnection {
     ///
     /// Returns an error if the path cannot be made absolute or the database
     /// cannot be opened
+    ///
+    /// # Panics
+    ///
+    /// Panics if opening the database panics
     #[inline]
-    pub async fn open(path: &Path) -> Result<Self, DbErr> {
+    pub async fn open(path: &Path) -> anyhow::Result<Self> {
         Self::open_within(path, READ_TIME_LIMIT).await
     }
 
     /// Opens the `SQLite` database at `path`, which reading gives up on once
     /// idig has spent `limit` of processor time since it was opened
-    pub(crate) async fn open_within(path: &Path, limit: Duration) -> Result<Self, DbErr> {
+    pub(crate) async fn open_within(path: &Path, limit: Duration) -> anyhow::Result<Self> {
         let deadline = processor_time().saturating_add(limit);
-        let file_name = plain_file_name(path).map_err(|error| {
-            DbErr::Conn(RuntimeErr::Internal(format!(
-                "Failed to resolve {}: {error}",
-                path.display()
-            )))
-        })?;
+        let file_name = plain_file_name(path)
+            .with_context(|| format!("Failed to resolve {}", path.display()))?;
         // Finder stores a regular file here, and only regular files beside
         // it. SQLite would follow a link here, and read the journal beside
         // its target (#145). It would wait for a writer to open a pipe here
@@ -141,72 +246,34 @@ impl DatabaseConnection {
         // file list, and SQLite would delete a write-ahead log beside it on
         // the first read, even read-only. If nothing is here, SQLite reports
         // it.
-        let check = |candidate: &Path| {
-            open_backup_file(candidate)
-                .map_err(|error| DbErr::Conn(RuntimeErr::Internal(format!("{error:#}"))))
-        };
-        let file = check(&file_name)?;
+        let database = open_backup_file(&file_name)?
+            .map(|file| size_of(&file, &file_name))
+            .transpose()?;
+        let mut stored_bytes = database.unwrap_or_default();
         for suffix in FILES_BESIDE {
             let mut beside = file_name.clone().into_os_string();
             beside.push(suffix);
-            check(Path::new(&beside))?;
+            let beside = PathBuf::from(beside);
+            // Only the log holds pages of the database. SQLite refuses to
+            // read past a journal that holds a change, as `explain` says.
+            if let Some(file) = open_backup_file(&beside)?
+                && suffix == "-wal"
+            {
+                stored_bytes = stored_bytes.saturating_add(size_of(&file, &beside)?);
+            }
         }
-        if file.is_some_and(|file| file.metadata().is_ok_and(|metadata| metadata.len() == 0)) {
-            return Err(DbErr::Conn(RuntimeErr::Internal(format!(
-                "{} is empty",
-                file_name.display()
-            ))));
+        if database == Some(0) {
+            anyhow::bail!("{} is empty", file_name.display());
         }
-        // Read-only, so that reading a backup never changes it: SQLite would
-        // otherwise roll back a journal beside the database, or apply a
-        // write-ahead log to it (#132). Rolling back a journal can also
-        // delete the file the journal names as its "super-journal": any file
-        // before SQLite 3.54, and since then one named and filled like a
-        // super-journal. For a database in write-ahead log
-        // mode, SQLite still adds a `-shm` file and an empty log if they are
-        // missing, rebuilds a stale `-shm` file, and gives an empty log the
-        // database's permissions. None of these hold anything from the
-        // backup, and SQLite expects them there.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the file and the files beside it were checked with `open_backup_file` above"
-        )]
-        let options = SqliteConnectOptions::new()
-            .filename(&file_name)
-            .read_only(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            // SQLite interrupts a query once this returns false. It checks
-            // only between its instructions, which `until_deadline` makes up
-            // for.
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    connection
-                        .lock_handle()
-                        .await?
-                        .set_progress_handler(INSTRUCTIONS_PER_CHECK, move || {
-                            processor_time() < deadline
-                        });
-                    Ok(())
-                })
-            })
-            .connect_with(options)
+        let opened = file_name.clone();
+        let connection = on_worker(deadline, move || open_hardened(&opened, deadline))
             .await
-            .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(Arc::new(error))))?;
-        // SQLite reads the file only when a query runs. Read the schema now,
-        // so that a database it cannot read is reported here. Reading it
-        // also loads the statistics in tables such as `sqlite_stat1`, which
-        // a crafted backup can make compute values that take days (#157).
-        read_within(
-            deadline,
-            &file_name,
-            query("SELECT count(*) FROM sqlite_master").execute(&pool),
-        )
-        .await?;
-        check_names(&pool, &file_name, deadline).await?;
+            .map_err(|failure| explain(&file_name, failure))?;
         Ok(Self {
-            connection: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
-            deadline: Some(deadline),
+            connection: Arc::new(Mutex::new(connection)),
+            deadline,
+            file_name,
+            stored_bytes,
         })
     }
 
@@ -228,118 +295,142 @@ impl DatabaseConnection {
             .is_ok_and(|()| &header != SQLITE_HEADER)
     }
 
+    /// Wraps `connection`, which tests have made, with no time limit, no
+    /// limit on what it holds, and none of the settings of
+    /// [`DatabaseConnection::open`]
     #[cfg(test)]
     #[must_use]
-    #[inline]
-    pub const fn new_from_connection(connection: SeaOrmConnection) -> Self {
+    pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            connection,
-            deadline: None,
+            connection: Arc::new(Mutex::new(connection)),
+            deadline: Duration::MAX,
+            file_name: PathBuf::from(":memory:"),
+            stored_bytes: u64::MAX,
         }
     }
 
-    /// Runs `read`, which reads the database, and gives up on it once idig's
-    /// processor time has passed the deadline, as `until_deadline` does
+    /// How many bytes the database and its write-ahead log held when it was
+    /// opened
+    ///
+    /// Each value that a query of a table reads is stored in them, so the
+    /// values that it returns from one table add up to less than this,
+    /// unless the file is damaged or crafted.
+    #[must_use]
+    #[inline]
+    pub const fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
+    }
+
+    /// Runs `read` on the connection, on a thread of its own, and gives up
+    /// on it once idig's processor time has passed the deadline
+    ///
+    /// This is the only way to read the database, so that every query runs
+    /// under the time limit (#157). `read` returns only once it has read
+    /// all it needs, so that a read that stopped early is an error, never a
+    /// shorter result (#194). An error from `SQLite` is a failure of the
+    /// whole read: `read` keeps what it finds wrong with a single row in its
+    /// result instead (#148).
     ///
     /// # Errors
     ///
     /// Returns the error from `read`, or one that the deadline has passed
+    ///
+    /// # Panics
+    ///
+    /// Panics if `read` panics
     #[inline]
-    pub async fn within_limit<T>(
+    pub async fn read<T: Send + 'static>(
         &self,
-        read: impl Future<Output = anyhow::Result<T>>,
+        read: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let Some(deadline) = self.deadline else {
-            return read.await;
-        };
-        until_deadline(deadline, read)
-            .await
-            .unwrap_or_else(|| Err(anyhow::anyhow!(TOO_LONG)))
+        let connection = Arc::clone(&self.connection);
+        on_worker(self.deadline, move || {
+            // A read that panicked ended idig, or the test that ran it.
+            let connection = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            read(&connection)
+        })
+        .await
+        .map_err(|failure| explain(&self.file_name, failure))
     }
+}
 
-    #[must_use]
-    #[inline]
-    pub const fn get_connection(&self) -> &SeaOrmConnection {
-        &self.connection
+/// Returns the size of `file`, which was opened at `path`
+fn size_of(file: &fs::File, path: &Path) -> anyhow::Result<u64> {
+    Ok(file
+        .metadata()
+        .with_context(|| format!("Failed to check {}", path.display()))?
+        .len())
+}
+
+/// Opens the `SQLite` database at `file_name`, read-only and with the
+/// settings that `SQLite` advises for a database from someone else, and
+/// reads its schema
+///
+/// `SQLite` interrupts a query once idig's processor time has passed
+/// `deadline`. It checks only between its instructions, which
+/// [`on_worker`] makes up for.
+fn open_hardened(file_name: &Path, deadline: Duration) -> anyhow::Result<Connection> {
+    // Read-only, so that reading a backup never changes it: SQLite would
+    // otherwise roll back a journal beside the database, or apply a
+    // write-ahead log to it (#132). Rolling back a journal can also
+    // delete the file the journal names as its "super-journal": any file
+    // before SQLite 3.54, and since then one named and filled like a
+    // super-journal. For a database in write-ahead log mode, SQLite still
+    // adds a `-shm` file and an empty log if they are missing, rebuilds a
+    // stale `-shm` file, and gives an empty log the database's
+    // permissions. None of these hold anything from the backup, and SQLite
+    // expects them there.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the file and the files beside it were checked with `open_backup_file` in `open_within`"
+    )]
+    let mut connection = Connection::open_with_flags(file_name, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // All of these take effect before anything reads the file, which
+    // SQLite does only once a statement needs the schema.
+    connection.progress_handler(
+        INSTRUCTIONS_PER_CHECK,
+        Some(move || processor_time() >= deadline),
+    )?;
+    for (config, on) in DB_CONFIG {
+        connection.set_db_config(config, on)?;
     }
+    for (limit, value) in LIMITS {
+        connection.set_limit(limit, value)?;
+    }
+    // A damaged or crafted page is reported rather than read past, and the
+    // file is read rather than mapped into memory, where an error reading it
+    // would end idig.
+    connection.pragma_update(None, "cell_size_check", true)?;
+    connection.pragma_update(None, "mmap_size", 0)?;
+    connection.pragma_update(None, "hard_heap_limit", HEAP_LIMIT)?;
+    // SQLite reads the file only when a query runs. Read the schema now, so
+    // that a database it cannot read is reported here. Reading it also
+    // loads the statistics in tables such as `sqlite_stat1`, which a
+    // crafted backup can make compute values that take days (#157).
+    connection.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    // SQLite converts text in UTF-16 to UTF-8 as it reads it, which can make
+    // it longer than in the file, and the limit on what a search keeps
+    // relies on the opposite (#169).
+    let encoding: String = connection.pragma_query_value(None, "encoding", |row| row.get(0))?;
+    anyhow::ensure!(
+        encoding == "UTF-8",
+        "{} is encoded in {encoding}, which Finder never uses. idig reads only databases \
+         in UTF-8.",
+        file_name.display()
+    );
+    Ok(connection)
 }
 
 /// Returns `path` in a form that `SQLite` always takes as a plain file name
 ///
-/// sqlx opens databases with `SQLITE_OPEN_URI`, so `SQLite` reads a name that
-/// starts with `file:` as a URI, with a query after `?`. An absolute path
-/// never starts with `file:`.
+/// The bundled `SQLite` is built to read a name that starts with `file:` as
+/// a URI, with a query after `?`, whatever the flags it is opened with. An
+/// absolute path never starts with `file:`.
 fn plain_file_name(path: &Path) -> io::Result<PathBuf> {
     path::absolute(path)
 }
 
-/// Waits for `read` of the database at `file_name` until `deadline`, and
-/// explains its error
-async fn read_within<T>(
-    deadline: Duration,
-    file_name: &Path,
-    read: impl Future<Output = Result<T, Error>>,
-) -> Result<T, DbErr> {
-    until_deadline(deadline, read)
-        .await
-        .ok_or_else(|| DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned())))?
-        .map_err(|error| read_error(file_name, error))
-}
-
-/// A row of `sqlite_master`, as bytes
-type SchemaRow = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
-
-/// Refuses the database at `file_name` if its schema holds a name that is
-/// not valid UTF-8
-///
-/// sqlx 0.9 panics in its worker on such a table, column or type name, and
-/// the query then ends as if it had found no rows. The names all come from
-/// the schema, read here through expressions, for which sqlx looks up no
-/// names. A database in UTF-16 would need its names converted before they
-/// could be checked, so it is refused too. `SQLite` uses UTF-8 unless asked
-/// otherwise.
-async fn check_names(pool: &SqlitePool, file_name: &Path, deadline: Duration) -> Result<(), DbErr> {
-    let refuse = |problem: &str| {
-        DbErr::Conn(RuntimeErr::Internal(format!(
-            "{} {problem}",
-            file_name.display()
-        )))
-    };
-    let encoding: Vec<u8> = read_within(
-        deadline,
-        file_name,
-        query_scalar("PRAGMA encoding").fetch_one(pool),
-    )
-    .await?;
-    if encoding != b"UTF-8" {
-        return Err(refuse(
-            "is encoded in UTF-16. idig reads only databases in UTF-8, which SQLite \
-             uses unless asked otherwise.",
-        ));
-    }
-    // Each column on its own: bytes that are not valid UTF-8 at the end of
-    // one could be at the start of the next.
-    let rows: Vec<SchemaRow> = read_within(
-        deadline,
-        file_name,
-        query_as("SELECT CAST(name AS BLOB), CAST(tbl_name AS BLOB), CAST(sql AS BLOB) FROM sqlite_master")
-            .fetch_all(pool),
-    )
-    .await?;
-    if rows
-        .iter()
-        .flat_map(|(name, table, sql)| [name, table, sql])
-        .flatten()
-        .any(|text| str::from_utf8(text).is_err())
-    {
-        return Err(refuse(
-            "holds a table, column or type name that is not valid UTF-8",
-        ));
-    }
-    Ok(())
-}
-
-/// Explains `error` from the first read of the database at `file_name`
+/// Explains `failure`, from reading the database at `file_name`
 ///
 /// A read-only connection fails with `SQLITE_READONLY_ROLLBACK` when a
 /// journal beside the database may hold a change that was never finished.
@@ -350,42 +441,34 @@ async fn check_names(pool: &SqlitePool, file_name: &Path, deadline: Duration) ->
 ///
 /// The error does not suggest rolling the journal back with another tool:
 /// in a crafted backup, that could delete a file the journal names.
-fn read_error(file_name: &Path, error: Error) -> DbErr {
-    if let Error::Database(database_error) = &error
-        && database_error.code().as_deref() == Some(SQLITE_READONLY_ROLLBACK)
-    {
-        let database = fs::canonicalize(file_name).unwrap_or_else(|_| file_name.to_path_buf());
-        return DbErr::Conn(RuntimeErr::Internal(format!(
-            "{name}-journal may hold an unfinished change to {name}, for example from \
-             an interrupted backup, which SQLite would roll back before reading. idig \
-             reads backups without changing them. If this is a backup that Finder made, \
-             backing up the device again should finish or undo the change.",
-            name = database.display()
-        )));
-    }
-    if let Error::Database(database_error) = &error
-        && database_error.code().as_deref() == Some(SQLITE_INTERRUPT)
-    {
-        return DbErr::Conn(RuntimeErr::Internal(TOO_LONG.to_owned()));
-    }
-    DbErr::Conn(RuntimeErr::SqlxError(Arc::new(error)))
-}
-
-/// Explains `error`, from reading a row, if the time limit interrupted the
-/// query, or returns it
-#[must_use]
-#[inline]
-pub fn explain_read_error(error: DbErr) -> anyhow::Error {
-    let DbErr::Query(RuntimeErr::SqlxError(sqlx_error)) = &error else {
-        return error.into();
+fn explain(file_name: &Path, failure: Failure) -> anyhow::Error {
+    let error = match failure {
+        Failure::TooLong => return anyhow::anyhow!(TOO_LONG),
+        Failure::Read(error) => error,
     };
-    let Error::Database(database_error) = sqlx_error.as_ref() else {
-        return error.into();
+    // Errors of idig's own say what they are about.
+    let Some(sqlite) = error.downcast_ref::<rusqlite::Error>() else {
+        return error;
     };
-    if database_error.code().as_deref() == Some(SQLITE_INTERRUPT) {
-        return anyhow::anyhow!(TOO_LONG);
+    let code = sqlite
+        .sqlite_error()
+        .map(|code| (code.code, code.extended_code.get()));
+    match code {
+        Some((ErrorCode::OperationInterrupted, _)) => anyhow::anyhow!(TOO_LONG),
+        Some((_, ffi::SQLITE_READONLY_ROLLBACK)) => {
+            let database = fs::canonicalize(file_name).unwrap_or_else(|_| file_name.to_path_buf());
+            anyhow::anyhow!(
+                "{name}-journal may hold an unfinished change to {name}, for example from \
+                 an interrupted backup, which SQLite would roll back before reading. idig \
+                 reads backups without changing them. If this is a backup that Finder made, \
+                 backing up the device again should finish or undo the change.",
+                name = database.display()
+            )
+        }
+        // SQLite's message, without the description of its code that
+        // rusqlite gives as its cause, such as "SQL logic error"
+        _ => anyhow::anyhow!("{sqlite}").context(format!("Failed to read {}", file_name.display())),
     }
-    error.into()
 }
 
 #[cfg(test)]
@@ -395,28 +478,44 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use predicates::path;
-    use sea_orm::sqlx::{Connection as _, SqliteConnection, raw_sql};
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::process::Command;
+    use tokio::time::timeout;
+
+    /// Creates or changes the database at `path` with `sql`, on a connection
+    /// with `SQLite`'s defaults
+    fn write(path: &Path, sql: &str) -> anyhow::Result<()> {
+        let writer = Connection::open(path)?;
+        writer.execute_batch(sql)?;
+        writer.close().map_err(|(_, error)| error)?;
+        Ok(())
+    }
+
+    /// Reads `name` from the only row of `marker`, then closes the connection
+    async fn read_marker(connection: DatabaseConnection) -> anyhow::Result<String> {
+        connection
+            .read(|connection| {
+                Ok(connection.query_row("SELECT name FROM marker", [], |row| row.get(0))?)
+            })
+            .await
+    }
+
+    /// The error that opening the database at `path` gives, as idig shows it
+    async fn open_error(path: &Path) -> String {
+        DatabaseConnection::open(path)
+            .await
+            .err()
+            .map_or_default(|error| format!("{error:#}"))
+    }
 
     #[tokio::test]
     async fn test_open_accepts_any_file_name() -> anyhow::Result<()> {
-        use anyhow::Context as _;
-        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
         let dir = TempDir::new()?;
         let original = dir.child("original.db");
-        // Created through options too: a URL would break if `$TMPDIR` held `?`.
-        let setup = SqlitePoolOptions::new()
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(original.path())
-                    .create_if_missing(true),
-            )
-            .await?;
-        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
-            .execute(&setup)
-            .await?;
-        setup.close().await;
+        write(
+            original.path(),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
 
         // Characters with a meaning in URLs, as in a backup folder's name
         for name in ["iPhone?old", "iPhone%41", "iPhone#1", "iPhone 2"] {
@@ -425,28 +524,10 @@ mod tests {
             fs::copy(original.path(), path.path())?;
 
             let connection = DatabaseConnection::open(path.path()).await?;
-            let row = connection
-                .get_connection()
-                .query_one_raw(Statement::from_string(
-                    DbBackend::Sqlite,
-                    "SELECT name FROM marker",
-                ))
-                .await?
-                .context("no row")?;
 
-            assert_eq!(row.try_get::<String>("", "name")?, "found", "{name}");
+            assert_eq!(read_marker(connection).await?, "found", "{name}");
         }
         Ok(())
-    }
-
-    /// Opens a single connection to the database at `path`, creating it
-    async fn connect_writer(path: &Path) -> anyhow::Result<SqliteConnection> {
-        Ok(SqliteConnection::connect_with(
-            &SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
-        .await?)
     }
 
     /// Copies each of `names` from `from` to `to`
@@ -479,38 +560,28 @@ mod tests {
 
     /// Writes `Manifest.db` and `Manifest.db-journal` into `dir` as they are
     /// in the middle of a transaction whose change has reached the database
-    async fn write_interrupted_change(dir: &Path) -> anyhow::Result<()> {
+    fn write_interrupted_change(dir: &Path) -> anyhow::Result<()> {
         let source = TempDir::new()?;
         let database = source.path().join("Manifest.db");
-        let mut setup = connect_writer(&database).await?;
-        raw_sql(
+        write(
+            &database,
             "CREATE TABLE marker (name TEXT, data BLOB);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
              INSERT INTO marker SELECT 'before', zeroblob(1000) FROM n;",
-        )
-        .execute(&mut setup)
-        .await?;
-        setup.close().await?;
+        )?;
         // A cache of one page makes the change spill into the database file
-        // before it is committed. The bundled SQLite puts the page caches of
-        // a process's connections in one group, which evicts pages only once
-        // the group as a whole is full. So while other tests' connections are
-        // open, a connection that has read the pages may keep them all,
-        // change them where they are, and never spill. This one has read
-        // none, so it reads each page as it changes it, which spills the ones
-        // changed before.
-        let mut writer = connect_writer(&database).await?;
-        raw_sql(
+        // before it is committed: the writer is new, so it reads each page
+        // as it changes it, which pushes the ones changed before out.
+        let writer = Connection::open(&database)?;
+        writer.execute_batch(
             "PRAGMA cache_size = 1;
              BEGIN;
              UPDATE marker SET name = 'after', data = randomblob(1000);",
-        )
-        .execute(&mut writer)
-        .await?;
+        )?;
         // A copy taken now has the half-written database and its journal.
         copy_files(source.path(), dir, &["Manifest.db", "Manifest.db-journal"])?;
-        raw_sql("ROLLBACK").execute(&mut writer).await?;
-        writer.close().await?;
+        writer.execute_batch("ROLLBACK")?;
+        writer.close().map_err(|(_, error)| error)?;
         // SQLite writes the journal's header once it has spilled, and rolls
         // back only a journal with one.
         let journal = fs::read(dir.join("Manifest.db-journal"))?;
@@ -521,32 +592,15 @@ mod tests {
         Ok(())
     }
 
-    /// Reads `name` from the only row of `marker`, then closes the connection
-    async fn read_marker(connection: DatabaseConnection) -> anyhow::Result<String> {
-        use anyhow::Context as _;
-        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
-        let row = connection
-            .get_connection()
-            .query_one_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                "SELECT name FROM marker",
-            ))
-            .await?
-            .context("no row")?;
-        connection.get_connection().close_by_ref().await?;
-        Ok(row.try_get::<String>("", "name")?)
-    }
-
     /// Reading a backup leaves its folder exactly as it was
     #[tokio::test]
     async fn test_open_leaves_the_database_unchanged() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         let db = dir.child("Manifest.db");
-        let mut writer = connect_writer(db.path()).await?;
-        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
-            .execute(&mut writer)
-            .await?;
-        writer.close().await?;
+        write(
+            db.path(),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
         let before = snapshot(dir.path())?;
 
         let connection = DatabaseConnection::open(db.path()).await?;
@@ -563,12 +617,11 @@ mod tests {
     async fn test_open_reports_an_unfinished_change_without_rolling_it_back() -> anyhow::Result<()>
     {
         let backup = TempDir::new()?;
-        write_interrupted_change(backup.path()).await?;
+        write_interrupted_change(backup.path())?;
         let before = snapshot(backup.path())?;
 
-        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+        let error = open_error(&backup.path().join("Manifest.db")).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("Manifest.db-journal"), "{error}");
         assert!(error.contains("unfinished change"), "{error}");
         assert_eq!(snapshot(backup.path())?, before);
@@ -585,14 +638,13 @@ mod tests {
     /// `super_journal` lists the journal, as `SQLite` 3.54 and later require
     /// before they delete it. They also require its name to end in
     /// `SUPER_JOURNAL_SUFFIX`.
-    async fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
+    fn write_journal_naming(dir: &Path, super_journal: &Path) -> anyhow::Result<()> {
         use std::ffi::c_char;
         const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-        let mut writer = connect_writer(&dir.join("Manifest.db")).await?;
-        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
-            .execute(&mut writer)
-            .await?;
-        writer.close().await?;
+        write(
+            &dir.join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
         // The journal ends with the name, its length, its checksum and the
         // magic number. SQLite sums the name as C `char`s, which are signed
         // on some platforms.
@@ -631,44 +683,48 @@ mod tests {
         let control = dir.child(format!("control{SUPER_JOURNAL_SUFFIX}"));
         let control_backup = dir.child("control");
         control_backup.create_dir_all()?;
-        write_journal_naming(control_backup.path(), control.path()).await?;
+        write_journal_naming(control_backup.path(), control.path())?;
         control.assert(path::exists());
-        let mut writer = connect_writer(&control_backup.path().join("Manifest.db")).await?;
-        raw_sql("SELECT count(*) FROM marker")
-            .execute(&mut writer)
-            .await?;
-        writer.close().await?;
+        write(
+            &control_backup.path().join("Manifest.db"),
+            "SELECT count(*) FROM marker",
+        )?;
         control.assert(path::missing());
         let target = dir.child(format!("notes{SUPER_JOURNAL_SUFFIX}"));
         let backup = dir.child("backup");
         backup.create_dir_all()?;
-        write_journal_naming(backup.path(), target.path()).await?;
+        write_journal_naming(backup.path(), target.path())?;
         let before = fs::read(target.path())?;
 
-        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+        let error = open_error(&backup.path().join("Manifest.db")).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("may hold an unfinished change"), "{error}");
         assert_eq!(fs::read(target.path())?, before);
         Ok(())
     }
 
-    /// A database in UTF-16 is refused, as its names would need converting
-    /// before they could be checked for sqlx
+    /// A database in UTF-16 is refused: `SQLite` converts its text to UTF-8,
+    /// where it can be longer than in the file, and the limit on what a
+    /// search keeps relies on the opposite (#169)
     #[tokio::test]
     async fn test_open_refuses_a_database_in_utf16() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         let path = dir.path().join("Manifest.db");
-        let mut writer = connect_writer(&path).await?;
-        raw_sql("PRAGMA encoding = 'UTF-16le'; CREATE TABLE Files (fileID TEXT);")
-            .execute(&mut writer)
-            .await?;
-        writer.close().await?;
+        write(
+            &path,
+            "PRAGMA encoding = 'UTF-16le'; CREATE TABLE Files (fileID TEXT);",
+        )?;
 
-        let result = DatabaseConnection::open(&path).await;
+        let error = open_error(&path).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
-        assert!(error.contains("is encoded in UTF-16"), "{error}");
+        assert_eq!(
+            error,
+            format!(
+                "{} is encoded in UTF-16le, which Finder never uses. idig reads only \
+                 databases in UTF-8.",
+                path.display()
+            )
+        );
         Ok(())
     }
 
@@ -683,9 +739,8 @@ mod tests {
             .write_binary(b"committed changes")?;
         let before = snapshot(dir.path())?;
 
-        let result = DatabaseConnection::open(&dir.path().join("Manifest.db")).await;
+        let error = open_error(&dir.path().join("Manifest.db")).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("is empty"), "{error}");
         assert_eq!(snapshot(dir.path())?, before);
         Ok(())
@@ -699,14 +754,13 @@ mod tests {
     async fn test_open_names_the_journal_in_a_linked_backup_folder() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
         let target = TempDir::new()?;
-        write_interrupted_change(target.path()).await?;
+        write_interrupted_change(target.path())?;
         let links = TempDir::new()?;
         let backup = links.path().join("backup");
         symlink(target.path(), &backup)?;
 
-        let result = DatabaseConnection::open(&backup.join("Manifest.db")).await;
+        let error = open_error(&backup.join("Manifest.db")).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
         let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
         assert!(error.contains(&journal.display().to_string()), "{error}");
         Ok(())
@@ -728,11 +782,7 @@ mod tests {
         for (suffix, pipe) in [("-journal", true), ("-wal", false), ("-shm", false)] {
             let dir = TempDir::new()?;
             let database = dir.path().join("Manifest.db");
-            let mut writer = connect_writer(&database).await?;
-            raw_sql("CREATE TABLE marker (value TEXT)")
-                .execute(&mut writer)
-                .await?;
-            writer.close().await?;
+            write(&database, "CREATE TABLE marker (value TEXT)")?;
             let beside = dir.path().join(format!("Manifest.db{suffix}"));
             if pipe {
                 assert!(Command::new("mkfifo").arg(&beside).status()?.success());
@@ -744,10 +794,7 @@ mod tests {
             // it the runtime that runs the test.
             let error = without_blocking(move || -> anyhow::Result<String> {
                 let runtime = Builder::new_current_thread().enable_all().build()?;
-                Ok(runtime
-                    .block_on(DatabaseConnection::open(&database))
-                    .err()
-                    .map_or_default(|error| error.to_string()))
+                Ok(runtime.block_on(open_error(&database)))
             })??;
 
             let expected = if pipe {
@@ -769,7 +816,7 @@ mod tests {
     async fn test_open_refuses_a_linked_database() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
         let target = TempDir::new()?;
-        write_interrupted_change(target.path()).await?;
+        write_interrupted_change(target.path())?;
         let before = snapshot(target.path())?;
         let backup = TempDir::new()?;
         symlink(
@@ -777,9 +824,8 @@ mod tests {
             backup.path().join("Manifest.db"),
         )?;
 
-        let result = DatabaseConnection::open(&backup.path().join("Manifest.db")).await;
+        let error = open_error(&backup.path().join("Manifest.db")).await;
 
-        let error = result.err().map_or_default(|error| error.to_string());
         assert!(error.contains("is a symbolic link"), "{error}");
         assert_eq!(snapshot(target.path())?, before);
         Ok(())
@@ -787,31 +833,35 @@ mod tests {
 
     /// Changes in a write-ahead log beside the database are read, and the log
     /// is not written back into the database. `SQLite` may add a `-shm` file,
-    /// which only coordinates readers.
+    /// which only coordinates readers. The log counts towards what the
+    /// database holds.
     #[tokio::test]
     async fn test_open_reads_a_write_ahead_log_without_applying_it() -> anyhow::Result<()> {
         let source = TempDir::new()?;
         let backup = TempDir::new()?;
-        let mut writer = connect_writer(&source.path().join("Manifest.db")).await?;
-        raw_sql(
+        let writer = Connection::open(source.path().join("Manifest.db"))?;
+        writer.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 0;
              CREATE TABLE marker (name TEXT);
              INSERT INTO marker VALUES ('in the log');",
-        )
-        .execute(&mut writer)
-        .await?;
+        )?;
         // Copied while the writer is open, before closing it applies the log.
         copy_files(
             source.path(),
             backup.path(),
             &["Manifest.db", "Manifest.db-wal"],
         )?;
-        writer.close().await?;
+        writer.close().map_err(|(_, error)| error)?;
         let before = snapshot(backup.path())?;
 
         let connection = DatabaseConnection::open(&backup.path().join("Manifest.db")).await?;
 
+        let stored: u64 = before
+            .iter()
+            .map(|(_, len, _)| u64::try_from(*len))
+            .sum::<Result<_, _>>()?;
+        assert_eq!(connection.stored_bytes(), stored);
         assert_eq!(read_marker(connection).await?, "in the log");
         let after = snapshot(backup.path())?
             .into_iter()
@@ -828,19 +878,17 @@ mod tests {
     async fn test_open_reads_a_database_in_write_ahead_log_mode() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         let db = dir.child("Manifest.db");
-        let mut writer = connect_writer(db.path()).await?;
-        raw_sql(
+        write(
+            db.path(),
             "PRAGMA journal_mode = WAL;
              CREATE TABLE marker (name TEXT);
              INSERT INTO marker VALUES ('found');",
-        )
-        .execute(&mut writer)
-        .await?;
-        writer.close().await?;
+        )?;
         let before = snapshot(dir.path())?;
 
         let connection = DatabaseConnection::open(db.path()).await?;
 
+        assert_eq!(connection.stored_bytes(), fs::metadata(db.path())?.len());
         assert_eq!(read_marker(connection).await?, "found");
         let after = snapshot(dir.path())?;
         assert_eq!(after.first(), before.first());
@@ -863,17 +911,16 @@ mod tests {
         let dir = parent.child("backup");
         dir.create_dir_all()?;
         let db = dir.child("Manifest.db");
-        let mut writer = connect_writer(db.path()).await?;
-        raw_sql("CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');")
-            .execute(&mut writer)
-            .await?;
-        writer.close().await?;
+        write(
+            db.path(),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
         fs::set_permissions(db.path(), fs::Permissions::from_mode(0o400))?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))?;
 
         let read = match DatabaseConnection::open(db.path()).await {
             Ok(connection) => read_marker(connection).await,
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         };
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
 
@@ -964,45 +1011,167 @@ mod tests {
         Ok(())
     }
 
-    /// `SQLite` interrupts a query once idig's processor time has passed the
-    /// deadline, which the search reports as such (#157)
-    ///
-    /// The query reads `Files` without `within_limit`, so only `SQLite`'s own
-    /// check can stop it.
+    /// Each setting of `open_hardened`, as `SQLite` reports it
     #[tokio::test]
-    async fn test_open_interrupts_a_query_that_runs_too_long() -> anyhow::Result<()> {
-        use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
-        use tokio::time::timeout;
+    async fn test_open_applies_the_settings_for_untrusted_databases() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
-        let path = dir.child("Manifest.db");
-        let mut writer = connect_writer(path.path()).await?;
-        raw_sql(
-            "CREATE VIEW Files AS \
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n",
-        )
-        .execute(&mut writer)
-        .await?;
-        writer.close().await?;
+        let path = dir.path().join("Manifest.db");
+        write(&path, "CREATE TABLE marker (name TEXT)")?;
 
-        let connection =
-            DatabaseConnection::open_within(path.path(), Duration::from_secs(1)).await?;
-        // Only a safety net, so that a failing test ends before cargo-mutants
-        // gives up on it.
-        let count = timeout(
-            Duration::from_secs(10),
-            connection
-                .get_connection()
-                .query_one_raw(Statement::from_string(
-                    DbBackend::Sqlite,
-                    "SELECT count(*) FROM Files",
-                )),
-        )
-        .await?;
+        let connection = DatabaseConnection::open(&path).await?;
+        let settings = connection
+            .read(|connection| {
+                let mut settings = Vec::new();
+                for (name, config) in [
+                    ("defensive", DbConfig::SQLITE_DBCONFIG_DEFENSIVE),
+                    ("enable_view", DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW),
+                    ("enable_trigger", DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER),
+                    ("trusted_schema", DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA),
+                ] {
+                    settings.push((name, i64::from(connection.db_config(config)?)));
+                }
+                for (name, limit) in [
+                    ("length", Limit::SQLITE_LIMIT_LENGTH),
+                    ("sql_length", Limit::SQLITE_LIMIT_SQL_LENGTH),
+                    ("column", Limit::SQLITE_LIMIT_COLUMN),
+                    ("expr_depth", Limit::SQLITE_LIMIT_EXPR_DEPTH),
+                    ("schema", Limit::SQLITE_LIMIT_SCHEMA),
+                    ("attached", Limit::SQLITE_LIMIT_ATTACHED),
+                ] {
+                    settings.push((name, i64::from(connection.limit(limit)?)));
+                }
+                for name in ["cell_size_check", "mmap_size", "hard_heap_limit"] {
+                    settings.push((
+                        name,
+                        connection.pragma_query_value(None, name, |row| row.get(0))?,
+                    ));
+                }
+                Ok(settings)
+            })
+            .await?;
 
-        let error = count
-            .err()
-            .map(|error| explain_read_error(error).to_string());
-        assert_eq!(error.as_deref(), Some(TOO_LONG));
+        assert_eq!(
+            settings,
+            [
+                ("defensive", 1),
+                ("enable_view", 0),
+                ("enable_trigger", 0),
+                ("trusted_schema", 0),
+                ("length", 16_777_216),
+                ("sql_length", 1_048_576),
+                ("column", 100),
+                ("expr_depth", 100),
+                ("schema", 1000),
+                ("attached", 0),
+                ("cell_size_check", 1),
+                ("mmap_size", 0),
+                ("hard_heap_limit", 268_435_456),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A schema that goes past a limit of [`LIMITS`] fails to open, rather
+    /// than make `SQLite` hold it
+    #[tokio::test]
+    async fn test_open_refuses_a_schema_past_the_limits() -> anyhow::Result<()> {
+        let deep = format!(
+            "CREATE TABLE Files (fileID TEXT CHECK (length(fileID) > 0{}))",
+            " + 0".repeat(100)
+        );
+        let wide = format!(
+            "CREATE TABLE Files ({})",
+            (0..101)
+                .map(|column| format!("c{column}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let long = format!(
+            "CREATE TABLE Files (fileID TEXT DEFAULT '{}')",
+            "a".repeat(1 << 20)
+        );
+        let many = (0..1001)
+            .map(|table| format!("CREATE TABLE t{table} (c);"))
+            .collect::<Vec<_>>()
+            .concat();
+        let dir = TempDir::new()?;
+        let mut errors = Vec::new();
+        for (name, schema) in [
+            ("deep", deep),
+            ("wide", wide),
+            ("long", long),
+            ("many", many),
+        ] {
+            let path = dir.path().join(name);
+            write(&path, &format!("BEGIN; {schema}; COMMIT;"))?;
+            let error = open_error(&path).await;
+            errors.push(
+                error
+                    .strip_prefix(&format!("Failed to read {}: ", path.display()))
+                    .unwrap_or(&error)
+                    .to_owned(),
+            );
+        }
+
+        assert_eq!(
+            errors,
+            [
+                "malformed database schema (Files) - Expression tree is too large (maximum \
+                 depth 100)",
+                "malformed database schema (Files) - too many columns on Files",
+                "malformed database schema (Files) - string or blob too big",
+                "too many schema objects",
+            ]
+        );
+        Ok(())
+    }
+
+    /// idig attaches no other database, and the connection allows none
+    #[tokio::test]
+    async fn test_open_allows_no_attached_database() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        write(&path, "CREATE TABLE marker (name TEXT)")?;
+        let connection = DatabaseConnection::open(&path).await?;
+
+        let attached = connection
+            .read(|connection| Ok(connection.execute_batch("ATTACH ':memory:' AS other")?))
+            .await;
+
+        let error = attached.err().map_or_default(|error| format!("{error:#}"));
+        assert_eq!(
+            error,
+            format!(
+                "Failed to read {}: too many attached databases - max 0",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
+    /// `SQLite` interrupts a query once idig's processor time has passed the
+    /// deadline, which is reported as such (#157)
+    ///
+    /// The query runs on this thread, without the check while waiting, so
+    /// only `SQLite`'s own check can stop it. It counts to a million, which
+    /// takes far more than the thousand instructions between checks, and
+    /// would finish without them.
+    #[test]
+    fn test_open_interrupts_a_query_once_the_deadline_has_passed() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        write(&path, "CREATE TABLE marker (name TEXT)")?;
+        let connection = open_hardened(&path, Duration::ZERO)?;
+
+        let count = connection.query_row(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000) \
+             SELECT count(*) FROM n",
+            [],
+            |row| row.get::<_, i64>(0),
+        );
+
+        let error = count.map_err(|error| explain(&path, Failure::Read(error.into())).to_string());
+        assert_eq!(error, Err(TOO_LONG.to_owned()));
         Ok(())
     }
 
@@ -1015,11 +1184,10 @@ mod tests {
     /// the safety net.
     #[tokio::test]
     async fn test_open_gives_up_on_statistics_that_take_too_long() -> anyhow::Result<()> {
-        use tokio::time::timeout;
         let dir = TempDir::new()?;
         let path = dir.child("Manifest.db");
-        let mut writer = connect_writer(path.path()).await?;
-        raw_sql(
+        write(
+            path.path(),
             "CREATE TABLE marker (name TEXT);
              CREATE INDEX marker_name ON marker (name);
              INSERT INTO marker VALUES ('found');
@@ -1029,10 +1197,7 @@ mod tests {
              GENERATED ALWAYS AS (instr(printf(''%.*c'', 6000000, ''a''), \
              printf(''%.*c'', 3000000, ''a'') || ''b'')) VIRTUAL)' \
              WHERE name = 'sqlite_stat1';",
-        )
-        .execute(&mut writer)
-        .await?;
-        writer.close().await?;
+        )?;
 
         // Only a safety net, so that a failing test ends before cargo-mutants
         // gives up on it.
@@ -1044,38 +1209,47 @@ mod tests {
 
         assert_eq!(
             result.err().map(|error| error.to_string()),
-            Some(format!("Connection Error: {TOO_LONG}"))
+            Some(TOO_LONG.to_owned())
         );
         Ok(())
     }
 
-    /// An interrupt while the database is opened is reported as such (#157)
-    ///
-    /// `SQLite` interrupts a query itself when its own check finds that the
-    /// deadline has passed before the check while waiting does. That race
-    /// cannot be arranged here, so the error comes from a connection that
-    /// interrupts every query.
+    /// A panic while reading is a panic of the caller, not a read that found
+    /// nothing (#196)
     #[tokio::test]
-    async fn test_read_error_explains_an_interrupt() -> anyhow::Result<()> {
-        let dir = TempDir::new()?;
-        let path = dir.child("Manifest.db");
-        let mut connection = connect_writer(path.path()).await?;
-        connection
-            .lock_handle()
-            .await?
-            .set_progress_handler(1, || false);
+    #[should_panic(expected = "the read panicked")]
+    async fn test_read_panics_when_the_read_panics() {
+        // Without a connection, nothing panics, and the test fails.
+        let Ok(memory) = Connection::open_in_memory() else {
+            return;
+        };
+        let connection = DatabaseConnection::from_connection(memory);
 
-        let interrupted = query(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
-             SELECT count(*) FROM n",
-        )
-        .execute(&mut connection)
-        .await;
+        let _: anyhow::Result<()> = connection.read(|_| panic!("the read panicked")).await;
+    }
 
-        let error = interrupted
-            .err()
-            .map(|error| read_error(path.path(), error).to_string());
-        assert_eq!(error, Some(format!("Connection Error: {TOO_LONG}")));
+    /// Once the deadline has passed, a read gives up at once, while an
+    /// earlier read may still hold the connection
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test holds the connection, as a read that the deadline ended does"
+    )]
+    async fn test_read_gives_up_once_the_deadline_has_passed() -> anyhow::Result<()> {
+        let connection = DatabaseConnection {
+            deadline: Duration::ZERO,
+            ..DatabaseConnection::from_connection(Connection::open_in_memory()?)
+        };
+        let held = Arc::clone(&connection.connection);
+        let guard = held.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let read = timeout(Duration::from_secs(10), connection.read(|_| Ok(()))).await?;
+        drop(guard);
+
+        assert_eq!(
+            read.err().map(|error| error.to_string()),
+            Some(TOO_LONG.to_owned())
+        );
         Ok(())
     }
 }

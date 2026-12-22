@@ -1,23 +1,16 @@
 use anyhow::Result;
-use futures_util::StreamExt as _;
-use sea_orm::sea_query::ExprTrait as _;
-use sea_orm::{
-    ColumnTrait as _, EntityTrait as _, FromQueryResult as _, QueryFilter as _, QueryOrder as _,
-    QueryResult, QueryTrait as _, StreamTrait as _,
-};
-use std::pin::pin;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Row, params_from_iter};
+use std::slice;
 
 use crate::domain::entities::{File, FileListing, FileLoadFailure};
 use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
-use crate::infrastructure::database::{
-    DatabaseConnection,
-    connection::explain_read_error,
-    entities::files::{Column, Entity, Model},
-};
+use crate::infrastructure::database::DatabaseConnection;
+use crate::infrastructure::database::entities::files::{COLUMNS, Model};
 use crate::infrastructure::plist::file_archive::FileArchive;
 
-/// Implementation of `FileRepository` using `SeaORM`
+/// Implementation of `FileRepository` that reads a backup's `Manifest.db`
 pub struct FileRepositoryImpl {
     /// Database connection
     db: DatabaseConnection,
@@ -30,76 +23,16 @@ impl FileRepositoryImpl {
     pub const fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
-
-    fn apply_basic_query(
-        query: sea_orm::Select<Entity>,
-        basic_query: BasicQuery,
-    ) -> sea_orm::Select<Entity> {
-        match basic_query {
-            BasicQuery::DomainExact(domain) => query.filter(Column::Domain.eq(domain)),
-            BasicQuery::DomainContains(domain) => query.filter(Column::Domain.contains(&domain)),
-            BasicQuery::PathExact(path) => query.filter(Column::RelativePath.eq(path)),
-            BasicQuery::PathContains(path) => query.filter(Column::RelativePath.contains(&path)),
-        }
-    }
-
-    fn apply_composite_query(
-        query: sea_orm::Select<Entity>,
-        composite_query: CompositeQuery,
-    ) -> sea_orm::Select<Entity> {
-        match composite_query {
-            CompositeQuery::AnyOf(basic_queries) => {
-                if basic_queries.is_empty() {
-                    return query;
-                }
-
-                let mut condition = None;
-                for basic_query in basic_queries {
-                    let basic_condition = match basic_query {
-                        BasicQuery::DomainExact(domain) => Column::Domain.eq(domain),
-                        BasicQuery::DomainContains(domain) => Column::Domain.contains(&domain),
-                        BasicQuery::PathExact(path) => Column::RelativePath.eq(path),
-                        BasicQuery::PathContains(path) => Column::RelativePath.contains(&path),
-                    };
-
-                    condition = match condition {
-                        None => Some(basic_condition),
-                        Some(existing) => Some(existing.or(basic_condition)),
-                    };
-                }
-
-                if let Some(final_condition) = condition {
-                    query.filter(final_condition)
-                } else {
-                    query
-                }
-            }
-            CompositeQuery::AllOf(basic_queries) => {
-                if basic_queries.is_empty() {
-                    return query;
-                }
-
-                let mut result_query = query;
-                for basic_query in basic_queries {
-                    let basic_condition = match basic_query {
-                        BasicQuery::DomainExact(domain) => Column::Domain.eq(domain),
-                        BasicQuery::DomainContains(domain) => Column::Domain.contains(&domain),
-                        BasicQuery::PathExact(path) => Column::RelativePath.eq(path),
-                        BasicQuery::PathContains(path) => Column::RelativePath.contains(&path),
-                    };
-                    result_query = result_query.filter(basic_condition);
-                }
-                result_query
-            }
-        }
-    }
 }
 
 impl FileRepository for FileRepositoryImpl {
     #[inline]
     async fn search(&self, query: FileQuery) -> Result<FileListing> {
+        let stored_bytes = self.db.stored_bytes();
         // A crafted backup can make the query run until it is stopped (#157).
-        self.db.within_limit(self.read_files(query)).await
+        self.db
+            .read(move |connection| read_files(connection, &query, stored_bytes))
+            .await
     }
 
     /// Reads `Size` from the file's `file` column, a keyed archive in
@@ -110,119 +43,198 @@ impl FileRepository for FileRepositoryImpl {
     }
 }
 
-impl FileRepositoryImpl {
-    /// Reads the files that `query` matches, in the order of their domains
-    /// and paths
-    async fn read_files(&self, query: FileQuery) -> Result<FileListing> {
-        let mut db_query = Entity::find();
+/// The condition that `query` puts in SQL, and the values it binds, in order
+///
+/// `contains` matches with `LIKE`, as sea-orm did: case does not matter for
+/// ASCII letters, and `%` and `_` in the text match any characters.
+fn condition(query: &FileQuery) -> (String, Vec<String>) {
+    let (queries, separator): (&[BasicQuery], &str) = match query {
+        FileQuery::Basic(basic_query) => (slice::from_ref(basic_query), " AND "),
+        FileQuery::Composite(CompositeQuery::AnyOf(basic_queries)) => (basic_queries, " OR "),
+        FileQuery::Composite(CompositeQuery::AllOf(basic_queries)) => (basic_queries, " AND "),
+    };
+    let (conditions, values): (Vec<&str>, Vec<String>) = queries
+        .iter()
+        .map(|basic_query| match basic_query {
+            BasicQuery::DomainExact(domain) => (r#""domain" = ?"#, domain.clone()),
+            BasicQuery::DomainContains(domain) => (r#""domain" LIKE ?"#, format!("%{domain}%")),
+            BasicQuery::PathExact(path) => (r#""relativePath" = ?"#, path.clone()),
+            BasicQuery::PathContains(path) => (r#""relativePath" LIKE ?"#, format!("%{path}%")),
+        })
+        .unzip();
+    if conditions.is_empty() {
+        return (String::new(), values);
+    }
+    (format!(" WHERE {}", conditions.join(separator)), values)
+}
 
-        // Apply query conditions
-        db_query = match query {
-            FileQuery::Basic(basic_query) => Self::apply_basic_query(db_query, basic_query),
-            FileQuery::Composite(composite_query) => {
-                Self::apply_composite_query(db_query, composite_query)
-            }
-        };
+/// Why reading the file list was stopped, when it came to more than the file
+/// holds
+const TOO_MUCH: &str = "Reading Manifest.db was stopped, as its file list came to more data \
+                        than the file holds, which only a damaged or crafted backup can do.";
 
-        // Add sorting by domain and relative path
-        db_query = db_query
-            .order_by_asc(Column::Domain)
-            .order_by_asc(Column::RelativePath);
+/// The fewest bytes that a row of Finder's `Files` takes in the file beside
+/// its text and blobs
+///
+/// A row is stored as a cell in a page of the table. The cell holds the
+/// lengths of the row and of its record's header, at least a byte each, and
+/// the header at least a byte for each of the five columns. The page holds
+/// two bytes for the cell's place in it. A table that `SQLite` reads without
+/// its own rowid takes one byte fewer, so this is a byte below the least.
+const ROW_OVERHEAD: u64 = 8;
 
-        // Each row is decoded and converted on its own, so that one that a
-        // damaged or crafted backup holds does not hide the others (#122). An
-        // error from the query itself, such as a missing table or a damaged
-        // page, still fails the search: the rows after it would be missing.
-        let connection = self.db.get_connection();
-        let statement = db_query.build(connection.get_database_backend());
-        let mut rows = pin!(connection.stream_raw(statement).await?);
-        let mut listing = FileListing::default();
-        while let Some(row) = rows.next().await {
-            // SQLite interrupts a query that runs too long (#157).
-            let row = row.map_err(explain_read_error)?;
-            match Model::from_query_result(&row, "") {
-                Ok(model) => {
-                    let (file_id, relative_path) =
-                        (model.file_id.clone(), model.relative_path.clone());
-                    match model.to_domain() {
-                        Ok(file) => listing.files.push(file),
-                        Err(error) => listing.failures.push(FileLoadFailure::new(
+/// Reads the files that `query` matches, in the order of their domains and
+/// paths
+///
+/// The values that the rows hold must add up to less than `stored_bytes`,
+/// the size of the database and its log. That holds for every table that is
+/// stored in them. A crafted file can make a query return far more than it
+/// holds: its pages can share their contents, its columns can be computed,
+/// or take long defaults that the rows do not store. Each row costs idig
+/// more memory than it does the file, so reading stops at that point
+/// (#169).
+///
+/// The rows are sorted here rather than by `SQLite`, which would first
+/// collect them all in temporary files that a crafted file can make as
+/// large as it likes.
+fn read_files(
+    connection: &Connection,
+    query: &FileQuery,
+    stored_bytes: u64,
+) -> Result<FileListing> {
+    let (condition, values) = condition(query);
+    let mut statement =
+        connection.prepare(&format!(r#"SELECT {COLUMNS} FROM "Files"{condition}"#))?;
+    let mut rows = statement.query(params_from_iter(values))?;
+    let mut left = stored_bytes;
+    let mut files = Vec::new();
+    let mut failures = Vec::new();
+    // Each row is decoded and converted on its own, so that one that a
+    // damaged or crafted backup holds does not hide the others (#122). An
+    // error from the query itself, such as a missing table, a damaged page,
+    // or the time limit (#157), still fails the search: the rows after it
+    // would be missing.
+    while let Some(row) = rows.next()? {
+        left = left
+            .checked_sub(size_in_file(row)?)
+            .ok_or_else(|| anyhow::anyhow!(TOO_MUCH))?;
+        match Model::read(row) {
+            Ok(model) => {
+                let (file_id, domain, relative_path) = (
+                    model.file_id.clone(),
+                    model.domain.clone(),
+                    model.relative_path.clone(),
+                );
+                match model.into_domain() {
+                    Ok(file) => files.push(file),
+                    Err(error) => failures.push((
+                        Some(domain),
+                        FileLoadFailure::new(
                             Some(file_id),
                             Some(relative_path),
                             format!("{error:#}"),
-                        )),
-                    }
+                        ),
+                    )),
                 }
-                // For example a NULL or a number where text should be
-                Err(error) => listing.failures.push(FileLoadFailure::new(
-                    text(&row, "fileID"),
-                    text(&row, "relativePath"),
-                    error.to_string(),
-                )),
             }
+            // For example a NULL or a number where text should be
+            Err(error) => failures.push((
+                text(row, 1),
+                FileLoadFailure::new(text(row, 0), text(row, 2), error.into_message()),
+            )),
         }
-
-        Ok(listing)
     }
+    // Byte by byte, as `SQLite` compares text in UTF-8. A value that is not
+    // text comes first, as `SQLite` puts NULL first.
+    files.sort_by(|a, b| {
+        (a.domain().value(), a.relative_path().value())
+            .cmp(&(b.domain().value(), b.relative_path().value()))
+    });
+    failures.sort_by(|(a_domain, a), (b_domain, b)| {
+        (a_domain, &a.relative_path).cmp(&(b_domain, &b.relative_path))
+    });
+    Ok(FileListing::new(
+        files,
+        failures.into_iter().map(|(_, failure)| failure).collect(),
+    ))
 }
 
-/// Returns the text in `column` of `row`, if it holds text
-fn text(row: &QueryResult, column: &str) -> Option<String> {
-    row.try_get::<Option<String>>("", column).ok().flatten()
+/// The fewest bytes that `row` can take in the file: its text and blobs,
+/// and [`ROW_OVERHEAD`]
+fn size_in_file(row: &Row<'_>) -> rusqlite::Result<u64> {
+    let mut size = ROW_OVERHEAD;
+    for index in 0..row.as_ref().column_count() {
+        if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(index)? {
+            size = size.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        }
+    }
+    Ok(size)
+}
+
+/// Returns the text in column `index` of `row`, if it holds text
+fn text(row: &Row<'_>, index: usize) -> Option<String> {
+    row.get::<_, Option<String>>(index).ok().flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::queries::BasicQuery;
-    use crate::infrastructure::database::entities::files::ActiveModel;
-    use anyhow::Context as _;
-    use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Database, Set};
     use std::time::Duration;
 
-    async fn setup_test_db() -> Result<DatabaseConnection> {
-        // Use in-memory SQLite database for testing
-        let db = Database::connect("sqlite::memory:").await?;
+    /// The table as Manifest.db defines it, which allows NULL
+    const FILES: &str = "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, \
+                         relativePath TEXT, flags INTEGER, file BLOB);";
 
-        // Create table
-        let schema = sea_orm::Schema::new(sea_orm::DatabaseBackend::Sqlite);
-        let stmt = schema.create_table_from_entity(Entity);
-        db.execute(&stmt).await?;
-
-        Ok(DatabaseConnection::new_from_connection(db))
+    /// Returns a database in memory that `sql` sets up, without the
+    /// settings and limits of `DatabaseConnection::open`
+    fn memory_db(sql: &str) -> Result<DatabaseConnection> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(sql)?;
+        Ok(DatabaseConnection::from_connection(connection))
     }
 
-    async fn insert_test_data(db: &DatabaseConnection) -> Result<()> {
-        // Insert test data (using valid 40-character SHA1 hashes)
-        let test_files = vec![
-            ActiveModel {
-                file_id: Set("356a192b7913b04c54574d18c28d46e6395428ab".to_owned()),
-                domain: Set("com.apple.news".to_owned()),
-                relative_path: Set("Documents/news.txt".to_owned()),
-                flags: Set(1),
-                file: Set(b"news content".to_vec()),
-            },
-            ActiveModel {
-                file_id: Set("da4b9237bacccdf19c0760cab7aec4a8359010b0".to_owned()),
-                domain: Set("com.apple.photos".to_owned()),
-                relative_path: Set("Pictures/photo.jpg".to_owned()),
-                flags: Set(2),
-                file: Set(b"photo content".to_vec()),
-            },
-            ActiveModel {
-                file_id: Set("77de68daecd823babbb58edb1c8e14d7106e83bb".to_owned()),
-                domain: Set("com.example.app".to_owned()),
-                relative_path: Set("Documents/example.txt".to_owned()),
-                flags: Set(3),
-                file: Set(b"example content".to_vec()),
-            },
-        ];
+    /// Returns a database in memory that lists `rows`, as SQL values of
+    /// `(fileID, domain, relativePath, flags, file)`
+    fn listing(rows: &str) -> Result<FileRepositoryImpl> {
+        Ok(FileRepositoryImpl::new(memory_db(&format!(
+            "{FILES} INSERT INTO Files VALUES {rows};"
+        ))?))
+    }
 
-        for file in test_files {
-            file.insert(db.get_connection()).await?;
-        }
+    /// Three files in three domains, two of them in `Documents`
+    fn test_data() -> Result<FileRepositoryImpl> {
+        listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'com.apple.news', \
+             'Documents/news.txt', 1, CAST('news content' AS BLOB)),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'com.apple.photos', \
+             'Pictures/photo.jpg', 2, CAST('photo content' AS BLOB)),
+             ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'com.example.app', \
+             'Documents/example.txt', 3, CAST('example content' AS BLOB))",
+        )
+    }
 
-        Ok(())
+    /// The domain and path of each file that `query` finds, in order
+    async fn found(repo: &FileRepositoryImpl, query: FileQuery) -> Result<Vec<(String, String)>> {
+        Ok(repo
+            .search(query)
+            .await?
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.domain().value().to_owned(),
+                    file.relative_path().value().to_owned(),
+                )
+            })
+            .collect())
+    }
+
+    /// Pairs of a domain and a path, as `found` gives them
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|&(domain, path)| (domain.to_owned(), path.to_owned()))
+            .collect()
     }
 
     /// A row that holds no valid file, as in a damaged or crafted backup,
@@ -230,20 +242,13 @@ mod tests {
     /// (#122)
     #[tokio::test]
     async fn test_search_reports_rows_that_hold_no_valid_file() -> Result<()> {
-        let db = Database::connect("sqlite::memory:").await?;
-        // The table as Manifest.db defines it, which allows NULL
-        db.execute_unprepared(
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
-             flags INTEGER, file BLOB);
-             INSERT INTO Files VALUES
-             ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'Documents/keep.txt', 1, x''),
+        let repo = listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'Documents/keep.txt', 1, x''),
              ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', '/notes.txt', 1, x''),
              ('not a file ID', 'HomeDomain', 'Documents/bad-id.txt', 1, x''),
              ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', NULL, 1, x''),
-             ('1b6453892473a467d07372d45eb05abc2031647a', 'HomeDomain', 'Documents/later.txt', 1, x'');",
-        )
-        .await?;
-        let repo = FileRepositoryImpl::new(DatabaseConnection::new_from_connection(db));
+             ('1b6453892473a467d07372d45eb05abc2031647a', 'HomeDomain', 'Documents/later.txt', 1, x'')",
+        )?;
 
         let listing = repo.search(FileQuery::domain_exact("HomeDomain")).await?;
 
@@ -275,9 +280,30 @@ mod tests {
             .iter()
             .map(|failure| failure.error.as_str())
             .collect();
-        assert!(errors[0].contains("relativePath"), "{errors:?}");
-        assert!(errors[1].contains("Invalid RelativePath"), "{errors:?}");
-        assert!(errors[2].contains("Invalid FileId"), "{errors:?}");
+        assert_eq!(
+            errors[0],
+            "Invalid column type Null at index: 2, name: relativePath"
+        );
+        assert!(
+            errors[1].starts_with("Invalid RelativePath: "),
+            "{errors:?}"
+        );
+        assert!(errors[2].starts_with("Invalid FileId: "), "{errors:?}");
+        Ok(())
+    }
+
+    /// `file` may hold text rather than a blob, as sqlx read it before
+    #[tokio::test]
+    async fn test_search_reads_a_file_value_stored_as_text() -> Result<()> {
+        let repo = listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'notes.txt', 1, 'text')",
+        )?;
+
+        let listing = repo.search(FileQuery::domain_exact("HomeDomain")).await?;
+
+        let metadata: Vec<&[u8]> = listing.files.iter().map(File::metadata).collect();
+        assert_eq!(metadata, [b"text".as_slice()]);
+        assert!(listing.failures.is_empty(), "{:?}", listing.failures);
         Ok(())
     }
 
@@ -286,320 +312,238 @@ mod tests {
     #[tokio::test]
     async fn test_search_fails_when_the_file_list_cannot_be_read() -> Result<()> {
         // No `Files` table at all
-        let without_table = Database::connect("sqlite::memory:").await?;
+        let without_table = memory_db("")?;
         // A `Files` view that fails partway through, as a damaged page would.
-        // The index lets SQLite read the rows in order rather than sort them
-        // first, so `a.txt` comes before the failure on `b.txt`.
-        let failing = Database::connect("sqlite::memory:").await?;
-        failing
-            .execute_unprepared(
-                "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
-                 flags INTEGER, file BLOB);
-                 CREATE INDEX stored_order ON stored (domain, relativePath);
-                 INSERT INTO stored VALUES
-                 ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'a.txt', 1, x''),
-                 ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'b.txt', 1, NULL),
-                 ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', 'c.txt', 1, x'');
-                 CREATE VIEW Files AS SELECT fileID, domain, relativePath, flags,
-                 CASE WHEN file IS NULL THEN abs(-9223372036854775808) ELSE file END AS file
-                 FROM stored;",
-            )
-            .await?;
+        // `DatabaseConnection::open` refuses views, which this connection
+        // allows. SQLite reads the rows in the order of `stored`, so
+        // `a.txt` comes before the failure on `b.txt`.
+        let failing = memory_db(
+            "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             INSERT INTO stored VALUES
+             ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'a.txt', 1, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'b.txt', 1, NULL),
+             ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', 'c.txt', 1, x'');
+             CREATE VIEW Files AS SELECT fileID, domain, relativePath, flags,
+             CASE WHEN file IS NULL THEN abs(-9223372036854775808) ELSE file END AS file
+             FROM stored;",
+        )?;
 
+        let mut errors = Vec::new();
         for db in [without_table, failing] {
-            let repo = FileRepositoryImpl::new(DatabaseConnection::new_from_connection(db));
+            let repo = FileRepositoryImpl::new(db);
             let result = repo.search(FileQuery::domain_exact("HomeDomain")).await;
-            assert!(result.is_err(), "{result:?}");
+            errors.push(result.err().map(|error| format!("{error:#}")));
         }
+
+        assert_eq!(
+            errors,
+            [
+                Some("Failed to read :memory:: no such table: Files".to_owned()),
+                Some("Failed to read :memory:: integer overflow".to_owned()),
+            ]
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_domain_exact() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::domain_exact("com.apple.news");
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::domain_exact("com.apple.news")).await?;
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].domain().value(), "com.apple.news");
-        assert_eq!(results[0].relative_path().value(), "Documents/news.txt");
-
+        assert_eq!(found, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_domain_contains() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::domain_contains("apple");
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::domain_contains("apple")).await?;
 
-        assert_eq!(results.len(), 2);
-        // Results should contain both apple.news and apple.photos
-        let domains: Vec<&str> = results.iter().map(|f| f.domain().value()).collect();
-        assert!(domains.contains(&"com.apple.news"));
-        assert!(domains.contains(&"com.apple.photos"));
+        assert_eq!(
+            found,
+            pairs(&[
+                ("com.apple.news", "Documents/news.txt"),
+                ("com.apple.photos", "Pictures/photo.jpg"),
+            ])
+        );
+        Ok(())
+    }
 
+    /// `contains` matches with `LIKE`, as it did with sea-orm: case does not
+    /// matter for ASCII letters, and `_` and `%` match any characters
+    #[tokio::test]
+    async fn test_search_contains_matches_as_like_does() -> Result<()> {
+        let repo = test_data()?;
+
+        let upper = found(&repo, FileQuery::domain_contains("APPLE.N")).await?;
+        let underscore = found(&repo, FileQuery::path_contains("_ictures")).await?;
+        let percent = found(&repo, FileQuery::path_contains("news%txt")).await?;
+
+        assert_eq!(upper, pairs(&[("com.apple.news", "Documents/news.txt")]));
+        assert_eq!(
+            underscore,
+            pairs(&[("com.apple.photos", "Pictures/photo.jpg")])
+        );
+        assert_eq!(percent, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_path_exact() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::path_exact("Documents/news.txt");
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::path_exact("Documents/news.txt")).await?;
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].relative_path().value(), "Documents/news.txt");
-        assert_eq!(results[0].domain().value(), "com.apple.news");
-
+        assert_eq!(found, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_path_contains() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::path_contains("Documents");
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::path_contains("Documents")).await?;
 
-        assert_eq!(results.len(), 2);
-        // Should find both files in Documents folder
-        let paths: Vec<&str> = results.iter().map(|f| f.relative_path().value()).collect();
-        assert!(paths.contains(&"Documents/news.txt"));
-        assert!(paths.contains(&"Documents/example.txt"));
-
+        assert_eq!(
+            found,
+            pairs(&[
+                ("com.apple.news", "Documents/news.txt"),
+                ("com.example.app", "Documents/example.txt"),
+            ])
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_any_of() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::any_of(vec![
-            BasicQuery::DomainExact("com.apple.news".to_owned()),
-            BasicQuery::PathContains("Pictures".to_owned()),
-        ]);
-        let results = repo.search(query).await?.files;
+        let found = found(
+            &repo,
+            FileQuery::any_of(vec![
+                BasicQuery::DomainExact("com.apple.news".to_owned()),
+                BasicQuery::PathContains("Pictures".to_owned()),
+            ]),
+        )
+        .await?;
 
-        assert_eq!(results.len(), 2);
-        // Should find news file (by domain) and photo file (by path)
-        let file_ids: Vec<&str> = results.iter().map(|f| f.id().value()).collect();
-        assert!(file_ids.contains(&"356a192b7913b04c54574d18c28d46e6395428ab"));
-        assert!(file_ids.contains(&"da4b9237bacccdf19c0760cab7aec4a8359010b0"));
+        assert_eq!(
+            found,
+            pairs(&[
+                ("com.apple.news", "Documents/news.txt"),
+                ("com.apple.photos", "Pictures/photo.jpg"),
+            ])
+        );
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn test_search_all_of() -> Result<()> {
+        let repo = test_data()?;
+
+        let found = found(
+            &repo,
+            FileQuery::all_of(vec![
+                BasicQuery::DomainContains("apple".to_owned()),
+                BasicQuery::PathContains("Documents".to_owned()),
+            ]),
+        )
+        .await?;
+
+        assert_eq!(found, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_search_no_results() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::domain_exact("com.nonexistent.app");
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::domain_exact("com.nonexistent.app")).await?;
 
-        assert_eq!(results.len(), 0);
-
+        assert_eq!(found, pairs(&[]));
         Ok(())
     }
 
+    /// No condition at all finds every file
     #[tokio::test]
     async fn test_search_empty_any_of() -> Result<()> {
-        let db = setup_test_db().await?;
-        insert_test_data(&db).await?;
-        let repo = FileRepositoryImpl::new(db);
+        let repo = test_data()?;
 
-        let query = FileQuery::any_of(vec![]);
-        let results = repo.search(query).await?.files;
+        let found = found(&repo, FileQuery::any_of(vec![])).await?;
 
-        // Empty AnyOf should return all records
-        assert_eq!(results.len(), 3);
-
+        assert_eq!(
+            found,
+            pairs(&[
+                ("com.apple.news", "Documents/news.txt"),
+                ("com.apple.photos", "Pictures/photo.jpg"),
+                ("com.example.app", "Documents/example.txt"),
+            ])
+        );
         Ok(())
     }
 
+    /// An empty path, as a domain's own folder has in a backup, is found and
+    /// kept empty
     #[tokio::test]
     async fn test_search_with_empty_relative_paths() -> Result<()> {
-        let db = setup_test_db().await?;
+        let repo = listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'com.apple.news', \
+             'Documents/news.txt', 1, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'AppDomain-com.apple.photos', '', 2, x'')",
+        )?;
 
-        // Insert test data including records with empty relative paths
-        let test_files = vec![
-            ActiveModel {
-                file_id: Set("356a192b7913b04c54574d18c28d46e6395428ab".to_owned()),
-                domain: Set("com.apple.news".to_owned()),
-                relative_path: Set("Documents/news.txt".to_owned()),
-                flags: Set(1),
-                file: Set(b"news content".to_vec()),
-            },
-            // File with empty relative path (common in iPhone backups)
-            ActiveModel {
-                file_id: Set("da4b9237bacccdf19c0760cab7aec4a8359010b0".to_owned()),
-                domain: Set("AppDomain-com.apple.photos".to_owned()),
-                relative_path: Set(String::new()), // Empty path
-                flags: Set(2),
-                file: Set(b"photo content".to_vec()),
-            },
-        ];
+        let contains = found(&repo, FileQuery::domain_contains("apple")).await?;
+        let exact = found(&repo, FileQuery::domain_exact("AppDomain-com.apple.photos")).await?;
+        let empty = found(&repo, FileQuery::path_exact("")).await?;
 
-        for file in test_files {
-            file.insert(db.get_connection()).await?;
-        }
-
-        let repo = FileRepositoryImpl::new(db);
-
-        // Search for domains containing "apple" - should include file with empty path
-        let query = FileQuery::domain_contains("apple");
-        let results = repo.search(query).await?.files;
-
-        assert_eq!(results.len(), 2);
-
-        // Find the file that originally had empty path
-        let empty_path_file = results
-            .iter()
-            .find(|f| f.domain().value() == "AppDomain-com.apple.photos")
-            .context("Should find the file with originally empty path")?;
-
-        // Verify that empty path remains empty
-        assert_eq!(empty_path_file.relative_path().value(), "");
-
+        assert_eq!(
+            contains,
+            pairs(&[
+                ("AppDomain-com.apple.photos", ""),
+                ("com.apple.news", "Documents/news.txt"),
+            ])
+        );
+        assert_eq!(exact, pairs(&[("AppDomain-com.apple.photos", "")]));
+        assert_eq!(empty, pairs(&[("AppDomain-com.apple.photos", "")]));
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_search_exact_domain_with_empty_path() -> Result<()> {
-        let db = setup_test_db().await?;
-
-        // Insert file with empty relative path
-        let test_file = ActiveModel {
-            file_id: Set("da4b9237bacccdf19c0760cab7aec4a8359010b0".to_owned()),
-            domain: Set("AppDomain-com.apple.photos".to_owned()),
-            relative_path: Set(String::new()), // Empty path
-            flags: Set(2),
-            file: Set(b"photo content".to_vec()),
-        };
-        test_file.insert(db.get_connection()).await?;
-
-        let repo = FileRepositoryImpl::new(db);
-
-        // Search for exact domain that has empty path
-        let query = FileQuery::domain_exact("AppDomain-com.apple.photos");
-        let results = repo.search(query).await?.files;
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].domain().value(), "AppDomain-com.apple.photos");
-        assert_eq!(results[0].relative_path().value(), ""); // Empty path remains empty
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_search_path_exact_empty() -> Result<()> {
-        let db = setup_test_db().await?;
-
-        // Insert file with empty relative path
-        let test_file = ActiveModel {
-            file_id: Set("da4b9237bacccdf19c0760cab7aec4a8359010b0".to_owned()),
-            domain: Set("AppDomain-com.apple.photos".to_owned()),
-            relative_path: Set(String::new()), // Empty path
-            flags: Set(2),
-            file: Set(b"photo content".to_vec()),
-        };
-        test_file.insert(db.get_connection()).await?;
-
-        let repo = FileRepositoryImpl::new(db);
-
-        // Search for exact empty path
-        let query = FileQuery::path_exact("");
-        let results = repo.search(query).await?.files;
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].domain().value(), "AppDomain-com.apple.photos");
-        assert_eq!(results[0].relative_path().value(), ""); // Empty path
-
-        Ok(())
-    }
-
+    /// Files are sorted by domain, then by path, byte by byte
     #[tokio::test]
     async fn test_search_sorting_order() -> Result<()> {
-        let db = setup_test_db().await?;
+        let repo = listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'com.example.app', \
+             'Documents/file2.txt', 1, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'com.apple.photos', \
+             'Pictures/photo.jpg', 2, x''),
+             ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'com.apple.photos', \
+             'Documents/file1.txt', 3, x''),
+             ('629e88b8f2b2f0c8b6f8c8f2b2f0c8b6f8c8f2b2', 'com.apple.news', '', 4, x''),
+             ('1b6453892473a467d07372d45eb05abc2031647a', 'com.apple.photos', \
+             'documents/lower.txt', 5, x''),
+             ('ac3478d69a3c81fa62e60f5c3696165a4e5e6ac4', 'com.apple.photos', \
+             'Documents/é.txt', 6, x''),
+             ('c1dfd96eea8cc2b62785275bca38ac261256e278', 'com.apple.photos', \
+             'Documents/z.txt', 7, x'')",
+        )?;
 
-        // Insert test data with different domains and paths to test sorting
-        let test_files = vec![
-            ActiveModel {
-                file_id: Set("356a192b7913b04c54574d18c28d46e6395428ab".to_owned()),
-                domain: Set("com.example.app".to_owned()),
-                relative_path: Set("Documents/file2.txt".to_owned()),
-                flags: Set(1),
-                file: Set(b"content".to_vec()),
-            },
-            ActiveModel {
-                file_id: Set("da4b9237bacccdf19c0760cab7aec4a8359010b0".to_owned()),
-                domain: Set("com.apple.photos".to_owned()),
-                relative_path: Set("Pictures/photo.jpg".to_owned()),
-                flags: Set(2),
-                file: Set(b"content".to_vec()),
-            },
-            ActiveModel {
-                file_id: Set("77de68daecd823babbb58edb1c8e14d7106e83bb".to_owned()),
-                domain: Set("com.apple.photos".to_owned()),
-                relative_path: Set("Documents/file1.txt".to_owned()),
-                flags: Set(3),
-                file: Set(b"content".to_vec()),
-            },
-            ActiveModel {
-                file_id: Set("629e88b8f2b2f0c8b6f8c8f2b2f0c8b6f8c8f2b2".to_owned()),
-                domain: Set("com.apple.news".to_owned()),
-                relative_path: Set(String::new()), // Empty path should come first
-                flags: Set(4),
-                file: Set(b"content".to_vec()),
-            },
-        ];
+        let found = found(&repo, FileQuery::domain_contains("com")).await?;
 
-        for file in test_files {
-            file.insert(db.get_connection()).await?;
-        }
-
-        let repo = FileRepositoryImpl::new(db);
-
-        // Search for all files containing "com" to get multiple results
-        let query = FileQuery::domain_contains("com");
-        let results = repo.search(query).await?.files;
-
-        assert_eq!(results.len(), 4);
-
-        // Verify sorting: first by domain (ascending), then by relative path (ascending)
-        // Expected order:
-        // 1. com.apple.news, "" (empty path)
-        // 2. com.apple.photos, "Documents/file1.txt"
-        // 3. com.apple.photos, "Pictures/photo.jpg"
-        // 4. com.example.app, "Documents/file2.txt"
-
-        assert_eq!(results[0].domain().value(), "com.apple.news");
-        assert_eq!(results[0].relative_path().value(), "");
-
-        assert_eq!(results[1].domain().value(), "com.apple.photos");
-        assert_eq!(results[1].relative_path().value(), "Documents/file1.txt");
-
-        assert_eq!(results[2].domain().value(), "com.apple.photos");
-        assert_eq!(results[2].relative_path().value(), "Pictures/photo.jpg");
-
-        assert_eq!(results[3].domain().value(), "com.example.app");
-        assert_eq!(results[3].relative_path().value(), "Documents/file2.txt");
-
+        assert_eq!(
+            found,
+            pairs(&[
+                ("com.apple.news", ""),
+                ("com.apple.photos", "Documents/file1.txt"),
+                ("com.apple.photos", "Documents/z.txt"),
+                ("com.apple.photos", "Documents/é.txt"),
+                ("com.apple.photos", "Pictures/photo.jpg"),
+                ("com.apple.photos", "documents/lower.txt"),
+                ("com.example.app", "Documents/file2.txt"),
+            ])
+        );
         Ok(())
     }
 
@@ -610,21 +554,12 @@ mod tests {
     /// time, so a search that is to succeed needs a limit far above what it
     /// takes.
     async fn search_file(sql: &str, limit: Duration) -> Result<Result<FileListing, String>> {
-        use sea_orm::sqlx::sqlite::SqliteConnectOptions;
-        use sea_orm::sqlx::{
-            AssertSqlSafe, Connection as _, Executor as _, SqliteConnection, raw_sql,
-        };
         use tokio::time::timeout;
         let dir = assert_fs::TempDir::new()?;
         let path = dir.path().join("Manifest.db");
-        let mut writer = SqliteConnection::connect_with(
-            &SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true),
-        )
-        .await?;
-        writer.execute(raw_sql(AssertSqlSafe(sql))).await?;
-        writer.close().await?;
+        let writer = Connection::open(&path)?;
+        writer.execute_batch(sql)?;
+        writer.close().map_err(|(_, error)| error)?;
         let db = DatabaseConnection::open_within(&path, limit).await?;
         let repo = FileRepositoryImpl::new(db);
         // Only a safety net, so that a failing test ends before cargo-mutants
@@ -633,7 +568,10 @@ mod tests {
             Duration::from_secs(10),
             repo.search(FileQuery::domain_contains("Home")),
         );
-        Ok(search.await?.map_err(|error| format!("{error:#}")))
+        Ok(search.await?.map_err(|error| {
+            // The file's name is that of the temporary folder.
+            format!("{error:#}").replace(&path.display().to_string(), "Manifest.db")
+        }))
     }
 
     /// SQL that sets up `Files` with `count` files, whose `relativePath`
@@ -661,24 +599,16 @@ mod tests {
                             it is stopped.";
 
     /// A search that a crafted backup makes run until it is stopped gives up,
-    /// whether the query never ends, each row takes long, or `SQLite` spends
-    /// long in a single call (#157)
+    /// whether each row takes long, or `SQLite` spends long in a single call
+    /// (#157)
     #[tokio::test]
     async fn test_search_gives_up_on_a_query_that_runs_too_long() -> Result<()> {
         let second = Duration::from_secs(1);
-        let endless = search_file(
-            "CREATE VIEW Files AS \
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
-             SELECT printf('%040d', i) AS fileID, 'HomeDomain' AS domain, \
-             'notes.txt' AS relativePath, 1 AS flags, x'' AS file FROM n",
-            second,
-        )
-        .await?;
         // Each row computes its path with a call of `instr` that compares
         // about 4 * 10^8 bytes, which takes about a hundredth of a second. The
         // rows together take far longer than the limit, in few instructions.
         // The values depend on the row, so that SQLite computes them for
-        // each, and are short, so that sorting them is quick.
+        // each.
         let slow = search_file(
             &files_with_path(
                 10_000,
@@ -702,45 +632,123 @@ mod tests {
         )
         .await?;
 
-        for result in [endless, slow, single] {
+        for result in [slow, single] {
             assert_eq!(result.err().as_deref(), Some(TOO_LONG));
         }
         Ok(())
     }
 
-    /// A table, column or type name that is not valid UTF-8 makes sqlx 0.9
-    /// panic in its worker, after which the query ends as if it had found no
-    /// rows. The search fails instead of finding nothing.
+    /// `Files` as a view is refused, so that it cannot produce rows without
+    /// end (#148, #153) or end early (#194)
     #[tokio::test]
-    async fn test_search_fails_on_names_that_are_not_utf8() -> Result<()> {
-        let schemas = [
-            // A column's type
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
-             flags INTEGER, file BLOB);
-             INSERT INTO Files VALUES ('a', 'HomeDomain', 'notes', 1, x'');
-             PRAGMA writable_schema = ON;
-             UPDATE sqlite_master
-             SET sql = replace(sql, 'relativePath TEXT', 'relativePath TEXT' || CAST(x'ff' AS TEXT))
-             WHERE name = 'Files';",
-            // The table behind a view
-            "CREATE TABLE tq (fileID TEXT, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB);
-             INSERT INTO tq VALUES ('a', 'HomeDomain', 'notes', 1, x'');
-             CREATE VIEW Files AS SELECT * FROM tq;
-             PRAGMA writable_schema = ON;
-             UPDATE sqlite_master
-             SET sql = replace(sql, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
-                 name = replace(name, 'tq', 'tq' || CAST(x'ff' AS TEXT)),
-                 tbl_name = replace(tbl_name, 'tq', 'tq' || CAST(x'ff' AS TEXT));",
-        ];
-        for schema in schemas {
-            let result = search_file(schema, Duration::from_secs(60)).await;
+    async fn test_search_refuses_a_files_view() -> Result<()> {
+        let result = search_file(
+            &format!(
+                "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
+                 flags INTEGER, file BLOB);
+                 INSERT INTO stored VALUES ('{ID}', 'HomeDomain', 'notes.txt', 1, x'');
+                 CREATE VIEW Files AS SELECT * FROM stored;"
+            ),
+            Duration::from_secs(60),
+        )
+        .await?;
 
-            let error = result
-                .as_ref()
-                .err()
-                .map_or_default(|error| format!("{error:#}"));
-            assert!(error.contains("not valid UTF-8"), "{result:?}");
-        }
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Failed to read Manifest.db: access to view \"Files\" prohibited")
+        );
+        Ok(())
+    }
+
+    /// A file ID for tests that need one valid file
+    const ID: &str = "356a192b7913b04c54574d18c28d46e6395428ab";
+
+    /// A value longer than `SQLite`'s limit fails the search, rather than
+    /// being read into memory
+    #[tokio::test]
+    async fn test_search_fails_on_a_value_past_the_length_limit() -> Result<()> {
+        let result = search_file(
+            &format!(
+                "{FILES} INSERT INTO Files VALUES ('{ID}', 'HomeDomain', 'notes.txt', 1, \
+                 zeroblob(16777217));"
+            ),
+            Duration::from_secs(60),
+        )
+        .await?;
+
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Failed to read Manifest.db: string or blob too big")
+        );
+        Ok(())
+    }
+
+    /// A file list that comes to more than the file holds is not read on
+    /// (#169). Here each row computes a path of 100 KB, which the file does
+    /// not store.
+    #[tokio::test]
+    async fn test_search_stops_at_more_data_than_the_file_holds() -> Result<()> {
+        let result = search_file(
+            &files_with_path(1000, "printf('%.*c', 100000, 'a')"),
+            Duration::from_secs(60),
+        )
+        .await?;
+
+        assert_eq!(result.err().as_deref(), Some(TOO_MUCH));
+        Ok(())
+    }
+
+    /// The smallest rows that a table can hold fit in the file as the search
+    /// counts them, so that a real backup is always read in full (#169)
+    ///
+    /// Each row takes 14 or 15 bytes in the file, and counts as 12: the 4 bytes of
+    /// its domain and [`ROW_OVERHEAD`]. The pages hold more than the rows.
+    #[tokio::test]
+    async fn test_search_reads_the_smallest_rows_in_full() -> Result<()> {
+        let result = search_file(
+            "CREATE TABLE Files (fileID TEXT, domain TEXT, relativePath TEXT, flags INTEGER, \
+             file BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+             INSERT INTO Files SELECT '', 'Home', '', 0, x'' FROM n;",
+            Duration::from_secs(60),
+        )
+        .await?;
+
+        let listing = result.map_err(anyhow::Error::msg)?;
+        assert_eq!(listing.failures.len(), 10000);
+        Ok(())
+    }
+
+    /// Names in the schema that are not valid UTF-8 made sqlx 0.9 panic,
+    /// after which the query ended as if it had found no rows. rusqlite does
+    /// not read them, and the search finds the file.
+    #[tokio::test]
+    async fn test_search_reads_a_schema_with_names_that_are_not_utf8() -> Result<()> {
+        let result = search_file(
+            &format!(
+                "{FILES}
+                 CREATE INDEX by_domain ON Files (domain);
+                 INSERT INTO Files VALUES ('{ID}', 'HomeDomain', 'notes.txt', 1, x'');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master
+                 SET sql = replace(sql, 'relativePath TEXT', 'relativePath TEXT' || CAST(x'ff' AS TEXT))
+                 WHERE name = 'Files';
+                 UPDATE sqlite_master
+                 SET sql = replace(sql, 'by_domain', 'by_domain' || CAST(x'ff' AS TEXT)),
+                     name = 'by_domain' || CAST(x'ff' AS TEXT)
+                 WHERE name = 'by_domain';"
+            ),
+            Duration::from_secs(60),
+        )
+        .await?;
+
+        let listing = result.map_err(anyhow::Error::msg)?;
+        let paths: Vec<&str> = listing
+            .files
+            .iter()
+            .map(|file| file.relative_path().value())
+            .collect();
+        assert_eq!(paths, ["notes.txt"]);
         Ok(())
     }
 
@@ -754,21 +762,19 @@ mod tests {
         let minute = Duration::from_secs(60);
         let missing = search_file("CREATE TABLE Other (id INTEGER)", minute).await?;
         let ordinary = search_file(
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
-             flags INTEGER, file BLOB);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
-             INSERT INTO Files SELECT printf('%040x', i), 'HomeDomain', 'notes' || i, 1, x''
-             FROM n;",
+            &format!(
+                "{FILES}
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+                 INSERT INTO Files SELECT printf('%040x', i), 'HomeDomain', 'notes' || i, 1, x''
+                 FROM n;"
+            ),
             minute,
         )
         .await?;
 
-        let missing = missing.err();
-        assert!(
-            missing
-                .as_deref()
-                .is_some_and(|error| error.contains("no such table: Files")),
-            "{missing:?}"
+        assert_eq!(
+            missing.err().as_deref(),
+            Some("Failed to read Manifest.db: no such table: Files")
         );
         let ordinary = ordinary.map_err(anyhow::Error::msg)?;
         assert_eq!(ordinary.files.len(), 10000, "{:?}", ordinary.failures);

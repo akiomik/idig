@@ -1,4 +1,4 @@
 pub mod connection;
-pub mod entities;
+pub(crate) mod entities;
 
 pub use connection::DatabaseConnection;
