@@ -1,0 +1,98 @@
+# How far changes to idig may go without a person: step 0 of the plan for
+# unattended development.
+#
+# Nothing reads this file yet. From step 1, `reconcile.yml` reads it from the
+# base branch of each pull request, never from the pull request itself, and
+# sets the `autonomy-gate` status from it. The file is under `.github/`, so a
+# change to it always needs a person.
+version: 1
+
+# Paths that decide what checks, reviews and releases a change. A pull
+# request that touches any of them needs a person.
+control:
+  paths:
+    # Workflows, their scripts, actions.lock, dependabot.yml, release.yml,
+    # and this file
+    - ".github/**"
+    # mutants.toml, whose exclusions decide what mutation testing checks,
+    # and config.toml
+    - ".cargo/**"
+    - "clippy.toml"
+    - "_typos.toml"
+    - "codecov.yml"
+    - "rust-toolchain.toml"
+    # What review treats as P1
+    - "AGENTS.md"
+  # Tables of Cargo.toml that count as control paths. The gate compares each
+  # table in the base and the head, so that a change elsewhere in
+  # Cargo.toml, such as a dependency, does not count.
+  cargo_toml_tables:
+    - "lints"
+  # Changes to the code that weaken the checks, which need a person too
+  weakening:
+    # Fewer `#[test]` than in the base
+    - "removed-tests"
+    # A new `#[allow(` or `#[expect(`, which turns a lint off
+    - "added-allow"
+    - "added-expect"
+
+# Paths where a mistake costs the most, or that only a real device can
+# check. A pull request that touches any of them needs a person, for now.
+# The observation in step 3 decides which to relax.
+needs_human:
+  paths:
+    # The boundaries of file access: what idig reads from a backup, where it
+    # writes, and the check of the kernel that they rely on
+    - "src/application/confined.rs"
+    - "src/application/stored_files.rs"
+    - "src/application/system.rs"
+    - "src/infrastructure/database/**"
+    # The keys of an encrypted backup
+    - "src/infrastructure/encryption/keybag.rs"
+    # What #234 lists as checked only on a real device: pairing, lockdown,
+    # service start and TLS, the sync lock and `device_details`. Other
+    # changes for the device do not stop a merge.
+    - "src/infrastructure/device/backup.rs"
+    - "src/infrastructure/device/device_repository_impl.rs"
+    - "src/infrastructure/device/sync_lock.rs"
+    - "src/infrastructure/device/usbmux.rs"
+
+# Updates from dependabot, which keeps its own schedule (dependabot.yml)
+dependencies:
+  # From step 2, a pull request that updates Cargo dependencies by these
+  # kinds of version, and passes the gate, is set to merge on its own.
+  # Updates of GitHub Actions change `.github/**`, so they need a person,
+  # batched once a week, as does a major version.
+  auto_merge:
+    - "patch"
+    - "minor"
+
+# Releases, which step 4 automates. Until the first automatic release, a
+# person signs and pushes every tag, after being asked, as now.
+release:
+  # The version that a Release PR takes, from the headings of `[Unreleased]`
+  # in CHANGELOG.md. While idig is 0.x, a breaking change ships as a minor
+  # version, but a person decides.
+  bump:
+    # Only these headings
+    patch:
+      - "Fixed"
+      - "Security"
+    # Any of these, with or without those of a patch
+    minor:
+      - "Added"
+      - "Changed"
+    # Any of these needs a person, as does any other heading, such as
+    # Removed or Deprecated
+    needs_human:
+      - "**Breaking:**"
+  # When a Release PR is opened
+  triggers:
+    # Once a week, when it would be a patch
+    - "weekly-patch"
+    # When a milestone for a minor version is complete
+    - "minor-milestone"
+    # When a change with an entry under Security is merged into main
+    - "security-entry"
+    # By hand
+    - "manual"
