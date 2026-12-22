@@ -87,16 +87,17 @@ const ROW_OVERHEAD: u64 = 8;
 /// paths
 ///
 /// The values that the rows hold must add up to less than `stored_bytes`,
-/// the size of the database and its log. That holds for every table that is
-/// stored in them. A crafted file can make a query return far more than it
+/// the bytes that hold data in the database and its log. That holds for
+/// every table that is stored in them. A crafted file can make a query return far more than it
 /// holds: its pages can share their contents, its columns can be computed,
 /// or take long defaults that the rows do not store. Each row costs idig
 /// more memory than it does the file, so reading stops at that point
 /// (#169).
 ///
-/// The rows are sorted here rather than by `SQLite`, which would first
-/// collect them all in temporary files that a crafted file can make as
-/// large as it likes.
+/// The rows are sorted here rather than by `SQLite`, which would collect
+/// them all before it returned the first. It keeps what it collects in
+/// memory, under a limit that a real backup's rows would go past, and a
+/// crafted file could fill that memory with rows that it does not store.
 fn read_files(
     connection: &Connection,
     query: &FileQuery,
@@ -179,6 +180,8 @@ fn text(row: &Row<'_>, index: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::path::Path;
     use std::time::Duration;
 
     /// The table as Manifest.db defines it, which allows NULL
@@ -554,13 +557,24 @@ mod tests {
     /// time, so a search that is to succeed needs a limit far above what it
     /// takes.
     async fn search_file(sql: &str, limit: Duration) -> Result<Result<FileListing, String>> {
-        use tokio::time::timeout;
         let dir = assert_fs::TempDir::new()?;
         let path = dir.path().join("Manifest.db");
-        let writer = Connection::open(&path)?;
+        write_file(&path, sql)?;
+        search_path(&path, limit).await
+    }
+
+    /// Creates the database at `path` with `sql`
+    fn write_file(path: &Path, sql: &str) -> Result<()> {
+        let writer = Connection::open(path)?;
         writer.execute_batch(sql)?;
         writer.close().map_err(|(_, error)| error)?;
-        let db = DatabaseConnection::open_within(&path, limit).await?;
+        Ok(())
+    }
+
+    /// Searches the database at `path`, as `search_file` does
+    async fn search_path(path: &Path, limit: Duration) -> Result<Result<FileListing, String>> {
+        use tokio::time::timeout;
+        let db = DatabaseConnection::open_within(path, limit).await?;
         let repo = FileRepositoryImpl::new(db);
         // Only a safety net, so that a failing test ends before cargo-mutants
         // gives up on it: the search itself gives up after `limit`.
@@ -693,6 +707,25 @@ mod tests {
             Duration::from_secs(60),
         )
         .await?;
+
+        assert_eq!(result.err().as_deref(), Some(TOO_MUCH));
+        Ok(())
+    }
+
+    /// A sparse file does not lift the limit: its holes take no room on disk,
+    /// however long it claims to be (#169). Each row computes a path of 1 MB,
+    /// which the 1 GiB that the file claims would allow.
+    #[tokio::test]
+    async fn test_search_counts_only_the_data_of_a_sparse_file() -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let path = dir.path().join("Manifest.db");
+        write_file(&path, &files_with_path(100, "printf('%.*c', 1000000, 'a')"))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(1 << 30)?;
+
+        let result = search_path(&path, Duration::from_secs(60)).await?;
 
         assert_eq!(result.err().as_deref(), Some(TOO_MUCH));
         Ok(())

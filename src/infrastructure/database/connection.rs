@@ -3,6 +3,8 @@ use anyhow::Context as _;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use rustix::fs::{SeekFrom, seek};
+use rustix::io::Errno;
 use rustix::time::{ClockId, clock_gettime};
 use std::fs;
 use std::io::{self, Read as _};
@@ -204,7 +206,7 @@ pub struct DatabaseConnection {
     deadline: Duration,
     /// The database's file name, as `SQLite` opened it
     file_name: PathBuf,
-    /// How many bytes the database and its write-ahead log held
+    /// How many bytes of the database and its write-ahead log held data
     stored_bytes: u64,
 }
 
@@ -246,10 +248,12 @@ impl DatabaseConnection {
         // file list, and SQLite would delete a write-ahead log beside it on
         // the first read, even read-only. If nothing is here, SQLite reports
         // it.
-        let database = open_backup_file(&file_name)?
-            .map(|file| size_of(&file, &file_name))
-            .transpose()?;
-        let mut stored_bytes = database.unwrap_or_default();
+        let database = open_backup_file(&file_name)?;
+        let mut stored_bytes = database
+            .as_ref()
+            .map(|file| data_size(file, &file_name))
+            .transpose()?
+            .unwrap_or_default();
         for suffix in FILES_BESIDE {
             let mut beside = file_name.clone().into_os_string();
             beside.push(suffix);
@@ -259,10 +263,12 @@ impl DatabaseConnection {
             if let Some(file) = open_backup_file(&beside)?
                 && suffix == "-wal"
             {
-                stored_bytes = stored_bytes.saturating_add(size_of(&file, &beside)?);
+                stored_bytes = stored_bytes.saturating_add(data_size(&file, &beside)?);
             }
         }
-        if database == Some(0) {
+        if let Some(file) = &database
+            && size_of(file, &file_name)? == 0
+        {
             anyhow::bail!("{} is empty", file_name.display());
         }
         let opened = file_name.clone();
@@ -309,12 +315,13 @@ impl DatabaseConnection {
         }
     }
 
-    /// How many bytes the database and its write-ahead log held when it was
-    /// opened
+    /// How many bytes of the database and its write-ahead log held data when
+    /// it was opened, without the holes of a sparse file
     ///
     /// Each value that a query of a table reads is stored in them, so the
     /// values that it returns from one table add up to less than this,
-    /// unless the file is damaged or crafted.
+    /// unless the file is damaged or crafted. A log that `SQLite` does not
+    /// use counts too, for what it holds.
     #[must_use]
     #[inline]
     pub const fn stored_bytes(&self) -> u64 {
@@ -352,6 +359,41 @@ impl DatabaseConnection {
         .await
         .map_err(|failure| explain(&self.file_name, failure))
     }
+}
+
+/// Returns how many bytes of `file`, which was opened at `path`, hold data:
+/// its length, without the holes of a sparse file
+///
+/// A sparse file can claim to be exabytes long while it takes a few KiB on
+/// disk, as a crafted backup on a disk image or a drive can have it. Its
+/// length would then lift the limit on what a search keeps (#169). The
+/// blocks that the file takes are not counted instead: a volume that
+/// compresses, such as a share on ZFS, reports fewer of them than a real
+/// `Manifest.db` holds, which would then be refused.
+///
+/// A volume that cannot tell where the holes are, as over SMB, gives the
+/// length, so that nothing it serves is refused. A file that a volume or a
+/// disk image compresses counts in full, so a crafted file that compresses
+/// well still costs little to send, while it allows as much as it holds.
+fn data_size(file: &fs::File, path: &Path) -> anyhow::Result<u64> {
+    let length = size_of(file, path)?;
+    let mut data = 0_u64;
+    let mut offset = 0_u64;
+    while offset < length {
+        let start = match seek(file, SeekFrom::Data(offset)) {
+            Ok(start) => start,
+            // No data after `offset`
+            Err(Errno::NXIO) => break,
+            Err(_) => return Ok(length),
+        };
+        let end = match seek(file, SeekFrom::Hole(start)) {
+            Ok(end) if end > start => end,
+            _ => return Ok(length),
+        };
+        data = data.saturating_add(end.saturating_sub(start));
+        offset = end;
+    }
+    Ok(data)
 }
 
 /// Returns the size of `file`, which was opened at `path`
@@ -403,6 +445,11 @@ fn open_hardened(file_name: &Path, deadline: Duration) -> anyhow::Result<Connect
     connection.pragma_update(None, "cell_size_check", true)?;
     connection.pragma_update(None, "mmap_size", 0)?;
     connection.pragma_update(None, "hard_heap_limit", HEAP_LIMIT)?;
+    // Tables and indexes that SQLite makes to answer a query, such as to
+    // drop the rows that both sides of an OR find, are kept in memory under
+    // the heap limit. In temporary files, a crafted file could make them as
+    // large as it likes, as they hold columns that the search never reads.
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
     // SQLite reads the file only when a query runs. Read the schema now, so
     // that a database it cannot read is reported here. Reading it also
     // loads the statistics in tables such as `sqlite_stat1`, which a
@@ -1011,6 +1058,35 @@ mod tests {
         Ok(())
     }
 
+    /// Only the parts of a file that hold data count, not the holes of a
+    /// sparse file, which take no room on disk (#169)
+    #[test]
+    fn test_data_size_leaves_out_holes() -> anyhow::Result<()> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = TempDir::new()?;
+        let block = [b'a'; 4096];
+        let sparse_path = dir.path().join("sparse");
+        let mut sparse = fs::File::create_new(&sparse_path)?;
+        sparse.write_all(&block)?;
+        sparse.seek(SeekFrom::Start(1 << 20))?;
+        sparse.write_all(&block)?;
+        sparse.set_len(1 << 30)?;
+        let full_path = dir.path().join("full");
+        let mut full = fs::File::create_new(&full_path)?;
+        full.write_all(&[b'a'; 10_000])?;
+        let empty_path = dir.path().join("empty");
+        let empty = fs::File::create_new(&empty_path)?;
+
+        let sizes = [
+            data_size(&sparse, &sparse_path)?,
+            data_size(&full, &full_path)?,
+            data_size(&empty, &empty_path)?,
+        ];
+
+        assert_eq!(sizes, [8192, 10_000, 0]);
+        Ok(())
+    }
+
     /// Each setting of `open_hardened`, as `SQLite` reports it
     #[tokio::test]
     async fn test_open_applies_the_settings_for_untrusted_databases() -> anyhow::Result<()> {
@@ -1040,7 +1116,12 @@ mod tests {
                 ] {
                     settings.push((name, i64::from(connection.limit(limit)?)));
                 }
-                for name in ["cell_size_check", "mmap_size", "hard_heap_limit"] {
+                for name in [
+                    "cell_size_check",
+                    "mmap_size",
+                    "hard_heap_limit",
+                    "temp_store",
+                ] {
                     settings.push((
                         name,
                         connection.pragma_query_value(None, name, |row| row.get(0))?,
@@ -1066,6 +1147,7 @@ mod tests {
                 ("cell_size_check", 1),
                 ("mmap_size", 0),
                 ("hard_heap_limit", 268_435_456),
+                ("temp_store", 2),
             ]
         );
         Ok(())

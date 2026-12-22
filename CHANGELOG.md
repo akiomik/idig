@@ -11,7 +11,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
   settings that SQLite advises for a database from someone else
-  ([#198](https://github.com/akiomik/idig/issues/198)).
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#251](https://github.com/akiomik/idig/pull/251)).
 - `search` and `extract` refuse a `Manifest.db` in which `Files` is a view,
   which a backup made by Finder never has. Before, a view was read like a
   table, so a crafted backup could make it return files without end, until
@@ -32,10 +33,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   more memory than the file's size. Its pages can share their contents, and
   its columns can be computed, or take defaults that its rows do not store,
   so a small file could list many gigabytes. Reading now stops once the files
-  listed come to more than `Manifest.db` and its `-wal` file hold, which a
-  real backup never does, and SQLite itself may hold at most 256 MiB. The
-  files are no longer sorted by SQLite, which first wrote them all to
-  temporary files ([#169](https://github.com/akiomik/idig/issues/169)).
+  listed come to more than the data that `Manifest.db` and its `-wal` file
+  hold, without the holes of a sparse file, which a real backup never does.
+  SQLite itself may hold at most 256 MiB, and keeps the tables it makes to
+  answer a query in that memory rather than in temporary files, which a
+  crafted file could make as large as it liked. The files are no longer
+  sorted by SQLite ([#169](https://github.com/akiomik/idig/issues/169),
+  [#251](https://github.com/akiomik/idig/pull/251)).
 - A panic while reading `Manifest.db` ends idig. Before, it could end the
   query as if it had found no more files, which `search` and `extract`
   reported with exit status 0
