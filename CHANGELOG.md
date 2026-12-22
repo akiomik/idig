@@ -52,6 +52,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   SIGQUIT remove it before idig exits, with the status that a shell reports
   for the signal, as for an encrypted backup
   ([#198](https://github.com/akiomik/idig/issues/198)).
+- On Macs with Apple silicon, an encrypted backup is decrypted with the
+  processor's AES instructions, rather than in software. This comes with
+  updating the RustCrypto crates `aes` to 0.9, `aes-kw` to 0.3 and `cbc` to
+  0.2; what is decrypted does not change
+  ([#250](https://github.com/akiomik/idig/pull/250)).
 
 ### Fixed
 

@@ -4,8 +4,7 @@
 //! zero IV. Files are padded to whole blocks; their metadata records the
 //! length before padding.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecryptMut as _, KeyIvInit as _};
+use aes::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
 use anyhow::{Context as _, Result, bail};
 use secrecy::ExposeSecret as _;
 use std::io::{Read, Write};
@@ -58,10 +57,7 @@ pub fn decrypt(
 ) -> Result<()> {
     check_lengths(ciphertext_len, plaintext_len)?;
 
-    let mut decryptor = Decryptor::new(
-        GenericArray::from_slice(key.expose_secret()),
-        &GenericArray::default(),
-    );
+    let mut decryptor = Decryptor::new(key.expose_secret().into(), &[0; BLOCK_LEN].into());
     let mut buffer = vec![0; CHUNK_LEN];
     let mut remaining_input = ciphertext_len;
     let mut remaining_output = plaintext_len;
@@ -74,7 +70,7 @@ pub fn decrypt(
             .read_exact(chunk)
             .context("Failed to read the encrypted data")?;
         for block in chunk.as_chunks_mut::<BLOCK_LEN>().0 {
-            decryptor.decrypt_block_mut(GenericArray::from_mut_slice(block));
+            decryptor.decrypt_block(block.into());
         }
         let keep = usize::try_from(remaining_output.min(u64::try_from(chunk_len)?))?;
         output
@@ -94,7 +90,7 @@ pub fn decrypt(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use aes::cipher::BlockEncryptMut as _;
+    use aes::cipher::BlockModeEncrypt as _;
     use ring::digest::{SHA256, digest};
     use secrecy::SecretBox;
     use std::iter;
@@ -105,16 +101,13 @@ pub(super) mod tests {
     /// makes cannot find a mistake made in both. The tests with fixed values
     /// can (#195).
     pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-        let mut encryptor = cbc::Encryptor::<aes::Aes256>::new(
-            GenericArray::from_slice(key),
-            &GenericArray::default(),
-        );
+        let mut encryptor = cbc::Encryptor::<aes::Aes256>::new(key.into(), &[0; BLOCK_LEN].into());
         let padding =
             BLOCK_LEN.saturating_sub(plaintext.len().checked_rem(BLOCK_LEN).unwrap_or_default());
         let mut data = plaintext.to_vec();
         data.extend(iter::repeat_n(u8::try_from(padding).unwrap_or(0), padding));
         for block in data.as_chunks_mut::<BLOCK_LEN>().0 {
-            encryptor.encrypt_block_mut(GenericArray::from_mut_slice(block));
+            encryptor.encrypt_block(block.into());
         }
         data
     }
