@@ -416,8 +416,9 @@ fn compressed(metadata: &fs::Metadata) -> bool {
 /// gives the start of the next data on macOS 14, which would leave data out.
 /// Where no hole follows but the end of the file, `SEEK_HOLE` can fail with
 /// ENXIO on macOS, so the rest is data. Any other failure, or answers that
-/// contradict each other, give the whole length, as nothing then shows
-/// where the holes are. Each step moves forward, so it ends.
+/// contradict each other, such as data that starts at the end, give the
+/// whole length, as nothing then shows where the holes are. Each step moves
+/// forward, so it ends.
 fn count_data(length: u64, mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>) -> u64 {
     let mut data = 0_u64;
     let mut offset = 0_u64;
@@ -439,7 +440,7 @@ fn count_data(length: u64, mut seek: impl FnMut(SeekFrom) -> Result<u64, Errno>)
             }
             // `offset` is within a hole.
             Ordering::Equal => match seek(SeekFrom::Data(offset)) {
-                Ok(start) if start > offset => offset = start,
+                Ok(start) if start > offset && start < length => offset = start,
                 // No data after `offset`
                 Err(Errno::NXIO) => break,
                 _ => return length,
@@ -1291,6 +1292,15 @@ mod tests {
             SeekFrom::Hole(offset) => Ok(offset),
             _ => Ok(0),
         };
+        // No data can start at the end, or past it.
+        let data_at_end = |position| match position {
+            SeekFrom::Hole(offset) => Ok(offset),
+            _ => Ok(LENGTH),
+        };
+        let data_past_end = |position| match position {
+            SeekFrom::Hole(offset) => Ok(offset),
+            _ => Ok(LENGTH.saturating_add(1)),
+        };
 
         let counts = [
             count_with(LENGTH, fails),
@@ -1298,9 +1308,11 @@ mod tests {
             count_with(LENGTH, both_at_start),
             count_with(LENGTH, hole_before),
             count_with(LENGTH, data_before),
+            count_with(LENGTH, data_at_end),
+            count_with(LENGTH, data_past_end),
         ];
 
-        assert_eq!(counts, [LENGTH; 5]);
+        assert_eq!(counts, [LENGTH; 7]);
     }
 
     /// Each setting of `open_hardened`, as `SQLite` reports it

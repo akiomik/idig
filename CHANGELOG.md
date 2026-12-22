@@ -35,9 +35,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   columns can be computed, or take defaults that its rows do not store, so a
   small file could list many gigabytes. The holes of a sparse file do not
   count, where the volume shows them. This bounds memory only in part: idig
-  holds several times what it counts, and a file that a volume or a disk
-  image compresses, or one on a network share, counts at its full length, so
-  it can still take far more memory than it costs to send. SQLite itself may
+  holds several times what it counts, and a file that macOS, a volume or a
+  disk image compresses, or one on a network share, counts at its full
+  length, so it can still take far more memory than it costs to send. SQLite itself may
   hold at most 256 MiB, and keeps the tables it makes to answer a query in
   that memory rather than in temporary files, which a crafted file could make
   as large as it liked. The files are no longer sorted by SQLite
