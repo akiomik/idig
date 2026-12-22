@@ -132,7 +132,12 @@ impl PrivateCopy {
         let opened = openat(
             CWD,
             &path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            // `union` rather than `|`, which cargo-mutants would turn into
+            // `^`, the same for flags that share no bit
+            OFlags::RDONLY
+                .union(OFlags::DIRECTORY)
+                .union(OFlags::NOFOLLOW)
+                .union(OFlags::CLOEXEC),
             Mode::empty(),
         );
         let fd = match opened {
@@ -233,7 +238,11 @@ impl CopyDir {
         let fd = openat(
             &self.fd,
             name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR
+                .union(OFlags::CREATE)
+                .union(OFlags::EXCL)
+                .union(OFlags::NOFOLLOW)
+                .union(OFlags::CLOEXEC),
             Mode::from_raw_mode(0o600),
         )
         .map_err(io::Error::from)
@@ -639,6 +648,43 @@ mod tests {
                 .as_str()
             )
         );
+        Ok(())
+    }
+
+    /// A failure of `fcntl` is reported, rather than taken for a lock: a
+    /// writer's lock on a file open only to be read fails with `EBADF`
+    #[test]
+    fn test_fcntl_lock_reports_a_failure() -> anyhow::Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let path = dir.path().join("file");
+        fs::write(&path, "data")?;
+
+        let locked = lock_for_writing(&File::open(&path)?, (0, 1));
+
+        assert_eq!(
+            locked.map_err(|error| error.raw_os_error()),
+            Err(Some(libc::EBADF))
+        );
+        Ok(())
+    }
+
+    /// A link at the path of the directory is refused, also to a directory
+    /// that would pass the check, as it is not the one that was made
+    #[test]
+    fn test_private_copy_refuses_a_link() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = assert_fs::TempDir::new()?;
+        let temp = fs::canonicalize(dir.path())?;
+        let target = temp.join("target");
+        let link = temp.join("link");
+        fs::create_dir(&target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+        symlink(&target, &link)?;
+
+        let checked = PrivateCopy::check(link.clone()).map(drop);
+
+        assert!(checked.is_err(), "{checked:?}");
+        assert!(target.exists() && link.exists());
         Ok(())
     }
 
