@@ -15,7 +15,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 aes-kw = "0.2"
 anyhow = "1.0"
 bitflags = "2.10"
