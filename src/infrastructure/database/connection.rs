@@ -1,4 +1,4 @@
-use crate::application::stored_files::open_backup_file;
+use crate::application::stored_files::{BackupDir, open_backup_file};
 use anyhow::Context as _;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -9,6 +9,8 @@ use rustix::time::{ClockId, clock_gettime};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, Read as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::panic;
 use std::path::{self, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,9 +22,19 @@ use tokio::time::interval;
 /// The first 16 bytes of every `SQLite` 3 database file
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
+/// The name of a backup's file list, in its directory
+const DATABASE: &str = "Manifest.db";
+
 /// The files that `SQLite` keeps beside a database, by suffix: a rollback
 /// journal, a write-ahead log, and the log's shared-memory index
 const FILES_BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+/// The files beside a database that hold changes to it, by suffix
+///
+/// With neither beside it, the database alone holds all its rows, and is
+/// read in place. A `-shm` file only coordinates readers and writers of the
+/// log (#234).
+const LOGS: [&str; 2] = ["-journal", "-wal"];
 
 /// How much processor time idig may spend reading a backup's Manifest.db,
 /// from when it is opened
@@ -205,14 +217,125 @@ pub struct DatabaseConnection {
     connection: Arc<Mutex<Connection>>,
     /// The processor time of idig after which reading gives up
     deadline: Duration,
-    /// The database's file name, as `SQLite` opened it
+    /// The database's file name, as messages name it
     file_name: PathBuf,
     /// How many bytes of the database and its write-ahead log held data
     stored_bytes: u64,
+    /// The backup's database, if `SQLite` reads it in place, which every
+    /// read then checks for changes
+    in_place: Option<InPlace>,
 }
 
 impl DatabaseConnection {
-    /// Opens the `SQLite` database at `path`
+    /// Opens the `Manifest.db` of `backup`, through the backup's directory
+    ///
+    /// With neither a `-wal` nor a `-journal` beside it, as Finder leaves a
+    /// backup, `SQLite` reads the file that `backup` opened, in place, and
+    /// ignores everything beside it (#198, #234). Otherwise, `SQLite` still
+    /// opens it by its path, as [`DatabaseConnection::open`] does, until the
+    /// rest of step 4 of #198.
+    ///
+    /// Nothing may write the backup while idig reads it. `SQLite` reads it
+    /// without locking it, so it cannot tell, and a database that is being
+    /// written may give rows that do not match or an error. Each read checks
+    /// afterwards that the database's size and times have not changed, and
+    /// that neither a `-wal` nor a `-journal` has appeared, and fails if
+    /// they have. That is only a check after the fact: a change that keeps
+    /// all of these the same is not seen. The backup itself is never
+    /// written.
+    ///
+    /// Reading it gives up once idig has spent `READ_TIME_LIMIT` of processor
+    /// time since it was opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backup has no `Manifest.db`, Finder would not
+    /// store what is there or beside it, or it cannot be opened
+    ///
+    /// # Panics
+    ///
+    /// Panics if opening the database panics
+    #[inline]
+    pub async fn open_backup(backup: &BackupDir) -> anyhow::Result<Self> {
+        Self::open_backup_within(backup, READ_TIME_LIMIT).await
+    }
+
+    /// Opens the `Manifest.db` of `backup`, which reading gives up on once
+    /// idig has spent `limit` of processor time since it was opened
+    pub(crate) async fn open_backup_within(
+        backup: &BackupDir,
+        limit: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::open_backup_with(backup, limit, || ()).await
+    }
+
+    /// Opens the `Manifest.db` of `backup` as [`Self::open_backup_within`]
+    /// does, running `opening` once the database is open, before `SQLite`
+    /// reads it, as a test can then change it
+    async fn open_backup_with(
+        backup: &BackupDir,
+        limit: Duration,
+        opening: impl FnOnce() + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let deadline = processor_time().saturating_add(limit);
+        let file_name = backup.path().join(DATABASE);
+        // Finder stores only regular files here, and `open_file` refuses
+        // anything else, a link included. The files beside the database are
+        // opened only for that.
+        let Some(database) = backup.open_file(DATABASE)? else {
+            anyhow::bail!(
+                "Manifest.db not found in backup directory: {}",
+                backup.path().display()
+            );
+        };
+        let opened = Stamp::of(&database, &file_name)?;
+        let mut logs = false;
+        for suffix in FILES_BESIDE {
+            let beside = backup.open_file(&format!("{DATABASE}{suffix}"))?;
+            logs |= beside.is_some() && LOGS.contains(&suffix);
+        }
+        if logs {
+            // SQLite applies its own rules to the log or journal, which it
+            // finds only by the database's path.
+            return Self::open_within(&file_name, limit).await;
+        }
+        if opened.size == 0 {
+            anyhow::bail!("{} is empty", file_name.display());
+        }
+        let stored_bytes = data_size(&database, &file_name)?;
+        let in_place = InPlace {
+            backup: backup.try_clone()?,
+            database,
+            opened,
+        };
+        let held = in_place
+            .database
+            .try_clone()
+            .with_context(|| format!("Failed to open {}", file_name.display()))?;
+        let shown = file_name.clone();
+        let connection = on_worker(deadline, move || {
+            opening();
+            let connection = open_in_place(&held)?;
+            // SQLite has opened a descriptor of its own.
+            drop(held);
+            harden(connection, &shown, deadline)
+        })
+        .await;
+        // A change while the schema was read can make SQLite fail, and is
+        // what to report then.
+        in_place.check(&file_name)?;
+        let connection = connection.map_err(|failure| explain(&file_name, failure))?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            deadline,
+            file_name,
+            stored_bytes,
+            in_place: Some(in_place),
+        })
+    }
+
+    /// Opens the `SQLite` database at `path`, such as the decrypted copy of
+    /// an encrypted backup's `Manifest.db`
     ///
     /// The path is passed as an absolute file name, so characters such as
     /// `?`, `#` and `%` in folder names need no escaping.
@@ -273,14 +396,18 @@ impl DatabaseConnection {
             anyhow::bail!("{} is empty", file_name.display());
         }
         let opened = file_name.clone();
-        let connection = on_worker(deadline, move || open_hardened(&opened, deadline))
-            .await
-            .map_err(|failure| explain(&file_name, failure))?;
+        let connection = on_worker(deadline, move || {
+            let connection = open_by_path(&opened)?;
+            harden(connection, &opened, deadline)
+        })
+        .await
+        .map_err(|failure| explain(&file_name, failure))?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             deadline,
             file_name,
             stored_bytes,
+            in_place: None,
         })
     }
 
@@ -313,6 +440,7 @@ impl DatabaseConnection {
             deadline: Duration::MAX,
             file_name: PathBuf::from(":memory:"),
             stored_bytes: u64::MAX,
+            in_place: None,
         }
     }
 
@@ -341,7 +469,9 @@ impl DatabaseConnection {
     ///
     /// # Errors
     ///
-    /// Returns the error from `read`, or one that the deadline has passed
+    /// Returns the error from `read`, or one that the deadline has passed.
+    /// For a database read in place, returns an error instead if it changed
+    /// while it was read, as [`DatabaseConnection::open_backup`] says.
     ///
     /// # Panics
     ///
@@ -352,13 +482,80 @@ impl DatabaseConnection {
         read: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
         let connection = Arc::clone(&self.connection);
-        on_worker(self.deadline, move || {
+        let result = on_worker(self.deadline, move || {
             // A read that panicked ended idig, or the test that ran it.
             let connection = connection.lock().unwrap_or_else(PoisonError::into_inner);
             read(&connection)
         })
-        .await
-        .map_err(|failure| explain(&self.file_name, failure))
+        .await;
+        // Checked whatever the result, as a change can be why a read failed.
+        if let Some(in_place) = &self.in_place {
+            in_place.check(&self.file_name)?;
+        }
+        result.map_err(|failure| explain(&self.file_name, failure))
+    }
+}
+
+/// A backup's `Manifest.db` that `SQLite` reads in place, without locking
+/// it, and what it was like when it was opened
+#[derive(Debug)]
+struct InPlace {
+    /// The backup's directory, to look for files beside the database
+    backup: BackupDir,
+    /// The database, as `backup` opened it
+    database: fs::File,
+    /// What the database was like before `SQLite` opened it
+    opened: Stamp,
+}
+
+impl InPlace {
+    /// Fails if the database at `file_name` has changed since it was opened,
+    /// or a `-wal` or `-journal` is now beside it
+    ///
+    /// Anything at all at either name counts, also something that cannot be
+    /// opened. `SQLite` would not read it, as it reads the database without
+    /// looking beside it, but a writer may have made it.
+    fn check(&self, file_name: &Path) -> anyhow::Result<()> {
+        let unchanged = Stamp::of(&self.database, file_name)? == self.opened;
+        let alone = LOGS.iter().all(|suffix| {
+            matches!(
+                self.backup.open_file(&format!("{DATABASE}{suffix}")),
+                Ok(None)
+            )
+        });
+        anyhow::ensure!(
+            unchanged && alone,
+            "{} is being written by another program. idig reads a backup only while nothing \
+             writes it; read it again once that has finished.",
+            file_name.display()
+        );
+        Ok(())
+    }
+}
+
+/// What a file's status says of its contents: its size, and when it was
+/// last modified and when its status last changed, to the nanosecond
+///
+/// Writing to the file changes the times, and so does replacing its contents
+/// with a clone or changing its attributes. Only reading it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// The stamp of `file`, which was opened at `path`
+    fn of(file: &fs::File, path: &Path) -> anyhow::Result<Self> {
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("Failed to check {}", path.display()))?;
+        Ok(Self {
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
     }
 }
 
@@ -459,14 +656,8 @@ fn size_of(file: &fs::File, path: &Path) -> anyhow::Result<u64> {
         .len())
 }
 
-/// Opens the `SQLite` database at `file_name`, read-only and with the
-/// settings that `SQLite` advises for a database from someone else, and
-/// reads its schema
-///
-/// `SQLite` interrupts a query once idig's processor time has passed
-/// `deadline`. It checks only between its instructions, which
-/// [`on_worker`] makes up for.
-fn open_hardened(file_name: &Path, deadline: Duration) -> anyhow::Result<Connection> {
+/// Opens the `SQLite` database at `file_name`, read-only
+fn open_by_path(file_name: &Path) -> anyhow::Result<Connection> {
     // Read-only, so that reading a backup never changes it: SQLite would
     // otherwise roll back a journal beside the database, or apply a
     // write-ahead log to it (#132). Rolling back a journal can also
@@ -481,7 +672,47 @@ fn open_hardened(file_name: &Path, deadline: Duration) -> anyhow::Result<Connect
         clippy::disallowed_methods,
         reason = "the file and the files beside it were checked with `open_backup_file` in `open_within`"
     )]
-    let mut connection = Connection::open_with_flags(file_name, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = Connection::open_with_flags(file_name, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(connection)
+}
+
+/// Opens the database that `file` holds, read-only, as a file that nothing
+/// changes
+///
+/// `immutable=1` makes `SQLite` read the file without locking it, and
+/// without looking for or making any file beside it (#234). It reads the
+/// file through `/dev/fd`, which on macOS duplicates the descriptor, so it
+/// reads the file that `file` opened, whatever is at its path now. Linux,
+/// where only the tests run, opens the file again at the path that its
+/// descriptor leads to.
+///
+/// The name is a URI, which needs no escaping, as it holds only digits of
+/// its own.
+fn open_in_place(file: &fs::File) -> anyhow::Result<Connection> {
+    let uri = format!("file:/dev/fd/{}?immutable=1", file.as_raw_fd());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SQLite opens the descriptor that `BackupDir::open_file` opened, and nothing at a path"
+    )]
+    let connection = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    Ok(connection)
+}
+
+/// Applies to `connection` the settings that `SQLite` advises for a
+/// database from someone else, and reads the schema of the database, which
+/// messages name `file_name`
+///
+/// `SQLite` interrupts a query once idig's processor time has passed
+/// `deadline`. It checks only between its instructions, which
+/// [`on_worker`] makes up for.
+fn harden(
+    mut connection: Connection,
+    file_name: &Path,
+    deadline: Duration,
+) -> anyhow::Result<Connection> {
     // All of these take effect before anything reads the file, which
     // SQLite does only once a statement needs the schema.
     connection.progress_handler(
@@ -602,12 +833,63 @@ mod tests {
             .await
     }
 
+    /// How a test opens a database: as `main` opens a plain backup's, or
+    /// the decrypted copy of an encrypted backup's
+    #[derive(Debug, Clone, Copy)]
+    enum Opening {
+        Backup,
+        Path,
+    }
+
+    const OPENINGS: [Opening; 2] = [Opening::Backup, Opening::Path];
+
+    impl Opening {
+        /// Opens the database at `path`, which for a backup is the
+        /// `Manifest.db` in its directory
+        async fn open(self, path: &Path) -> anyhow::Result<DatabaseConnection> {
+            self.open_within(path, READ_TIME_LIMIT).await
+        }
+
+        /// Opens the database at `path` as [`Self::open`] does, with a
+        /// processor time limit of `limit`
+        async fn open_within(
+            self,
+            path: &Path,
+            limit: Duration,
+        ) -> anyhow::Result<DatabaseConnection> {
+            match self {
+                Self::Backup => {
+                    let dir = backup_of(path)?;
+                    DatabaseConnection::open_backup_within(&BackupDir::open(dir)?, limit).await
+                }
+                Self::Path => DatabaseConnection::open_within(path, limit).await,
+            }
+        }
+    }
+
+    /// The backup's directory that holds the database at `path`
+    fn backup_of(path: &Path) -> anyhow::Result<&Path> {
+        anyhow::ensure!(
+            path.file_name() == Some(DATABASE.as_ref()),
+            "a backup's database is {DATABASE}: {}",
+            path.display()
+        );
+        path.parent()
+            .context("a backup's database is in a directory")
+    }
+
     /// The error that opening the database at `path` gives, as idig shows it
-    async fn open_error(path: &Path) -> String {
-        DatabaseConnection::open(path)
+    async fn open_error(opening: Opening, path: &Path) -> String {
+        opening
+            .open(path)
             .await
             .err()
             .map_or_default(|error| format!("{error:#}"))
+    }
+
+    /// Opens the backup in `dir` as `main` does
+    async fn open_backup(dir: &Path) -> anyhow::Result<DatabaseConnection> {
+        DatabaseConnection::open_backup(&BackupDir::open(dir)?).await
     }
 
     #[tokio::test]
@@ -625,9 +907,15 @@ mod tests {
             dir.child(name).create_dir_all()?;
             fs::copy(original.path(), path.path())?;
 
-            let connection = DatabaseConnection::open(path.path()).await?;
+            for opening in OPENINGS {
+                let connection = opening.open(path.path()).await?;
 
-            assert_eq!(read_marker(connection).await?, "found", "{name}");
+                assert_eq!(
+                    read_marker(connection).await?,
+                    "found",
+                    "{name}, {opening:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -658,6 +946,19 @@ mod tests {
             .collect::<anyhow::Result<Vec<_>>>()?;
         entries.sort();
         Ok(entries)
+    }
+
+    /// The name, length, hash of the contents and [`Stamp`] of every entry
+    /// in `dir`, sorted by name: all that reading a backup must keep
+    fn state(dir: &Path) -> anyhow::Result<Vec<(String, usize, u64, Stamp)>> {
+        snapshot(dir)?
+            .into_iter()
+            .map(|(name, len, hash)| {
+                let path = dir.join(&name);
+                let stamp = Stamp::of(&fs::File::open(&path)?, &path)?;
+                Ok((name, len, hash, stamp))
+            })
+            .collect()
     }
 
     /// Writes `Manifest.db` and `Manifest.db-journal` into `dir` as they are
@@ -703,12 +1004,14 @@ mod tests {
             db.path(),
             "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
         )?;
-        let before = snapshot(dir.path())?;
+        let before = state(dir.path())?;
 
-        let connection = DatabaseConnection::open(db.path()).await?;
+        for opening in OPENINGS {
+            let connection = opening.open(db.path()).await?;
 
-        assert_eq!(read_marker(connection).await?, "found");
-        assert_eq!(snapshot(dir.path())?, before);
+            assert_eq!(read_marker(connection).await?, "found", "{opening:?}");
+            assert_eq!(state(dir.path())?, before, "{opening:?}");
+        }
         Ok(())
     }
 
@@ -720,13 +1023,18 @@ mod tests {
     {
         let backup = TempDir::new()?;
         write_interrupted_change(backup.path())?;
-        let before = snapshot(backup.path())?;
+        let before = state(backup.path())?;
 
-        let error = open_error(&backup.path().join("Manifest.db")).await;
+        for opening in OPENINGS {
+            let error = open_error(opening, &backup.path().join("Manifest.db")).await;
 
-        assert!(error.contains("Manifest.db-journal"), "{error}");
-        assert!(error.contains("unfinished change"), "{error}");
-        assert_eq!(snapshot(backup.path())?, before);
+            assert!(
+                error.contains("Manifest.db-journal"),
+                "{opening:?}: {error}"
+            );
+            assert!(error.contains("unfinished change"), "{opening:?}: {error}");
+            assert_eq!(state(backup.path())?, before, "{opening:?}");
+        }
         Ok(())
     }
 
@@ -798,10 +1106,15 @@ mod tests {
         write_journal_naming(backup.path(), target.path())?;
         let before = fs::read(target.path())?;
 
-        let error = open_error(&backup.path().join("Manifest.db")).await;
+        for opening in OPENINGS {
+            let error = open_error(opening, &backup.path().join("Manifest.db")).await;
 
-        assert!(error.contains("may hold an unfinished change"), "{error}");
-        assert_eq!(fs::read(target.path())?, before);
+            assert!(
+                error.contains("may hold an unfinished change"),
+                "{opening:?}: {error}"
+            );
+            assert_eq!(fs::read(target.path())?, before, "{opening:?}");
+        }
         Ok(())
     }
 
@@ -817,16 +1130,19 @@ mod tests {
             "PRAGMA encoding = 'UTF-16le'; CREATE TABLE Files (fileID TEXT);",
         )?;
 
-        let error = open_error(&path).await;
+        for opening in OPENINGS {
+            let error = open_error(opening, &path).await;
 
-        assert_eq!(
-            error,
-            format!(
-                "{} is encoded in UTF-16le, which Finder never uses. idig reads only \
-                 databases in UTF-8.",
-                path.display()
-            )
-        );
+            assert_eq!(
+                error,
+                format!(
+                    "{} is encoded in UTF-16le, which Finder never uses. idig reads only \
+                     databases in UTF-8.",
+                    path.display()
+                ),
+                "{opening:?}"
+            );
+        }
         Ok(())
     }
 
@@ -835,16 +1151,22 @@ mod tests {
     /// refused before `SQLite` opens it.
     #[tokio::test]
     async fn test_open_refuses_an_empty_database_without_touching_its_log() -> anyhow::Result<()> {
-        let dir = TempDir::new()?;
-        dir.child("Manifest.db").touch()?;
-        dir.child("Manifest.db-wal")
-            .write_binary(b"committed changes")?;
-        let before = snapshot(dir.path())?;
+        for log in [true, false] {
+            let dir = TempDir::new()?;
+            dir.child("Manifest.db").touch()?;
+            if log {
+                dir.child("Manifest.db-wal")
+                    .write_binary(b"committed changes")?;
+            }
+            let before = state(dir.path())?;
 
-        let error = open_error(&dir.path().join("Manifest.db")).await;
+            for opening in OPENINGS {
+                let error = open_error(opening, &dir.path().join("Manifest.db")).await;
 
-        assert!(error.contains("is empty"), "{error}");
-        assert_eq!(snapshot(dir.path())?, before);
+                assert!(error.contains("is empty"), "{opening:?}, {log}: {error}");
+                assert_eq!(state(dir.path())?, before, "{opening:?}, {log}");
+            }
+        }
         Ok(())
     }
 
@@ -861,10 +1183,15 @@ mod tests {
         let backup = links.path().join("backup");
         symlink(target.path(), &backup)?;
 
-        let error = open_error(&backup.join("Manifest.db")).await;
-
         let journal = fs::canonicalize(target.path().join("Manifest.db-journal"))?;
-        assert!(error.contains(&journal.display().to_string()), "{error}");
+        for opening in OPENINGS {
+            let error = open_error(opening, &backup.join("Manifest.db")).await;
+
+            assert!(
+                error.contains(&journal.display().to_string()),
+                "{opening:?}: {error}"
+            );
+        }
         Ok(())
     }
 
@@ -892,19 +1219,22 @@ mod tests {
                 symlink(elsewhere_file.path(), &beside)?;
             }
 
-            // Opening a pipe without a writer would block forever, and with
-            // it the runtime that runs the test.
-            let error = without_blocking(move || -> anyhow::Result<String> {
-                let runtime = Builder::new_current_thread().enable_all().build()?;
-                Ok(runtime.block_on(open_error(&database)))
-            })??;
-
             let expected = if pipe {
                 "is not a regular file"
             } else {
                 "is a symbolic link"
             };
-            assert!(error.contains(expected), "{suffix}: {error}");
+            for opening in OPENINGS {
+                // Opening a pipe without a writer would block forever, and
+                // with it the runtime that runs the test.
+                let opened = database.clone();
+                let error = without_blocking(move || -> anyhow::Result<String> {
+                    let runtime = Builder::new_current_thread().enable_all().build()?;
+                    Ok(runtime.block_on(open_error(opening, &opened)))
+                })??;
+
+                assert!(error.contains(expected), "{suffix}, {opening:?}: {error}");
+            }
         }
         elsewhere_file.assert("data");
         Ok(())
@@ -926,10 +1256,12 @@ mod tests {
             backup.path().join("Manifest.db"),
         )?;
 
-        let error = open_error(&backup.path().join("Manifest.db")).await;
+        for opening in OPENINGS {
+            let error = open_error(opening, &backup.path().join("Manifest.db")).await;
 
-        assert!(error.contains("is a symbolic link"), "{error}");
-        assert_eq!(snapshot(target.path())?, before);
+            assert!(error.contains("is a symbolic link"), "{opening:?}: {error}");
+            assert_eq!(snapshot(target.path())?, before, "{opening:?}");
+        }
         Ok(())
     }
 
@@ -955,26 +1287,29 @@ mod tests {
             &["Manifest.db", "Manifest.db-wal"],
         )?;
         writer.close().map_err(|(_, error)| error)?;
-        let before = snapshot(backup.path())?;
+        let before = state(backup.path())?;
 
-        let connection = DatabaseConnection::open(&backup.path().join("Manifest.db")).await?;
+        for opening in OPENINGS {
+            let connection = opening.open(&backup.path().join("Manifest.db")).await?;
 
-        let stored: u64 = before
-            .iter()
-            .map(|(_, len, _)| u64::try_from(*len))
-            .sum::<Result<_, _>>()?;
-        assert_eq!(connection.stored_bytes(), stored);
-        assert_eq!(read_marker(connection).await?, "in the log");
-        let after = snapshot(backup.path())?
-            .into_iter()
-            .filter(|(name, _, _)| name != "Manifest.db-shm")
-            .collect::<Vec<_>>();
-        assert_eq!(after, before);
+            let stored: u64 = before
+                .iter()
+                .map(|(_, len, _, _)| u64::try_from(*len))
+                .sum::<Result<_, _>>()?;
+            assert_eq!(connection.stored_bytes(), stored, "{opening:?}");
+            assert_eq!(read_marker(connection).await?, "in the log", "{opening:?}");
+            let after = state(backup.path())?
+                .into_iter()
+                .filter(|(name, _, _, _)| name != "Manifest.db-shm")
+                .collect::<Vec<_>>();
+            assert_eq!(after, before, "{opening:?}");
+        }
         Ok(())
     }
 
     /// A database in write-ahead log mode that was closed cleanly has no log
-    /// beside it. `SQLite` adds an empty log and a `-shm` file to read it,
+    /// beside it. Opened by its path, as the decrypted copy of an encrypted
+    /// backup's is, `SQLite` adds an empty log and a `-shm` file to read it,
     /// which hold nothing from the database, and leaves it unchanged.
     #[tokio::test]
     async fn test_open_reads_a_database_in_write_ahead_log_mode() -> anyhow::Result<()> {
@@ -1003,6 +1338,213 @@ mod tests {
         Ok(())
     }
 
+    /// Writes a database in write-ahead log mode at `path`, closed cleanly,
+    /// which leaves nothing beside it
+    fn write_in_wal_mode(path: &Path) -> anyhow::Result<()> {
+        write(
+            path,
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE marker (name TEXT);
+             INSERT INTO marker VALUES ('found');",
+        )?;
+        let beside = fs::read_dir(path.parent().context("a database is in a directory")?)?.count();
+        anyhow::ensure!(beside == 1, "closing the database left {beside} files");
+        Ok(())
+    }
+
+    /// With nothing beside it, a backup's database in rollback mode is read
+    /// in place, and the backup is left as it was (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_a_database_in_rollback_mode_in_place() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("Manifest.db");
+        write(
+            &db,
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
+        let before = state(dir.path())?;
+
+        let connection = open_backup(dir.path()).await?;
+
+        assert_eq!(connection.stored_bytes(), fs::metadata(&db)?.len());
+        assert_eq!(read_marker(connection).await?, "found");
+        assert_eq!(state(dir.path())?, before);
+        Ok(())
+    }
+
+    /// A backup's database in write-ahead log mode that was closed cleanly is
+    /// read in place too, and nothing is added beside it, unlike when it is
+    /// opened by its path (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_a_database_in_write_ahead_log_mode_in_place()
+    -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("Manifest.db");
+        write_in_wal_mode(&db)?;
+        let before = state(dir.path())?;
+
+        let connection = open_backup(dir.path()).await?;
+
+        assert_eq!(connection.stored_bytes(), fs::metadata(&db)?.len());
+        assert_eq!(read_marker(connection).await?, "found");
+        assert_eq!(state(dir.path())?, before);
+        Ok(())
+    }
+
+    /// A `-shm` file alone holds no rows, so the database is read in place,
+    /// and the file is left as it is (#234)
+    #[tokio::test]
+    async fn test_open_backup_reads_a_database_with_only_a_shm_file_in_place() -> anyhow::Result<()>
+    {
+        let dir = TempDir::new()?;
+        write_in_wal_mode(&dir.path().join("Manifest.db"))?;
+        // What a stale `-shm` file holds does not matter to a reader that
+        // ignores it.
+        dir.child("Manifest.db-shm")
+            .write_binary(&vec![0x55; 32768])?;
+        let before = state(dir.path())?;
+
+        let connection = open_backup(dir.path()).await?;
+
+        assert_eq!(read_marker(connection).await?, "found");
+        assert_eq!(state(dir.path())?, before);
+        Ok(())
+    }
+
+    /// The database is read through the backup's directory as it was opened,
+    /// even once another directory has taken its place at its path (#198)
+    #[tokio::test]
+    async fn test_open_backup_reads_the_database_in_the_directory_it_opened() -> anyhow::Result<()>
+    {
+        let parent = TempDir::new()?;
+        let dir = parent.child("backup");
+        dir.create_dir_all()?;
+        write(
+            &dir.path().join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('opened');",
+        )?;
+        let backup = BackupDir::open(dir.path())?;
+        fs::rename(dir.path(), parent.path().join("moved"))?;
+        dir.create_dir_all()?;
+        write(
+            &dir.path().join("Manifest.db"),
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('replaced');",
+        )?;
+
+        let connection = DatabaseConnection::open_backup(&backup).await?;
+
+        assert_eq!(read_marker(connection).await?, "opened");
+        Ok(())
+    }
+
+    /// The message for a backup's database at `path` that changed while idig
+    /// read it
+    fn being_written(path: &Path) -> String {
+        format!(
+            "{} is being written by another program. idig reads a backup only while \
+             nothing writes it; read it again once that has finished.",
+            path.display()
+        )
+    }
+
+    /// A database read in place that changes while it is read is refused,
+    /// whatever the read found: it may not match what the database holds
+    /// (#234)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_database_that_changes_while_it_is_read()
+    -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("Manifest.db");
+        write(
+            &db,
+            "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+        )?;
+        let connection = open_backup(dir.path()).await?;
+
+        let changed = db.clone();
+        let read = connection
+            .read(move |connection| {
+                let name: String =
+                    connection.query_row("SELECT name FROM marker", [], |row| row.get(0))?;
+                write(&changed, "UPDATE marker SET name = 'changed'")?;
+                Ok(name)
+            })
+            .await;
+
+        let error = read.err().map_or_default(|error| format!("{error:#}"));
+        assert_eq!(error, being_written(&db));
+        Ok(())
+    }
+
+    /// A journal or log that appears beside a database read in place means
+    /// that something writes it, which `SQLite` does not see, as it ignores
+    /// them, so the read is refused (#234)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_log_that_appears_while_the_database_is_read()
+    -> anyhow::Result<()> {
+        for suffix in LOGS {
+            let dir = TempDir::new()?;
+            let db = dir.path().join("Manifest.db");
+            write(
+                &db,
+                "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+            )?;
+            let connection = open_backup(dir.path()).await?;
+
+            let log = dir.path().join(format!("Manifest.db{suffix}"));
+            let read = connection
+                .read(move |connection| {
+                    let name: String =
+                        connection.query_row("SELECT name FROM marker", [], |row| row.get(0))?;
+                    fs::write(&log, "")?;
+                    Ok(name)
+                })
+                .await;
+
+            let error = read.err().map_or_default(|error| format!("{error:#}"));
+            assert_eq!(error, being_written(&db), "{suffix}");
+        }
+        Ok(())
+    }
+
+    /// A change while the database is opened, before `SQLite` reads its
+    /// schema, is refused as one while it is read, also when it makes
+    /// `SQLite` fail (#234)
+    #[tokio::test]
+    async fn test_open_backup_refuses_a_database_that_changes_while_it_is_opened()
+    -> anyhow::Result<()> {
+        for cut in [false, true] {
+            let dir = TempDir::new()?;
+            let db = dir.path().join("Manifest.db");
+            write(
+                &db,
+                "CREATE TABLE marker (name TEXT); INSERT INTO marker VALUES ('found');",
+            )?;
+            let backup = BackupDir::open(dir.path())?;
+
+            let changed = db.clone();
+            let opened =
+                DatabaseConnection::open_backup_with(&backup, READ_TIME_LIMIT, move || {
+                    // Cut within the first page, SQLite cannot read the schema.
+                    let changing = if cut {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&changed)
+                            .and_then(|file| file.set_len(100))
+                            .map_err(anyhow::Error::from)
+                    } else {
+                        write(&changed, "UPDATE marker SET name = 'changed'")
+                    };
+                    assert!(changing.is_ok(), "{cut}: {changing:?}");
+                })
+                .await;
+
+            let error = opened.err().map_or_default(|error| format!("{error:#}"));
+            assert_eq!(error, being_written(&db), "cut: {cut}");
+        }
+        Ok(())
+    }
+
     /// A backup in a folder that cannot be written to, such as a read-only
     /// volume, can still be read
     #[cfg(unix)]
@@ -1020,13 +1562,18 @@ mod tests {
         fs::set_permissions(db.path(), fs::Permissions::from_mode(0o400))?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))?;
 
-        let read = match DatabaseConnection::open(db.path()).await {
-            Ok(connection) => read_marker(connection).await,
-            Err(error) => Err(error),
-        };
+        let mut reads = Vec::new();
+        for opening in OPENINGS {
+            reads.push(match opening.open(db.path()).await {
+                Ok(connection) => read_marker(connection).await,
+                Err(error) => Err(error),
+            });
+        }
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
 
-        assert_eq!(read?, "found");
+        for read in reads {
+            assert_eq!(read?, "found");
+        }
         Ok(())
     }
 
@@ -1315,14 +1862,23 @@ mod tests {
         assert_eq!(counts, [LENGTH; 7]);
     }
 
-    /// Each setting of `open_hardened`, as `SQLite` reports it
+    /// Each setting of `harden`, as `SQLite` reports it
     #[tokio::test]
     async fn test_open_applies_the_settings_for_untrusted_databases() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
         let path = dir.path().join("Manifest.db");
         write(&path, "CREATE TABLE marker (name TEXT)")?;
 
-        let connection = DatabaseConnection::open(&path).await?;
+        for opening in OPENINGS {
+            settings_are_for_untrusted_databases(opening.open(&path).await?).await?;
+        }
+        Ok(())
+    }
+
+    /// Checks each setting of `harden` on `connection`
+    async fn settings_are_for_untrusted_databases(
+        connection: DatabaseConnection,
+    ) -> anyhow::Result<()> {
         let settings = connection
             .read(|connection| {
                 let mut settings = Vec::new();
@@ -1405,24 +1961,37 @@ mod tests {
             .collect::<Vec<_>>()
             .concat();
         let dir = TempDir::new()?;
-        let mut errors = Vec::new();
+        let mut paths = Vec::new();
         for (name, schema) in [
             ("deep", deep),
             ("wide", wide),
             ("long", long),
             ("many", many),
         ] {
-            let path = dir.path().join(name);
+            dir.child(name).create_dir_all()?;
+            let path = dir.path().join(name).join("Manifest.db");
             write(&path, &format!("BEGIN; {schema}; COMMIT;"))?;
-            let error = open_error(&path).await;
-            errors.push(
-                error
-                    .strip_prefix(&format!("Failed to read {}: ", path.display()))
-                    .unwrap_or(&error)
-                    .to_owned(),
-            );
+            paths.push(path);
         }
 
+        for opening in OPENINGS {
+            let mut errors = Vec::new();
+            for path in &paths {
+                let error = open_error(opening, path).await;
+                errors.push(
+                    error
+                        .strip_prefix(&format!("Failed to read {}: ", path.display()))
+                        .unwrap_or(&error)
+                        .to_owned(),
+                );
+            }
+            schema_errors_are_past_the_limits(&errors);
+        }
+        Ok(())
+    }
+
+    /// Checks the errors of `test_open_refuses_a_schema_past_the_limits`
+    fn schema_errors_are_past_the_limits(errors: &[String]) {
         assert_eq!(
             errors,
             [
@@ -1433,7 +2002,6 @@ mod tests {
                 "too many schema objects",
             ]
         );
-        Ok(())
     }
 
     /// idig attaches no other database, and the connection allows none
@@ -1442,20 +2010,23 @@ mod tests {
         let dir = TempDir::new()?;
         let path = dir.path().join("Manifest.db");
         write(&path, "CREATE TABLE marker (name TEXT)")?;
-        let connection = DatabaseConnection::open(&path).await?;
+        for opening in OPENINGS {
+            let connection = opening.open(&path).await?;
 
-        let attached = connection
-            .read(|connection| Ok(connection.execute_batch("ATTACH ':memory:' AS other")?))
-            .await;
+            let attached = connection
+                .read(|connection| Ok(connection.execute_batch("ATTACH ':memory:' AS other")?))
+                .await;
 
-        let error = attached.err().map_or_default(|error| format!("{error:#}"));
-        assert_eq!(
-            error,
-            format!(
-                "Failed to read {}: too many attached databases - max 0",
-                path.display()
-            )
-        );
+            let error = attached.err().map_or_default(|error| format!("{error:#}"));
+            assert_eq!(
+                error,
+                format!(
+                    "Failed to read {}: too many attached databases - max 0",
+                    path.display()
+                ),
+                "{opening:?}"
+            );
+        }
         Ok(())
     }
 
@@ -1471,7 +2042,7 @@ mod tests {
         let dir = TempDir::new()?;
         let path = dir.path().join("Manifest.db");
         write(&path, "CREATE TABLE marker (name TEXT)")?;
-        let connection = open_hardened(&path, Duration::ZERO)?;
+        let connection = harden(open_by_path(&path)?, &path, Duration::ZERO)?;
 
         let count = connection.query_row(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000) \
@@ -1509,18 +2080,21 @@ mod tests {
              WHERE name = 'sqlite_stat1';",
         )?;
 
-        // Only a safety net, so that a failing test ends before cargo-mutants
-        // gives up on it.
-        let result = timeout(
-            Duration::from_secs(10),
-            DatabaseConnection::open_within(path.path(), Duration::from_secs(1)),
-        )
-        .await?;
+        for opening in OPENINGS {
+            // Only a safety net, so that a failing test ends before
+            // cargo-mutants gives up on it.
+            let result = timeout(
+                Duration::from_secs(10),
+                opening.open_within(path.path(), Duration::from_secs(1)),
+            )
+            .await?;
 
-        assert_eq!(
-            result.err().map(|error| error.to_string()),
-            Some(TOO_LONG.to_owned())
-        );
+            assert_eq!(
+                result.err().map(|error| error.to_string()),
+                Some(TOO_LONG.to_owned()),
+                "{opening:?}"
+            );
+        }
         Ok(())
     }
 

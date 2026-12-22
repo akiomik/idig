@@ -154,6 +154,24 @@ impl BackupDir {
         Ok(Self::new(fd, dir.path()))
     }
 
+    /// Another handle on the same directory, to read from it for as long as
+    /// the handle is kept
+    ///
+    /// # Errors
+    /// Returns an error if the descriptor cannot be duplicated
+    #[inline]
+    pub fn try_clone(&self) -> Result<Self> {
+        let fd = self
+            .fd
+            .try_clone()
+            .with_context(|| format!("Failed to open {}", self.path.display()))?;
+        Ok(Self {
+            fd,
+            path: self.path.clone(),
+            owner: self.owner,
+        })
+    }
+
     /// The backup directory open as `fd`, which you named `path`, with the
     /// user ID that owns it if it can be read
     fn new(fd: OwnedFd, path: &Path) -> Self {

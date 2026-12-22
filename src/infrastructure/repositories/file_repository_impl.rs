@@ -571,10 +571,14 @@ mod tests {
         Ok(())
     }
 
-    /// Searches the database at `path`, as `search_file` does
+    /// Searches the database at `path`, the `Manifest.db` of a backup, as
+    /// `search_file` does
     async fn search_path(path: &Path, limit: Duration) -> Result<Result<FileListing, String>> {
+        use crate::application::stored_files::BackupDir;
+        use anyhow::Context as _;
         use tokio::time::timeout;
-        let db = DatabaseConnection::open_within(path, limit).await?;
+        let backup = BackupDir::open(path.parent().context("a database is in a directory")?)?;
+        let db = DatabaseConnection::open_backup_within(&backup, limit).await?;
         let repo = FileRepositoryImpl::new(db);
         // Only a safety net, so that a failing test ends before cargo-mutants
         // gives up on it: the search itself gives up after `limit`.
