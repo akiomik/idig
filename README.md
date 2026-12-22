@@ -82,6 +82,11 @@ idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXX
    make files go elsewhere. New files also get the access control entries
    that the existing directory passes on, which can let others read them.
 
+idig reads a backup without changing it. Nothing else may write the backup
+while idig reads it, such as Finder backing up the device into it. idig refuses
+a backup that it sees change, and may otherwise show files that do not match
+what it holds.
+
 ### How Names Are Shown
 
 Names from a backup or a device may have been crafted, so idig does not print

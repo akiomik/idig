@@ -274,8 +274,10 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
     // The backup is opened once, and its files are read through it without
-    // following a link (#145, #198). SQLite still opens Manifest.db by its
-    // path until step 4 of #198; `DatabaseConnection::open` checks it first.
+    // following a link (#145, #198). SQLite reads Manifest.db through it
+    // too, unless a `-wal` or `-journal` is beside it: it then opens it by
+    // its path, until the rest of step 4 of #198, and
+    // `DatabaseConnection::open_backup` checks the path first.
     let backup = BackupDir::open(&backup_path)?;
     if backup.open_file("Manifest.db")?.is_none() {
         return Err(anyhow::anyhow!(
@@ -310,7 +312,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         });
     }
 
-    let db = DatabaseConnection::open(&manifest_path).await?;
+    let db = DatabaseConnection::open_backup(&backup).await?;
     Ok(OpenedBackup {
         db,
         files: BackupFiles::Plain(backup),

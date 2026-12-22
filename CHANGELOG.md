@@ -26,9 +26,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A `Manifest.db` whose schema has names that are not valid UTF-8 is read as
   others are. Before, it was refused, as sqlx would have panicked on it
   ([#194](https://github.com/akiomik/idig/pull/194)).
+- `search` and `extract` refuse a backup whose `Manifest.db` changes while
+  they read it, or beside which a `-wal` or `-journal` file appears, as
+  another program is then writing it. A `-wal`, `-journal` or `-shm` file
+  beside it that is a hard link to a file that the backup's owner does not
+  own is refused, as the backup's other files are
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
 
 ### Security
 
+- `search` and `extract` read a `Manifest.db` with neither a `-wal` nor a
+  `-journal` file beside it, as Finder leaves a backup, through the backup's
+  directory as idig opened it. Before, SQLite opened it again by its path,
+  where another program could put a different file once idig had checked it.
+  Nothing is added beside it any more: one in write-ahead log mode used to
+  get an empty `-wal` and a `-shm` file. With either file beside it, SQLite
+  still opens it by its path
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
 - `search` and `extract` now stop reading a crafted `Manifest.db` once the
   files it lists come to more than the data that it and its `-wal` file hold,
   which a real backup never does. Its pages can share their contents, and its
