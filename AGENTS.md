@@ -51,9 +51,13 @@ these as P1:
   - use far more memory, disk or time than the backup's size warrants.
 
   Files of a backup are read through `BackupDir`
-  (`src/application/stored_files.rs`). The exception, until step 4 of #198,
-  is `Manifest.db`: SQLite opens it by its path, after `open_backup_file`
-  checks it. Any other backup file read by its path is a finding.
+  (`src/application/stored_files.rs`). So is `Manifest.db`: SQLite reads it
+  through a descriptor that `BackupDir` opened, or from a private copy made
+  from such descriptors (`src/infrastructure/database/`). The exception,
+  until #258, is an encrypted backup's `Manifest.db`. The check of whether
+  it is encrypted, and its decrypted copy, open it by its path, after
+  `open_backup_file` checks it. Any other backup file read by its path is a
+  finding.
 
   Output is written through `Root`, `RelPath` and `AtomicFile`
   (`src/application/confined.rs`). Tests are exempt from
