@@ -2258,12 +2258,21 @@ mod tests {
 
                 let opened = open_backup_hooked(dir.path(), hooks, &mut 0).await;
 
-                let error = opened.err().map(|error| format!("{error:#}"));
-                assert_eq!(
-                    error.is_some_and(|error| error.starts_with("There is not enough free space")),
-                    spare == 0,
-                    "{suffix}, {spare}"
-                );
+                match opened {
+                    Ok(connection) => {
+                        assert_eq!(spare, 1, "{suffix}");
+                        let name = read_marker(connection).await?;
+                        assert_eq!(name, if wal { "in the log" } else { "found" }, "{suffix}");
+                    }
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        assert_eq!(spare, 0, "{suffix}: {error}");
+                        assert!(
+                            error.starts_with("There is not enough free space"),
+                            "{suffix}: {error}"
+                        );
+                    }
+                }
             }
         }
         Ok(())

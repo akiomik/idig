@@ -98,8 +98,18 @@ impl PrivateCopy {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
-        for attempt in 0..NAME_ATTEMPTS {
-            let dir = temp.join(format!("idig-copy-{}-{nanos}-{attempt}", process::id()));
+        let names = (0..NAME_ATTEMPTS)
+            .map(|attempt| temp.join(format!("idig-copy-{}-{nanos}-{attempt}", process::id())));
+        Self::create_first_unused(&temp, names)
+    }
+
+    /// Creates the directory at the first of `names` in `temp` at which
+    /// nothing is, and checks it
+    fn create_first_unused(
+        temp: &Path,
+        names: impl IntoIterator<Item = PathBuf>,
+    ) -> anyhow::Result<Self> {
+        for dir in names {
             match private_files::create_directory(&dir) {
                 Ok(()) => return Self::check(dir),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -628,6 +638,30 @@ mod tests {
                 )
                 .as_str()
             )
+        );
+        Ok(())
+    }
+
+    /// A name that is taken is passed over, and any other failure is
+    /// reported at once
+    #[test]
+    fn test_private_copy_passes_over_a_name_that_is_taken() -> anyhow::Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        let temp = fs::canonicalize(dir.path())?;
+        let [taken, free] = [temp.join("taken"), temp.join("free")];
+        fs::create_dir(&taken)?;
+
+        let copy = PrivateCopy::create_first_unused(&temp, [taken, free.clone()])?;
+        let missing = temp.join("missing").join("copy");
+        let error = PrivateCopy::create_first_unused(&temp, [missing.clone(), free.clone()])
+            .err()
+            .map(|error| error.to_string());
+
+        assert_eq!(copy.dir().path(), free);
+        assert_eq!(
+            error,
+            Some(format!("Failed to create {}", missing.display())),
+            "must not try another name"
         );
         Ok(())
     }
