@@ -123,9 +123,9 @@ const HEAP_LIMIT: i64 = 256 << 20;
 /// - A name in double quotes in idig's own statements must name a column.
 ///   Otherwise `SQLite` would read it as a string, and a `Files` table that
 ///   lacks a column would give the column's name as each row's value
-///   (#252). The schema's own statements may still use double quotes for
-///   strings, as `DQS_DDL` stays on: turning it off could refuse the schema
-///   of a real backup.
+///   (#252). `DQS_DDL` is left as it is: it applies only to statements that
+///   create the schema, and idig runs none. `SQLite` reads a stored schema
+///   with double-quoted strings allowed, whatever it says.
 const DB_CONFIG: [(DbConfig, bool); 5] = [
     (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
     (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
@@ -1903,7 +1903,6 @@ mod tests {
                     ("enable_trigger", DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER),
                     ("trusted_schema", DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA),
                     ("dqs_dml", DbConfig::SQLITE_DBCONFIG_DQS_DML),
-                    ("dqs_ddl", DbConfig::SQLITE_DBCONFIG_DQS_DDL),
                 ] {
                     settings.push((name, i64::from(connection.db_config(config)?)));
                 }
@@ -1940,7 +1939,6 @@ mod tests {
                 ("enable_trigger", 0),
                 ("trusted_schema", 0),
                 ("dqs_dml", 0),
-                ("dqs_ddl", 1),
                 ("length", 16_777_216),
                 ("sql_length", 1_048_576),
                 ("column", 100),
