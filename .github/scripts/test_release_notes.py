@@ -33,7 +33,7 @@ class ReleaseNotesTest(unittest.TestCase):
         for heading in headings:
             self.assertIn(heading, CHANGE_KINDS)
         self.assertEqual(len(headings), len(set(headings)), headings)
-        # Each line of the section is in the body, and nothing else is.
+        # It has as many entries as the section, no more and no fewer.
         section = changelog.split(f"## [{version}]", 1)[1].split("\n## ", 1)[0]
         self.assertEqual(body.count("\n- "), section.count("\n- "))
 
