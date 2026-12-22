@@ -10,4 +10,4 @@ pub mod encrypted_backup;
 pub mod file_key;
 pub mod keybag;
 
-pub use encrypted_backup::{DecryptedManifest, EncryptedBackup, remove_decrypted_manifests};
+pub use encrypted_backup::{DecryptedManifest, EncryptedBackup};

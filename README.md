@@ -87,6 +87,11 @@ while idig reads it, such as Finder backing up the device into it. idig refuses
 a backup that it sees change, and may otherwise show files that do not match
 what it holds.
 
+Finder leaves nothing beside a backup's `Manifest.db`. When a `-wal` or
+`-journal` file is there, as an interrupted backup or another tool can leave
+it, idig reads a copy of both, which it makes in a folder of its own in the
+temporary directory and removes afterwards. That needs room for both there.
+
 ### How Names Are Shown
 
 Names from a backup or a device may have been crafted, so idig does not print
