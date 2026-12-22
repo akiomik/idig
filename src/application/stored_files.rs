@@ -17,9 +17,9 @@
 //!
 //! Known gaps: a directory of yours in which someone else can create files,
 //! such as one that grants them that through an access control list, can
-//! hold a link to your file that they made. And SQLite opens an unencrypted
-//! backup's `Manifest.db` by its path, without these checks, until step 4
-//! of #198.
+//! hold a link to your file that they made. And idig opens an unencrypted
+//! backup's `Manifest.db` by its path once more, to tell whether it is
+//! encrypted, until #258.
 //!
 //! A [`BackupDir`] is the backup's directory, opened once. Its files are
 //! opened through it, and the kernel refuses a link anywhere below it in the
@@ -152,6 +152,24 @@ impl BackupDir {
             .try_clone_to_owned()
             .with_context(|| format!("Failed to open {}", dir.path().display()))?;
         Ok(Self::new(fd, dir.path()))
+    }
+
+    /// Another handle on the same directory, to read from it for as long as
+    /// the handle is kept
+    ///
+    /// # Errors
+    /// Returns an error if the descriptor cannot be duplicated
+    #[inline]
+    pub fn try_clone(&self) -> Result<Self> {
+        let fd = self
+            .fd
+            .try_clone()
+            .with_context(|| format!("Failed to open {}", self.path.display()))?;
+        Ok(Self {
+            fd,
+            path: self.path.clone(),
+            owner: self.owner,
+        })
     }
 
     /// The backup directory open as `fd`, which you named `path`, with the
@@ -381,8 +399,7 @@ fn stored_dir(id: &str) -> &str {
 ///
 /// `O_NONBLOCK` stays set on the file that is returned, as it always has.
 /// Reads of a regular file ignore it on the file systems that macOS comes
-/// with. `BackupDir::open_file` clears it; this function goes in step 4 of
-/// #198.
+/// with. `BackupDir::open_file` clears it; this function goes in #258.
 const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// Opens the backup's file at `path` for reading, such as its `Manifest.db`,
@@ -395,15 +412,15 @@ const OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// its path is denied.
 ///
 /// Use [`BackupDir::open_file`], which refuses links on the way too. This
-/// is left for the check before SQLite opens `Manifest.db` by its path,
-/// until step 4 of #198 gives SQLite a private copy.
+/// is left for the check of whether a backup's `Manifest.db` is encrypted,
+/// and for the decrypted copy of an encrypted backup's, until #258.
 ///
 /// # Errors
 /// Returns an error if a symbolic link or something other than a regular
 /// file is at `path`, or if it cannot be opened
 #[expect(
     clippy::disallowed_methods,
-    reason = "SQLite opens `Manifest.db` by its path, which this checks first, until step 4 of #198 gives it a private copy"
+    reason = "the check for an encrypted `Manifest.db`, and its decrypted copy, open it by its path until #258"
 )]
 pub fn open_backup_file(path: &Path) -> Result<Option<File>> {
     #[expect(

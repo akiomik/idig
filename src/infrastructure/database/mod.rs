@@ -1,4 +1,5 @@
 pub mod connection;
-pub mod entities;
+pub(crate) mod entities;
+mod private_copy;
 
 pub use connection::DatabaseConnection;

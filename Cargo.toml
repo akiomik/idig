@@ -23,15 +23,8 @@ cbc = { version = "0.2.1", features = ["zeroize"] }
 chrono = "0.4.43"
 clap = { version = "4.5.53", features = ["derive"] }
 dirs = "7.0"
-futures-util = { version = "0.3.31", default-features = false }
 idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "house_arrest", "mobilebackup2"] }
 libc = "0.2"
-# Only to require the SQLite that sqlx bundles to be 3.54.0 or later. sqlx
-# accepts libsqlite3-sys 0.30.1 and later, whose SQLite before 3.54.0 can
-# return stale memory for a database read with a crafted `-wal` file beside
-# it (RUSTSEC-2026-0459). idig reads a backup's `Manifest.db` with whatever
-# `-wal` file the backup holds.
-libsqlite3-sys = { version = "0.40", default-features = false }
 # The stream reader and `Deserializer` let idig limit how far a crafted
 # property list expands (#170). They are behind this feature, which may break
 # in a minor version, so the version is pinned to 1.10.x as plist's docs ask.
@@ -41,7 +34,13 @@ plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_br
 ring = "0.17"
 rpassword = "7"
 rustix = { version = "1.1", features = ["fs", "process", "time"] }
-sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "stream"] }
+# `bundled` builds the SQLite that libsqlite3-sys carries, rather than using
+# the one that macOS has. rusqlite 0.44 takes libsqlite3-sys 0.41, whose
+# SQLite is 3.54 or later: an earlier one can return stale memory for a
+# database read with a crafted `-wal` file beside it (RUSTSEC-2026-0459), and
+# idig reads a backup's `Manifest.db` with whatever `-wal` file the backup
+# holds. `hooks` gives the progress handler, and `limits` `sqlite3_limit`.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
 secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 shellexpand = "3.1"
@@ -52,7 +51,6 @@ tokio = { version = "1.49", features = ["full"] }
 assert_fs = "1.1"
 predicates = "3.1"
 pretty_assertions = "1.4.1"
-sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros", "stream", "mock"] }
 
 [lints.clippy]
 cargo = { level = "warn", priority = -1 }

@@ -9,11 +9,95 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
+  settings that SQLite advises for a database from someone else
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#251](https://github.com/akiomik/idig/pull/251)).
+- `search` and `extract` refuse a `Manifest.db` in which `Files` is a view,
+  which a backup made by Finder never has. Before, a view was read like a
+  table, so a crafted backup could make it return files without end, until
+  the time limit stopped it, or end early
+  ([#148](https://github.com/akiomik/idig/issues/148),
+  [#194](https://github.com/akiomik/idig/pull/194)). They also refuse a
+  schema of more than 1000 tables, indexes and triggers, a table of more than
+  100 columns, a statement in it longer than 1 MiB or an expression nested
+  more than 100 deep, and stop at a value longer than 16 MiB. Finder writes
+  far less.
+- A `Manifest.db` whose schema has names that are not valid UTF-8 is read as
+  others are. Before, it was refused, as sqlx would have panicked on it
+  ([#194](https://github.com/akiomik/idig/pull/194)).
+- `search` and `extract` refuse a backup whose `Manifest.db` changes while
+  they read it, or beside which a `-wal` or `-journal` file appears, as
+  another program is then writing it. A `-wal`, `-journal` or `-shm` file
+  beside it that is a hard link to a file that the backup's owner does not
+  own is refused, as the backup's other files are
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
+- `search` and `extract` read a `Manifest.db` whose `-journal` holds an
+  unfinished change, as an interrupted backup can leave it. They read a
+  private copy, in which SQLite rolls the change back, and the backup stays
+  as it was. Before, they refused it
+  ([#143](https://github.com/akiomik/idig/issues/143),
+  [#198](https://github.com/akiomik/idig/issues/198)).
+- `search` and `extract` refuse a `Manifest.db` with both a `-wal` and a
+  `-journal` beside it, which neither Finder nor a device leaves, a
+  `-journal` that names another file as part of a transaction across
+  databases, and one that another program holds a lock on to write it. They
+  also refuse to copy it, with a `-wal` or `-journal`, where the temporary
+  directory has too little room for the copy, or where another user could
+  change it or a directory on the way to it
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
+- While `search` and `extract` read such a copy, SIGINT, SIGTERM, SIGHUP and
+  SIGQUIT remove it before idig exits, with the status that a shell reports
+  for the signal, as for an encrypted backup
+  ([#198](https://github.com/akiomik/idig/issues/198)).
 - On Macs with Apple silicon, an encrypted backup is decrypted with the
   processor's AES instructions, rather than in software. This comes with
   updating the RustCrypto crates `aes` to 0.9, `aes-kw` to 0.3 and `cbc` to
   0.2; what is decrypted does not change
   ([#250](https://github.com/akiomik/idig/pull/250)).
+
+### Fixed
+
+- `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
+  column, with SQLite's "no such column". Before, they listed the column's
+  name as each file's value, as SQLite reads a name in double quotes that
+  matches no column as a string. Only a damaged or crafted file lacks one
+  ([#252](https://github.com/akiomik/idig/issues/252)).
+
+### Security
+
+- `search` and `extract` read a `Manifest.db` with neither a `-wal` nor a
+  `-journal` file beside it, as Finder leaves a backup, through the backup's
+  directory as idig opened it. Before, SQLite opened it again by its path,
+  where another program could put a different file once idig had checked it.
+  Nothing is added beside it any more: one in write-ahead log mode used to
+  get an empty `-wal` and a `-shm` file. With either file beside it, SQLite
+  reads a private copy of both, which idig makes from what it opened in the
+  backup's directory, in a folder that only you can enter. Before, SQLite
+  opened them by their path, and could add a `-shm` file beside them
+  ([#143](https://github.com/akiomik/idig/issues/143),
+  [#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
+- `search` and `extract` now stop reading a crafted `Manifest.db` once the
+  files it lists come to more than the data that it and its `-wal` file hold,
+  which a real backup never does. Its pages can share their contents, and its
+  columns can be computed, or take defaults that its rows do not store, so a
+  small file could list many gigabytes. The holes of a sparse file do not
+  count, where the volume shows them. This bounds memory only in part: idig
+  holds several times what it counts, and a file that macOS, a volume or a
+  disk image compresses, or one on a network share, counts at its full
+  length, so it can still take far more memory than it costs to send. SQLite itself may
+  hold at most 256 MiB, and keeps the tables it makes to answer a query in
+  that memory rather than in temporary files, which a crafted file could make
+  as large as it liked. The files are no longer sorted by SQLite
+  ([#169](https://github.com/akiomik/idig/issues/169),
+  [#251](https://github.com/akiomik/idig/pull/251)).
+- A panic while reading `Manifest.db` ends idig. Before, it could end the
+  query as if it had found no more files, which `search` and `extract`
+  reported with exit status 0
+  ([#196](https://github.com/akiomik/idig/issues/196)).
 
 ## [0.5.1] - 2026-12-17
 
