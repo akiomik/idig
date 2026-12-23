@@ -20,6 +20,14 @@ A tool for extracting files from iPhone backups.
 
 Pre-built binaries are available for download from [the release page](https://github.com/akiomik/idig/releases/latest).
 
+Releases after v0.5.1 come with a signed record of the workflow and commit that
+built them. To check a downloaded archive against it with the
+[GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify idig-macOS-arm64.tar.gz --repo akiomik/idig
+```
+
 ## Usage
 
 ### Prerequisites
