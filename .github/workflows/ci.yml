@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       - name: Run tests
         run: cargo test --all-features --workspace
         env:
@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       - name: Run tests
         run: cargo test --all-features --workspace
         env:
@@ -64,9 +64,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@v2.90.18
+        uses: taiki-e/install-action@v2.91.3
         with:
           tool: cargo-mutants@27.1.0
       # HEAD is the pull request merged into the base, and HEAD^1 is that
@@ -104,7 +104,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           components: rustfmt
       - name: Check formatting
@@ -121,7 +121,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           components: clippy
       - name: Clippy check
@@ -136,7 +136,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -155,7 +155,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install zizmor
-        uses: taiki-e/install-action@v2.90.18
+        uses: taiki-e/install-action@v2.91.3
         with:
           tool: zizmor@1.33.1
       # By default, zizmor skips files that a .gitignore excludes, and warns
@@ -178,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2.90.18
+        uses: taiki-e/install-action@v2.91.3
         with:
           tool: cargo-audit@0.23.0
       # Run directly rather than as `cargo audit`, which would first install
@@ -197,9 +197,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.18
+        uses: taiki-e/install-action@v2.91.3
         with:
           tool: cargo-llvm-cov
       - name: Generate code coverage
