@@ -5,15 +5,11 @@ use plist::Data;
 use secrecy::SecretString;
 use serde::Deserialize;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
-use std::mem;
 use std::os::fd::{AsFd as _, BorrowedFd};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::cipher::{check_lengths, decrypt};
@@ -23,25 +19,10 @@ use crate::application::stored_files::BackupDir;
 use crate::domain::entities::File as BackupFile;
 use crate::domain::repositories::BackupFileSource;
 use crate::infrastructure::plist::bounded;
+use crate::infrastructure::private_files;
 
 /// Attempts at finding an unused name for the decrypted Manifest.db
 const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
-
-/// Suffixes of the files `SQLite` may create next to a database
-const DATABASE_FILE_SUFFIXES: [&str; 4] = ["", "-journal", "-wal", "-shm"];
-
-/// The decrypted copies of Manifest.db that currently exist
-static DECRYPTED_MANIFESTS: Registry = Registry::new();
-
-/// Removes every decrypted copy of Manifest.db that still exists, and
-/// prevents new ones from being created
-///
-/// Destructors do not run when idig exits on a signal, so call this before
-/// exiting from a signal handler.
-#[inline]
-pub fn remove_decrypted_manifests() {
-    DECRYPTED_MANIFESTS.remove_all();
-}
 
 /// The parts of an encrypted backup's `Manifest.plist` that unlocking it
 /// needs
@@ -186,7 +167,7 @@ impl DecryptedManifest {
                 "idig-manifest-{}-{nanos}-{attempt}.db",
                 process::id()
             ));
-            match DECRYPTED_MANIFESTS.create(&path) {
+            match private_files::create_database(&path) {
                 Ok(file) => return Ok((Self { path }, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
@@ -212,95 +193,7 @@ impl DecryptedManifest {
 impl Drop for DecryptedManifest {
     #[inline]
     fn drop(&mut self) {
-        remove_database_files(&self.path);
-        DECRYPTED_MANIFESTS.forget(&self.path);
-    }
-}
-
-/// Private files to remove if idig is stopped before it removes them itself
-#[derive(Debug)]
-struct Registry {
-    state: Mutex<RegistryState>,
-}
-
-#[derive(Debug)]
-struct RegistryState {
-    paths: Vec<PathBuf>,
-    /// Set once the files have been removed for exiting; no more are created
-    closed: bool,
-}
-
-impl Registry {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(RegistryState {
-                paths: Vec::new(),
-                closed: false,
-            }),
-        }
-    }
-
-    /// Creates a new file at `path` that only the current user can read, and
-    /// registers it
-    ///
-    /// The lock is held while the file is created, so a concurrent
-    /// [`Self::remove_all`] either sees the file or prevents its creation.
-    fn create(&self, path: &Path) -> io::Result<File> {
-        let mut state = self.lock();
-        if state.closed {
-            return Err(io::Error::other("idig is exiting"));
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "`create_new` refuses whatever is at the path, a link included"
-        )]
-        let file = options.open(path)?;
-        state.paths.push(path.to_path_buf());
-        drop(state);
-        Ok(file)
-    }
-
-    fn forget(&self, path: &Path) {
-        self.lock().paths.retain(|registered| registered != path);
-    }
-
-    #[cfg(test)]
-    fn contains(&self, path: &Path) -> bool {
-        self.lock()
-            .paths
-            .iter()
-            .any(|registered| registered == path)
-    }
-
-    /// Removes the registered files and refuses to create more
-    fn remove_all(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        for path in mem::take(&mut state.paths) {
-            remove_database_files(&path);
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, RegistryState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Removes a database and the journal files `SQLite` may have left next to it
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the decrypted copy of Manifest.db is kept by path in the temporary directory until step 4 of #198 changes how it is read"
-)]
-fn remove_database_files(path: &Path) {
-    // Best effort: most of these files usually do not exist.
-    for suffix in DATABASE_FILE_SUFFIXES {
-        let mut file = path.to_path_buf().into_os_string();
-        file.push(suffix);
-        drop(fs::remove_file(file));
+        private_files::remove(&self.path);
     }
 }
 
@@ -314,7 +207,7 @@ mod tests {
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
     use crate::test_file_size;
     use plist::{Dictionary, Value};
-    use std::fs::{read, read_to_string, write};
+    use std::fs::{self, OpenOptions, read, read_to_string, write};
     const MANIFEST_CLASS: u32 = 3;
     const FILE_CLASS: u32 = 4;
     const FILE_KEY: [u8; 32] = [22; 32];
@@ -681,67 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn test_registry_removes_files_left_behind() -> Result<()> {
-        let temp = assert_fs::TempDir::new()?;
-        let registry = Registry::new();
-        let kept = temp.path().join("kept.db");
-        let forgotten = temp.path().join("forgotten.db");
-        drop(registry.create(&kept)?);
-        drop(registry.create(&forgotten)?);
-        let mut journal = kept.clone().into_os_string();
-        journal.push("-journal");
-        write(&journal, "journal")?;
-        registry.forget(&forgotten);
-
-        registry.remove_all();
-
-        assert!(!kept.exists());
-        assert!(!Path::new(&journal).exists());
-        assert!(forgotten.exists());
-        Ok(())
-    }
-
-    // Sequential, so it does not catch a lock released between the check and
-    // the creation (#119).
-    #[test]
-    fn test_registry_creates_nothing_after_removing_all() -> Result<()> {
-        let temp = assert_fs::TempDir::new()?;
-        let registry = Registry::new();
-        let late = temp.path().join("late.db");
-
-        // A signal handler cleaned up while the main thread was about to
-        // create a file.
-        registry.remove_all();
-
-        assert!(registry.create(&late).is_err());
-        assert!(!late.exists());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_registry_creates_private_files() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let temp = assert_fs::TempDir::new()?;
-        let registry = Registry::new();
-        let path = temp.path().join("private.db");
-
-        drop(registry.create(&path)?);
-
-        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-        assert!(registry.create(&path).is_err(), "must not reuse a file");
-        Ok(())
-    }
-
-    #[test]
     fn test_decrypted_manifest_is_registered_until_dropped() -> Result<()> {
         let (manifest, file) = DecryptedManifest::create()?;
         drop(file);
         let path = manifest.path().to_path_buf();
 
-        assert!(DECRYPTED_MANIFESTS.contains(&path));
+        assert!(private_files::is_registered(&path));
         drop(manifest);
-        assert!(!DECRYPTED_MANIFESTS.contains(&path));
+        assert!(!private_files::is_registered(&path));
         assert!(!path.exists());
         Ok(())
     }

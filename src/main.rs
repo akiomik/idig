@@ -16,10 +16,9 @@ use idig::application::display_service::{Message, print_line, print_message, std
 use idig::application::system::ensure_supported;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
-use idig::infrastructure::encryption::{
-    DecryptedManifest, EncryptedBackup, remove_decrypted_manifests,
-};
+use idig::infrastructure::encryption::{DecryptedManifest, EncryptedBackup};
 use idig::infrastructure::plist::entities::BackupManifest;
+use idig::infrastructure::private_files::remove_private_files;
 use idig::{
     AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
     DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
@@ -274,8 +273,8 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
     let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
     let manifest_path = backup_path.join("Manifest.db");
     // The backup is opened once, and its files are read through it without
-    // following a link (#145, #198). SQLite still opens Manifest.db by its
-    // path until step 4 of #198; `DatabaseConnection::open` checks it first.
+    // following a link (#145, #198). SQLite reads Manifest.db through it
+    // too, or a copy of it when a `-wal` or `-journal` is beside it.
     let backup = BackupDir::open(&backup_path)?;
     if backup.open_file("Manifest.db")?.is_none() {
         return Err(anyhow::anyhow!(
@@ -296,7 +295,7 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         let password = read_password()?;
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
-        remove_decrypted_manifests_on_signal()?;
+        remove_private_files_on_signal()?;
         print_message(&Message::UNLOCKING);
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
         let manifest = encrypted.decrypt_manifest()?;
@@ -310,25 +309,28 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         });
     }
 
-    let db = DatabaseConnection::open(&manifest_path).await?;
+    // The handler that removes the copy is set up only for a copy, so that
+    // a signal otherwise stops idig as it always has.
+    let db = DatabaseConnection::open_backup(&backup, remove_private_files_on_signal).await?;
     Ok(OpenedBackup {
         db,
         files: BackupFiles::Plain(backup),
     })
 }
 
-/// Removes the decrypted copy of Manifest.db and exits when idig is
-/// interrupted or terminated, since destructors do not run then
+/// Removes idig's private files, such as the decrypted copy of an encrypted
+/// backup's Manifest.db, and exits when idig is interrupted or terminated,
+/// since destructors do not run then
 ///
 /// The handler runs on a worker thread, so it responds even while the main
 /// thread is busy extracting files.
-fn remove_decrypted_manifests_on_signal() -> Result<()> {
+fn remove_private_files_on_signal() -> Result<()> {
     for (number, status) in signals_to_handle()? {
         // Registered here, before anything is decrypted, rather than in the task.
         let mut received = signal(SignalKind::from_raw(number))?;
         tokio::spawn(async move {
             if received.recv().await.is_some() {
-                remove_decrypted_manifests();
+                remove_private_files();
                 // A failure to write must not end this task before it exits.
                 print_message(&Message::LINE_BREAK);
                 process::exit(status);
@@ -565,7 +567,7 @@ mod tests {
             .enable_all()
             .build()?
             .block_on(async {
-                remove_decrypted_manifests_on_signal()?;
+                remove_private_files_on_signal()?;
                 for &number in &handled {
                     let current = disposition(number)?;
                     assert_ne!(current, libc::SIG_DFL, "signal {number} has no handler");

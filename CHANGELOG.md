@@ -26,9 +26,55 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A `Manifest.db` whose schema has names that are not valid UTF-8 is read as
   others are. Before, it was refused, as sqlx would have panicked on it
   ([#194](https://github.com/akiomik/idig/pull/194)).
+- `search` and `extract` refuse a backup whose `Manifest.db` changes while
+  they read it, or beside which a `-wal` or `-journal` file appears, as
+  another program is then writing it. A `-wal`, `-journal` or `-shm` file
+  beside it that is a hard link to a file that the backup's owner does not
+  own is refused, as the backup's other files are
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
+- `search` and `extract` read a `Manifest.db` whose `-journal` holds an
+  unfinished change, as an interrupted backup can leave it. They read a
+  private copy, in which SQLite rolls the change back, and the backup stays
+  as it was. Before, they refused it
+  ([#143](https://github.com/akiomik/idig/issues/143),
+  [#198](https://github.com/akiomik/idig/issues/198)).
+- `search` and `extract` refuse a `Manifest.db` with both a `-wal` and a
+  `-journal` beside it, which neither Finder nor a device leaves, a
+  `-journal` that names another file as part of a transaction across
+  databases, and one that another program holds a lock on to write it. They
+  also refuse to copy it, with a `-wal` or `-journal`, where the temporary
+  directory has too little room for the copy, or where another user could
+  change it or a directory on the way to it
+  ([#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
+- While `search` and `extract` read such a copy, SIGINT, SIGTERM, SIGHUP and
+  SIGQUIT remove it before idig exits, with the status that a shell reports
+  for the signal, as for an encrypted backup
+  ([#198](https://github.com/akiomik/idig/issues/198)).
+
+### Fixed
+
+- `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
+  column, with SQLite's "no such column". Before, they listed the column's
+  name as each file's value, as SQLite reads a name in double quotes that
+  matches no column as a string. Only a damaged or crafted file lacks one
+  ([#252](https://github.com/akiomik/idig/issues/252)).
 
 ### Security
 
+- `search` and `extract` read a `Manifest.db` with neither a `-wal` nor a
+  `-journal` file beside it, as Finder leaves a backup, through the backup's
+  directory as idig opened it. Before, SQLite opened it again by its path,
+  where another program could put a different file once idig had checked it.
+  Nothing is added beside it any more: one in write-ahead log mode used to
+  get an empty `-wal` and a `-shm` file. With either file beside it, SQLite
+  reads a private copy of both, which idig makes from what it opened in the
+  backup's directory, in a folder that only you can enter. Before, SQLite
+  opened them by their path, and could add a `-shm` file beside them
+  ([#143](https://github.com/akiomik/idig/issues/143),
+  [#198](https://github.com/akiomik/idig/issues/198),
+  [#234](https://github.com/akiomik/idig/issues/234)).
 - `search` and `extract` now stop reading a crafted `Manifest.db` once the
   files it lists come to more than the data that it and its `-wal` file hold,
   which a real backup never does. Its pages can share their contents, and its
