@@ -20,6 +20,14 @@ A tool for extracting files from iPhone backups.
 
 Pre-built binaries are available for download from [the release page](https://github.com/akiomik/idig/releases/latest).
 
+Releases after v0.5.1 come with a signed record of the workflow and commit that
+built them. To check a downloaded archive against it with the
+[GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify idig-macOS-arm64.tar.gz --repo akiomik/idig
+```
+
 ## Usage
 
 ### Prerequisites
@@ -222,10 +230,12 @@ idig device backup --output ~/idig-backups
 ### Command Options
 
 ```
+A tool for extracting files from iPhone backups
+
 Usage: idig <COMMAND>
 
 Commands:
-  list     List all available backups [aliases: ls]
+  list     List all available backups [alias: ls]
   search   Search for files based on various criteria
   extract  Extract files based on search criteria
   device   Work with devices connected over USB or Wi-Fi
@@ -296,6 +306,18 @@ Commands:
   pull    Copy files from a device's media directory or an app's documents
   backup  Create a backup of a device
   help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+```
+List connected devices
+
+Usage: idig device list
+
+Options:
+  -h, --help  Print help
 ```
 
 ```
