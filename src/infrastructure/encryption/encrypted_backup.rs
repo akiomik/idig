@@ -80,6 +80,24 @@ impl EncryptedBackup {
         })
     }
 
+    /// Returns whether a rollback journal or a write-ahead log is beside
+    /// Manifest.db, which [`Self::decrypt_manifest`] does not read
+    ///
+    /// A log can hold changes that Manifest.db lacks, and a journal what
+    /// undoes unfinished ones in it. An empty one holds nothing. One that
+    /// cannot be opened, such as a link, counts as there.
+    #[must_use]
+    #[inline]
+    pub fn has_unread_log(&self) -> bool {
+        ["Manifest.db-journal", "Manifest.db-wal"]
+            .into_iter()
+            .any(|name| match self.backup.open_file(name) {
+                Ok(None) => false,
+                Ok(Some(log)) => log.metadata().map_or(true, |metadata| metadata.len() > 0),
+                Err(_) => true,
+            })
+    }
+
     /// Decrypts Manifest.db into a new temporary file that only the current
     /// user can read, and that is deleted when the result is dropped
     ///
@@ -290,6 +308,29 @@ mod tests {
             FileFlags::REGULAR_FILE,
             metadata,
         ))
+    }
+
+    /// A log beside Manifest.db is noticed, unless it is empty
+    #[test]
+    fn test_has_unread_log() -> Result<()> {
+        for name in ["Manifest.db-journal", "Manifest.db-wal"] {
+            let temp = assert_fs::TempDir::new()?;
+            let id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+            write_backup(temp.path(), &[0; 4096], id, b"")?;
+            let backup = unlock(temp.path(), PASSWORD)?;
+            assert!(!backup.has_unread_log(), "{name}");
+
+            write(temp.path().join(name), "")?;
+            assert!(!backup.has_unread_log(), "{name}");
+
+            write(temp.path().join(name), "changes")?;
+            assert!(backup.has_unread_log(), "{name}");
+
+            fs::remove_file(temp.path().join(name))?;
+            fs::create_dir(temp.path().join(name))?;
+            assert!(backup.has_unread_log(), "{name}");
+        }
+        Ok(())
     }
 
     #[test]
