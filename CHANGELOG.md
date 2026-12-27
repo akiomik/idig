@@ -55,6 +55,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `extract --output=~/out` writes to `out` in your home directory, as
+  `device pull` and `device backup` do. Before, it created a directory named
+  `~` in the current one, as shells expand a `~` only at the start of a word.
 - `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
   column, with SQLite's "no such column". Before, they listed the column's
   name as each file's value, as SQLite reads a name in double quotes that
