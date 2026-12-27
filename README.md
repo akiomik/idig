@@ -41,16 +41,16 @@ ls ~/Library/Application\ Support/MobileSync/Backup
 2. Search for files in the backup using `idig search`:
 
 ```bash
-idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
-     search --domain-contains com.apple.news \
+idig search --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
+            --domain-contains com.apple.news \
             --path-contains Documents
 ```
 
 3. Extract files from the backup using `idig extract`:
 
 ```bash
-idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
-     extract --domain-contains com.apple.news \
+idig extract --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
+             --domain-contains com.apple.news \
              --path-contains Documents \
              --output extracted-files
 ```
