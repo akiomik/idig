@@ -1,6 +1,5 @@
 //! Display service for formatting and presenting search results
 
-// BackupEntry is no longer used since ListService only returns Metadata
 use crate::{
     BackupDevice, BackupProgressUpdate, BackupSummary, Device, ExtractResult, File,
     FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure, PullResult,
@@ -1058,6 +1057,7 @@ mod tests {
         assert!(output.contains('2'));
         assert!(output.contains("Errors"));
         assert!(output.contains('0'));
+        assert!(!output.contains("Error details"), "{output}");
     }
 
     #[test]
@@ -1114,12 +1114,23 @@ mod tests {
 
         let output = service.format_device_list(&devices);
 
-        assert!(output.contains("00008140-001234567890801E"));
-        assert!(output.contains("USB"));
-        assert!(output.contains("Network"));
-        assert!(output.contains("My iPhone"));
-        assert!(output.contains("iPhone17,5"));
-        assert!(output.contains("27.2.1"));
+        // The header and the rows, so that each value is checked to stand
+        // under its own heading
+        let cells: Vec<Vec<&str>> = output
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .map(|line| line.trim_matches('│').split('│').map(str::trim).collect())
+            .collect();
+        let udid = "00008140-001234567890801E";
+        assert_eq!(
+            cells,
+            [
+                ["UDID", "Connection", "Name", "Model", "iOS"],
+                [udid, "USB", "My iPhone", "iPhone17,5", "27.2.1"],
+                [udid, "Network", "-", "-", "-"],
+            ],
+            "{output}"
+        );
         assert!(output.contains("Found 2 device connection(s)"));
     }
 

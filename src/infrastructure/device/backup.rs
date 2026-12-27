@@ -3187,6 +3187,8 @@ mod tests {
         Ok(())
     }
 
+    /// The destination stays when there is nothing to move onto it, whether
+    /// the source is missing or its directory is too
     #[tokio::test]
     async fn test_delegate_rename_keeps_directory_when_source_is_missing() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -3195,12 +3197,12 @@ mod tests {
         write(dir.join("aa/old"), "old")?;
         let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
-        let result = delegate
-            .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
-            .await;
+        for missing in ["missing", "Snapshot/missing"] {
+            let result = delegate.rename(&dir.join(missing), &dir.join("aa")).await;
 
-        assert!(result.is_err());
-        assert_eq!(read_to_string(dir.join("aa/old"))?, "old");
+            assert!(result.is_err(), "{missing}");
+            assert_eq!(read_to_string(dir.join("aa/old"))?, "old", "{missing}");
+        }
         Ok(())
     }
 
