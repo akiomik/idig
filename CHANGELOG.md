@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- The release binaries come with a build provenance attestation, a signed
+  record of the workflow and commit that built them.
+  `gh attestation verify` checks an archive against it
+  ([#265](https://github.com/akiomik/idig/pull/265)).
+
 ### Changed
 
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
