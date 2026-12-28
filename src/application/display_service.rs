@@ -77,6 +77,13 @@ impl Message {
     pub const UNLOCKING: Self =
         Self::fixed("Unlocking the encrypted backup. This takes a few seconds.\n");
 
+    /// The warning that the file list of an encrypted backup may be wrong,
+    /// as a file that can hold or undo changes to it is beside it
+    pub const LOG_NOT_READ: Self = Self::fixed(
+        "Warning: a -wal or -journal file is beside Manifest.db. idig does not read it in an \
+         encrypted backup, so the list of files may be wrong or incomplete.\n",
+    );
+
     /// Returns idig's own fixed `text` as a message
     const fn fixed(text: &'static str) -> Self {
         Self(Cow::Borrowed(text))

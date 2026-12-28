@@ -70,6 +70,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   name as each file's value, as SQLite reads a name in double quotes that
   matches no column as a string. Only a damaged or crafted file lacks one
   ([#252](https://github.com/akiomik/idig/issues/252)).
+- `search` and `extract` warn when a `-wal` or `-journal` file that is not
+  empty is beside the `Manifest.db` of an encrypted backup. idig does not
+  read it there, and before, it listed the files of `Manifest.db` alone
+  without a word.
+- `device backup` refuses a device's request to move a directory into itself,
+  and the backup then fails, as for a copy. Before, it removed what was at
+  the destination, and the move failed after that.
 
 ### Security
 

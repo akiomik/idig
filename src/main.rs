@@ -299,6 +299,9 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         remove_private_files_on_signal()?;
         print_message(&Message::UNLOCKING);
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
+        if encrypted.has_unread_log() {
+            print_message(&Message::LOG_NOT_READ);
+        }
         let manifest = encrypted.decrypt_manifest()?;
         let db = DatabaseConnection::open(manifest.path()).await?;
         return Ok(OpenedBackup {
