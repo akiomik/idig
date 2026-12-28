@@ -49,16 +49,16 @@ ls ~/Library/Application\ Support/MobileSync/Backup
 2. Search for files in the backup using `idig search`:
 
 ```bash
-idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
-     search --domain-contains com.apple.news \
+idig search --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
+            --domain-contains com.apple.news \
             --path-contains Documents
 ```
 
 3. Extract files from the backup using `idig extract`:
 
 ```bash
-idig --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
-     extract --domain-contains com.apple.news \
+idig extract --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
+             --domain-contains com.apple.news \
              --path-contains Documents \
              --output extracted-files
 ```
@@ -101,7 +101,9 @@ it, idig reads a copy of both, which it makes in a folder of its own in the
 temporary directory and removes afterwards. That needs room for both there,
 and a temporary directory that no one else can change, nor any directory on
 the way to it, as the one that macOS gives each user is. Set `TMPDIR` to
-choose another.
+choose another. In an encrypted backup, idig reads `Manifest.db` alone, and
+warns that the list of files may be wrong when either file is there and not
+empty.
 
 ### How Names Are Shown
 

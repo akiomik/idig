@@ -136,6 +136,27 @@ mod tests {
     use super::*;
     use crate::{BasicQuery, FileQuery};
 
+    /// Parameters with every condition set.
+    fn every_option(use_or: bool) -> SearchParams {
+        SearchParams::new(
+            Some("AppDomain-com.example".to_owned()),
+            Some("example".to_owned()),
+            Some("Documents/notes.txt".to_owned()),
+            Some("notes".to_owned()),
+            use_or,
+        )
+    }
+
+    /// The conditions that [`every_option`] asks for.
+    fn every_condition() -> Vec<BasicQuery> {
+        vec![
+            BasicQuery::DomainExact("AppDomain-com.example".to_owned()),
+            BasicQuery::DomainContains("example".to_owned()),
+            BasicQuery::PathExact("Documents/notes.txt".to_owned()),
+            BasicQuery::PathContains("notes".to_owned()),
+        ]
+    }
+
     #[test]
     fn test_build_query_single_condition() {
         let params = SearchParams::new(Some("com.apple.test".to_owned()), None, None, None, false);
@@ -151,23 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn test_build_query_multiple_conditions_and() {
-        let params = SearchParams::new(
-            Some("com.apple.test".to_owned()),
-            None,
-            None,
-            Some("Documents".to_owned()),
-            false,
+    fn test_build_query_multiple_conditions_and() -> Result<()> {
+        assert_eq!(
+            every_option(false).build_query()?,
+            FileQuery::all_of(every_condition())
         );
-
-        let result = params.build_query();
-        assert!(result.is_ok());
-
-        if let Ok(FileQuery::Composite(_)) = result {
-            // This is expected for multiple conditions
-        } else {
-            panic!("Expected Composite query for multiple conditions");
-        }
+        Ok(())
     }
 
     #[test]
@@ -183,22 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn test_build_query_multiple_conditions_or() {
-        let params = SearchParams::new(
-            Some("com.apple.test".to_owned()),
-            None,
-            None,
-            Some("Documents".to_owned()),
-            true,
+    fn test_build_query_multiple_conditions_or() -> Result<()> {
+        assert_eq!(
+            every_option(true).build_query()?,
+            FileQuery::any_of(every_condition())
         );
-
-        let result = params.build_query();
-        assert!(result.is_ok());
-
-        if let Ok(FileQuery::Composite(_)) = result {
-            // This is expected for multiple conditions
-        } else {
-            panic!("Expected Composite query for multiple conditions");
-        }
+        Ok(())
     }
 }

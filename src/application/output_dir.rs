@@ -506,8 +506,6 @@ mod tests {
         Ok(())
     }
 
-    /// A directory below the output directory is refused where it is the
-    /// backup, and allowed elsewhere
     /// A new output directory inside the backup, or through a link to it,
     /// is refused before anything is created in the backup (#159)
     #[test]
@@ -537,6 +535,8 @@ mod tests {
         Ok(())
     }
 
+    /// A directory below the output directory is refused where it is the
+    /// backup, and allowed elsewhere
     #[test]
     fn test_ensure_not_refuses_the_backup() -> Result<()> {
         let temp = TempDir::new()?;

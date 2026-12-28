@@ -125,7 +125,8 @@ async fn run(display_service: &DisplayService) -> Result<()> {
 
             let params =
                 SearchParams::new(domain_exact, domain_contains, path_exact, path_contains, or);
-            let output = output_dir(Path::new(&output), into_existing);
+            let output = expand_tilde(Path::new(&output));
+            let output = output_dir(&output, into_existing);
 
             let result = match &backup.files {
                 BackupFiles::Encrypted { backup, .. } => {
@@ -298,6 +299,9 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         remove_private_files_on_signal()?;
         print_message(&Message::UNLOCKING);
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
+        if encrypted.has_unread_log() {
+            print_message(&Message::LOG_NOT_READ);
+        }
         let manifest = encrypted.decrypt_manifest()?;
         let db = DatabaseConnection::open(manifest.path()).await?;
         return Ok(OpenedBackup {

@@ -31,8 +31,12 @@ impl ExtractService {
     ///
     /// Returns an error if:
     /// - Search fails
-    /// - File system operations fail
-    /// - Source files are not found
+    /// - The output directory cannot be created, or already exists where a
+    ///   new one is asked for
+    /// - The output directory is `backup`, or inside it
+    ///
+    /// A file that cannot be extracted is among the errors of the result
+    /// instead.
     #[allow(
         clippy::future_not_send,
         reason = "Repository trait doesn't guarantee Send futures"
@@ -56,8 +60,12 @@ impl ExtractService {
     ///
     /// Returns an error if:
     /// - Search fails
-    /// - The output directory cannot be created
+    /// - The output directory cannot be created, or already exists where a
+    ///   new one is asked for
     /// - The output directory is the backup that `source` reads, or inside it
+    ///
+    /// A file that cannot be extracted is among the errors of the result
+    /// instead.
     #[allow(
         clippy::future_not_send,
         reason = "Repository trait doesn't guarantee Send futures"
@@ -291,7 +299,8 @@ impl Default for ExtractService {
 pub struct ExtractResult {
     /// Number of files successfully extracted
     pub extracted_count: usize,
-    /// Number of files skipped (source not found)
+    /// Number of entries skipped, as the backup holds no data for them:
+    /// directories, symbolic links and empty files
     pub skipped_count: usize,
     /// Errors encountered during extraction
     pub errors: Vec<ExtractError>,

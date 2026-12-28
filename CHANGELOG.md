@@ -7,7 +7,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-28
+## [0.6.0] - 2026-12-29
 
 ### Added
 
@@ -64,11 +64,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `extract --output=~/out` writes to `out` in your home directory, as
+  `device pull` and `device backup` do. Before, it created a directory named
+  `~` in the current one, as shells expand a `~` only at the start of a word
+  ([#271](https://github.com/akiomik/idig/pull/271)).
 - `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
   column, with SQLite's "no such column". Before, they listed the column's
   name as each file's value, as SQLite reads a name in double quotes that
   matches no column as a string. Only a damaged or crafted file lacks one
   ([#252](https://github.com/akiomik/idig/issues/252)).
+- `search` and `extract` warn when a `-wal` or `-journal` file that is not
+  empty is beside the `Manifest.db` of an encrypted backup. idig does not
+  read it there, and before, it listed the files of `Manifest.db` alone
+  without a word
+  ([#270](https://github.com/akiomik/idig/pull/270)).
+- `device backup` refuses a device's request to move a directory into itself,
+  and the backup then fails, as for a copy. Before, it removed what was at
+  the destination, and the move failed after that
+  ([#270](https://github.com/akiomik/idig/pull/270)).
 
 ### Security
 

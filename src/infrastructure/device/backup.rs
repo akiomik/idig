@@ -1205,18 +1205,26 @@ impl DeviceDir {
     /// is at `to` is then removed first, so that the move replaces it. Not if
     /// `from` does not exist, or if `to` is `from` or holds it under any
     /// name: identities are compared, as on a case-insensitive volume `aa`
-    /// and `AA` are one directory.
+    /// and `AA` are one directory. Nor if `from` holds `to`, as a directory
+    /// cannot be moved into itself.
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let (from_dir, from_dirs, from_name) = self.existing_parent_of(from)?;
-        let (to_dir, _, to_name) = self.existing_parent_of(to)?;
+        let (to_dir, to_dirs, to_name) = self.existing_parent_of(to)?;
         let source = Self::stat_of(&from_dir, &from_name, from)?
             .with_context(|| format!("Failed to move {}: it does not exist", from.display()))?;
         let source_type = ensure_stored(&source, from)?;
+        let moved = FileIdentity::from_stat(&source);
+        if source_type == FileType::Directory && to_dirs.contains(&moved) {
+            return Err(Refusal::error(format!(
+                "Refusing to move {} into itself, at {}",
+                from.display(),
+                to.display()
+            )));
+        }
         if let Some(destination) = Self::stat_of(&to_dir, &to_name, to)? {
             let destination_type = ensure_stored(&destination, to)?;
             let target = FileIdentity::from_stat(&destination);
-            let holds_source =
-                target == FileIdentity::from_stat(&source) || from_dirs.contains(&target);
+            let holds_source = target == moved || from_dirs.contains(&target);
             if !holds_source
                 && (destination_type == FileType::Directory || source_type == FileType::Directory)
             {
@@ -2372,6 +2380,36 @@ mod tests {
         Ok(())
     }
 
+    /// A directory is never moved into itself, which the system refuses, so
+    /// what is at the destination stays
+    #[tokio::test]
+    async fn test_delegate_never_moves_a_directory_into_itself() -> anyhow::Result<()> {
+        let ws = workspace()?;
+        let dir = &ws.device_dir;
+        create_dir_all(dir.join("a/b/c"))?;
+        write(dir.join("a/b/c/file"), "data")?;
+        let delegate = ProgressDelegate::open(|_| {}, dir, None)?;
+
+        for destination in ["a/b", "a/b/c"] {
+            let result = delegate
+                .rename(&dir.join("a"), &dir.join(destination))
+                .await;
+
+            assert!(result.is_err(), "{destination}");
+            assert_eq!(
+                read_to_string(dir.join("a/b/c/file"))?,
+                "data",
+                "{destination}"
+            );
+        }
+        assert!(
+            delegate
+                .refusal()
+                .is_some_and(|refusal| refusal.contains("into itself"))
+        );
+        Ok(())
+    }
+
     /// A directory is never copied into itself, which would never end
     #[tokio::test]
     async fn test_delegate_never_copies_a_directory_into_itself() -> anyhow::Result<()> {
@@ -3187,6 +3225,8 @@ mod tests {
         Ok(())
     }
 
+    /// The destination stays when there is nothing to move onto it, whether
+    /// the source is missing or its directory is too
     #[tokio::test]
     async fn test_delegate_rename_keeps_directory_when_source_is_missing() -> anyhow::Result<()> {
         let temp = assert_fs::TempDir::new()?;
@@ -3195,12 +3235,12 @@ mod tests {
         write(dir.join("aa/old"), "old")?;
         let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
 
-        let result = delegate
-            .rename(&dir.join("Snapshot/missing"), &dir.join("aa"))
-            .await;
+        for missing in ["missing", "Snapshot/missing"] {
+            let result = delegate.rename(&dir.join(missing), &dir.join("aa")).await;
 
-        assert!(result.is_err());
-        assert_eq!(read_to_string(dir.join("aa/old"))?, "old");
+            assert!(result.is_err(), "{missing}");
+            assert_eq!(read_to_string(dir.join("aa/old"))?, "old", "{missing}");
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! How idig reads the path given as `--backup-dir`
+//! How idig reads the paths given as `--backup-dir` and `--output`
 
 // The methods in clippy.toml are disallowed in production code only.
 #![allow(
@@ -53,5 +53,32 @@ fn test_search_reads_a_relative_backup_dir_that_reads_as_a_url() -> Result<()> {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("intended.txt"), "{stdout}");
     assert!(!stdout.contains("decoy.txt"), "{stdout}");
+    Ok(())
+}
+
+/// `extract` reads a leading `~` in `--output` as your home directory, as
+/// the other options that take a path do: a shell leaves it as it is in
+/// `--output=~/out`
+#[test]
+fn test_extract_expands_a_tilde_in_output() -> Result<()> {
+    let temp = TempDir::new()?;
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir(&home)?;
+    fs::create_dir(&cwd)?;
+    create_backup(&temp.path().join("backup"), "notes.txt")?;
+
+    // The output directory is created also when no file matches.
+    let output = Command::new(env!("CARGO_BIN_EXE_idig"))
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .args(["extract", "--backup-dir", "../backup", "--output=~/out"])
+        .args(["--domain-exact", "NoSuchDomain"])
+        .output()?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(home.join("out").is_dir());
+    assert_eq!(fs::read_dir(&cwd)?.count(), 0);
     Ok(())
 }
