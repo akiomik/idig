@@ -901,10 +901,14 @@ mod tests {
             .await?;
 
         assert_eq!(result.pulled_count, 1);
-        assert_eq!(result.errors.len(), 1);
+        // The message tells this check from the ones that come after it,
+        // which would refuse the name too
         assert_eq!(
-            result.errors.first().map(|e| e.path.as_str()),
-            Some("/Media/..")
+            result.errors,
+            [PullError {
+                path: "/Media/..".to_owned(),
+                error: "Device returned an invalid entry name".to_owned(),
+            }]
         );
         Ok(())
     }
