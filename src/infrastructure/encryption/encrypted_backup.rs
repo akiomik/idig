@@ -17,7 +17,7 @@ use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
 use crate::application::stored_files::BackupDir;
 use crate::domain::entities::File as BackupFile;
-use crate::domain::repositories::BackupFileSource;
+use crate::domain::repositories::{BackupFileSource, Destination};
 use crate::infrastructure::plist::bounded;
 use crate::infrastructure::private_files;
 
@@ -150,7 +150,12 @@ impl BackupFileSource for EncryptedBackup {
     }
 
     #[inline]
-    fn write_file(&self, file: &BackupFile, input: File, destination: &mut File) -> Result<()> {
+    fn write_file(
+        &self,
+        file: &BackupFile,
+        input: File,
+        destination: &mut Destination<'_>,
+    ) -> Result<()> {
         let file_key = FileKey::from_archive(file.metadata())?
             .context("The backup has no key for this file")?;
         let key = self
@@ -257,7 +262,7 @@ mod tests {
         let data = backup
             .open_data(file)?
             .context("The backup holds no data for this file")?;
-        backup.write_file(file, data, destination)
+        backup.write_file(file, data, &mut Destination::new(destination, &mut |_| {}))
     }
 
     /// The `file` column for a file with `contents` in the test backup
@@ -593,7 +598,13 @@ mod tests {
             let repository = FileRepositoryImpl::new(db);
             let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
             ExtractService::new()
-                .extract_from(&repository, &backup, Output::Existing(&output), params)
+                .extract_from(
+                    &repository,
+                    &backup,
+                    Output::Existing(&output),
+                    params,
+                    |_| {},
+                )
                 .await
         }
         .await;

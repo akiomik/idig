@@ -21,9 +21,9 @@ use idig::infrastructure::plist::entities::{AppNames, BackupManifest};
 use idig::infrastructure::private_files::remove_private_files;
 use idig::{
     AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
-    DeviceListService, DeviceRepositoryImpl, DisplayService, DomainListService, ExtractService,
-    FileRepositoryImpl, ListService, MetadataRepositoryImpl, Output, PullService, SearchParams,
-    SearchService,
+    DeviceListService, DeviceRepositoryImpl, DisplayService, DomainListService, ExtractBar,
+    ExtractService, FileRepositoryImpl, ListService, MetadataRepositoryImpl, Output, PullService,
+    SearchParams, SearchService,
 };
 use libc::c_int;
 use secrecy::SecretString;
@@ -130,18 +130,26 @@ async fn run(display_service: &DisplayService) -> Result<()> {
             let output = expand_tilde(Path::new(&output));
             let output = output_dir(&output, into_existing);
 
+            // Started with the first file, once it is known how much there is
+            let mut bar = None;
+            let progress = |progress| {
+                bar.get_or_insert_with(|| ExtractBar::start(&progress))
+                    .update(&progress);
+            };
             let result = match &backup.files {
                 BackupFiles::Encrypted { backup, .. } => {
                     extract_service
-                        .extract_from(&file_repo, backup, output, params)
+                        .extract_from(&file_repo, backup, output, params, progress)
                         .await?
                 }
                 BackupFiles::Plain(dir) => {
                     extract_service
-                        .extract(&file_repo, dir, output, params)
+                        .extract(&file_repo, dir, output, params, progress)
                         .await?
                 }
             };
+            // Erased before the results are written
+            drop(bar);
 
             display_service
                 .display_extract_results(&mut stdout().context(STDOUT_FAILED)?, &result)

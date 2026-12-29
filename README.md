@@ -96,6 +96,9 @@ idig extract --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXX
    permissions, such as a FAT or exFAT drive, anyone who can reach the volume
    can read the output directory, whoever attached it.
 
+   While it runs, idig shows a progress bar on stderr, if that is a terminal,
+   with about how much time is left.
+
    To add files to an earlier extraction, pass `--into-existing`. Files with
    the same names are then replaced, also by files with the permissions
    `0600`. Use it only for a directory that no one else can write to, nor to
