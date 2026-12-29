@@ -993,10 +993,17 @@ impl DisplayService {
             );
             output.push_str(&escape_text(failed));
         }
+        if let Some(error) = &summary.app_names_error {
+            output.push_str(
+                "\n\nWarning: the names of the device's apps could not be read, so \
+                 `idig domains` cannot show them for this backup: ",
+            );
+            output.push_str(&escape_text(error));
+        }
         if summary.device.will_encrypt {
             output.push_str(
                 "\n\nNote: this device encrypts its backups. \
-                 `idig search` and `idig extract` ask for the backup password.",
+                 `idig domains`, `idig search` and `idig extract` ask for the backup password.",
             );
         }
         output
@@ -1294,6 +1301,7 @@ mod tests {
             device: device.clone(),
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
         let unencrypted = BackupSummary {
             device: BackupDevice {
@@ -1302,6 +1310,7 @@ mod tests {
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
 
         let output = service.format_backup_summary(&summary);
@@ -1481,12 +1490,26 @@ mod tests {
             },
             backup_dir: PathBuf::from("/backups").join(CRAFTED),
             failed_request: None,
+            app_names_error: None,
         };
         let with_failure = BackupSummary {
             failed_request: Some(format!("Failed to move {CRAFTED}")),
             ..summary.clone()
         };
 
+        let without_names = BackupSummary {
+            app_names_error: Some(CRAFTED.to_owned()),
+            ..summary.clone()
+        };
+
+        assert_eq!(
+            service.format_backup_summary(&without_names),
+            format!(
+                "Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}\n\nWarning: the names \
+                 of the device's apps could not be read, so `idig domains` cannot show them for \
+                 this backup: {SHOWN}"
+            )
+        );
         let output = service.format_backup_summary(&summary);
         let failure = service.format_backup_summary(&with_failure);
 
@@ -1982,6 +2005,7 @@ mod tests {
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
 
         assert_eq!(
