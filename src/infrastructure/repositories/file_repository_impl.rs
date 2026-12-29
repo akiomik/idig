@@ -1,11 +1,13 @@
 use anyhow::Result;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params_from_iter};
+use std::collections::BTreeMap;
 use std::slice;
 
-use crate::domain::entities::{File, FileListing, FileLoadFailure};
+use crate::domain::entities::{DomainListing, DomainSummary, File, FileListing, FileLoadFailure};
 use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
+use crate::domain::value_objects::Domain;
 use crate::infrastructure::database::DatabaseConnection;
 use crate::infrastructure::database::entities::files::{COLUMNS, Model};
 use crate::infrastructure::plist::file_archive::FileArchive;
@@ -32,6 +34,14 @@ impl FileRepository for FileRepositoryImpl {
         // A crafted backup can make the query run until it is stopped (#157).
         self.db
             .read(move |connection| read_files(connection, &query, stored_bytes))
+            .await
+    }
+
+    #[inline]
+    async fn domains(&self) -> Result<DomainListing> {
+        let stored_bytes = self.db.stored_bytes();
+        self.db
+            .read(move |connection| read_domains(connection, stored_bytes))
             .await
     }
 
@@ -86,14 +96,6 @@ const ROW_OVERHEAD: u64 = 8;
 /// Reads the files that `query` matches, in the order of their domains and
 /// paths
 ///
-/// The values that the rows hold must add up to less than `stored_bytes`,
-/// the bytes that hold data in the database and its log. That holds for
-/// every table that is stored in them. A crafted file can make a query return far more than it
-/// holds: its pages can share their contents, its columns can be computed,
-/// or take long defaults that the rows do not store. Each row costs idig
-/// more memory than it does the file, so reading stops at that point
-/// (#169).
-///
 /// The rows are sorted here rather than by `SQLite`, which would collect
 /// them all before it returned the first. It keeps what it collects in
 /// memory, under a limit that a real backup's rows would go past, and a
@@ -103,12 +105,60 @@ fn read_files(
     query: &FileQuery,
     stored_bytes: u64,
 ) -> Result<FileListing> {
+    let mut files = Vec::new();
+    let failures = each_file(connection, query, stored_bytes, |file| files.push(file))?;
+    // Byte by byte, as `SQLite` compares text in UTF-8
+    files.sort_by(|a, b| {
+        (a.domain().value(), a.relative_path().value())
+            .cmp(&(b.domain().value(), b.relative_path().value()))
+    });
+    Ok(FileListing::new(files, failures))
+}
+
+/// Reads the domains of all files, in the order of their bytes, and counts
+/// the files in each
+///
+/// It reads the rows as a search does, rather than have `SQLite` group them,
+/// so that the counts are those of a search, and what a crafted file returns
+/// is limited in the same way (#169).
+fn read_domains(connection: &Connection, stored_bytes: u64) -> Result<DomainListing> {
+    let mut counts: BTreeMap<Domain, u64> = BTreeMap::new();
+    let every_file = FileQuery::all_of(Vec::new());
+    let failures = each_file(connection, &every_file, stored_bytes, |file| {
+        let count = counts.entry(file.domain().clone()).or_default();
+        *count = count.saturating_add(1);
+    })?;
+    Ok(DomainListing::new(
+        counts
+            .into_iter()
+            .map(|(domain, count)| DomainSummary::new(domain, count))
+            .collect(),
+        failures,
+    ))
+}
+
+/// Calls `found` with each file that `query` matches, in no set order, and
+/// returns the rows that hold no valid file, in the order of their domains
+/// and paths
+///
+/// The values that the rows hold must add up to less than `stored_bytes`,
+/// the bytes that hold data in the database and its log. That holds for
+/// every table that is stored in them. A crafted file can make a query return far more than it
+/// holds: its pages can share their contents, its columns can be computed,
+/// or take long defaults that the rows do not store. Each row costs idig
+/// more memory than it does the file, so reading stops at that point
+/// (#169).
+fn each_file(
+    connection: &Connection,
+    query: &FileQuery,
+    stored_bytes: u64,
+    mut found: impl FnMut(File),
+) -> Result<Vec<FileLoadFailure>> {
     let (condition, values) = condition(query);
     let mut statement =
         connection.prepare(&format!(r#"SELECT {COLUMNS} FROM "Files"{condition}"#))?;
     let mut rows = statement.query(params_from_iter(values))?;
     let mut left = stored_bytes;
-    let mut files = Vec::new();
     let mut failures = Vec::new();
     // Each row is decoded and converted on its own, so that one that a
     // damaged or crafted backup holds does not hide the others (#122). An
@@ -127,7 +177,7 @@ fn read_files(
                     model.relative_path.clone(),
                 );
                 match model.into_domain() {
-                    Ok(file) => files.push(file),
+                    Ok(file) => found(file),
                     Err(error) => failures.push((
                         Some(domain),
                         FileLoadFailure::new(
@@ -147,17 +197,10 @@ fn read_files(
     }
     // Byte by byte, as `SQLite` compares text in UTF-8. A value that is not
     // text comes first, as `SQLite` puts NULL first.
-    files.sort_by(|a, b| {
-        (a.domain().value(), a.relative_path().value())
-            .cmp(&(b.domain().value(), b.relative_path().value()))
-    });
     failures.sort_by(|(a_domain, a), (b_domain, b)| {
         (a_domain, &a.relative_path).cmp(&(b_domain, &b.relative_path))
     });
-    Ok(FileListing::new(
-        files,
-        failures.into_iter().map(|(_, failure)| failure).collect(),
-    ))
+    Ok(failures.into_iter().map(|(_, failure)| failure).collect())
 }
 
 /// The fewest bytes that `row` can take in the file: its text and blobs,
@@ -292,6 +335,67 @@ mod tests {
             "{errors:?}"
         );
         assert!(errors[2].starts_with("Invalid FileId: "), "{errors:?}");
+        Ok(())
+    }
+
+    /// Each domain is listed once, sorted byte by byte, with as many files as
+    /// a search for it finds. A row that holds no valid file is returned
+    /// among the failures, and not counted.
+    #[tokio::test]
+    async fn test_domains_counts_what_a_search_finds() -> Result<()> {
+        let repo = listing(
+            "('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'Library', 2, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'AppDomain-b', '', 2, x''),
+             ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', 'Library/a', 1, x''),
+             ('1b6453892473a467d07372d45eb05abc2031647a', 'appdomain-a', 'a', 1, x''),
+             ('ac3478d69a3c81fa62e60f5c3696165a4e5e6ac4', 'HomeDomain', 'link', 4, x''),
+             ('not a file ID', 'HomeDomain', 'bad-id.txt', 1, x''),
+             ('c1dfd96eea8cc2b62785275bca38ac261256e278', 'OnlyInvalid', NULL, 1, x''),
+             ('902ba3cda1883801594b6e1b452790cc53948fda', NULL, 'no-domain.txt', 1, x'')",
+        )?;
+
+        let listing = repo.domains().await?;
+
+        let domains: Vec<(&str, u64)> = listing
+            .domains
+            .iter()
+            .map(|summary| (summary.domain.value(), summary.file_count))
+            .collect();
+        assert_eq!(
+            domains,
+            [("AppDomain-b", 1), ("HomeDomain", 3), ("appdomain-a", 1)]
+        );
+        for (domain, count) in domains {
+            let files = repo.search(FileQuery::domain_exact(domain)).await?.files;
+            assert_eq!(u64::try_from(files.len())?, count, "{domain}");
+        }
+        let every_row = repo.search(FileQuery::all_of(vec![])).await?;
+        assert_eq!(listing.failures, every_row.failures);
+        assert_eq!(listing.failures.len(), 3, "{:?}", listing.failures);
+        Ok(())
+    }
+
+    /// An error about the whole file list fails the listing of domains too,
+    /// also after rows that were read
+    #[tokio::test]
+    async fn test_domains_fails_when_the_file_list_cannot_be_read() -> Result<()> {
+        let failing = memory_db(
+            "CREATE TABLE stored (fileID TEXT, domain TEXT, relativePath TEXT, \
+             flags INTEGER, file BLOB);
+             INSERT INTO stored VALUES
+             ('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'a.txt', 1, x''),
+             ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', 'b.txt', 1, NULL);
+             CREATE VIEW Files AS SELECT fileID, domain, relativePath, flags,
+             CASE WHEN file IS NULL THEN abs(-9223372036854775808) ELSE file END AS file
+             FROM stored;",
+        )?;
+
+        let result = FileRepositoryImpl::new(failing).domains().await;
+
+        assert_eq!(
+            result.err().map(|error| format!("{error:#}")).as_deref(),
+            Some("Failed to read :memory:: integer overflow")
+        );
         Ok(())
     }
 
@@ -736,6 +840,27 @@ mod tests {
         .await?;
 
         assert_eq!(result.err().as_deref(), Some(TOO_MUCH));
+        Ok(())
+    }
+
+    /// Listing domains stops there too, though it keeps no row
+    #[tokio::test]
+    async fn test_domains_stops_at_more_data_than_the_file_holds() -> Result<()> {
+        use crate::application::stored_files::BackupDir;
+        let dir = assert_fs::TempDir::new()?;
+        write_file(
+            &dir.path().join("Manifest.db"),
+            &files_with_path(1000, "printf('%.*c', 100000, 'a')"),
+        )?;
+        let backup = BackupDir::open(dir.path())?;
+        let db = DatabaseConnection::open_backup_within(&backup, Duration::from_secs(60)).await?;
+
+        let result = FileRepositoryImpl::new(db).domains().await;
+
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(TOO_MUCH)
+        );
         Ok(())
     }
 
