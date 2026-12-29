@@ -45,12 +45,12 @@ secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 shellexpand = "3.1"
 tabled = "0.22"
-tokio = { version = "1.49", features = ["full"] }
+tokio = { version = "1.49", features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 indicatif = { version = "0.18.6", default-features = false }
 
 [dev-dependencies]
 assert_fs = "1.1"
-predicates = "3.1"
+predicates = { version = "3.1", default-features = false }
 pretty_assertions = "1.4.1"
 
 [lints.rust]
