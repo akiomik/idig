@@ -320,9 +320,7 @@ enum BackupFiles {
 /// Opens the `Manifest.db` of the backup in `backup_dir`, asking for the
 /// password if the backup is encrypted
 async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
-    let backup_dir_str = backup_dir.to_string_lossy();
-    let expanded_backup_dir = shellexpand::tilde(&backup_dir_str);
-    let backup_path = PathBuf::from(expanded_backup_dir.as_ref());
+    let backup_path = expand_tilde(backup_dir);
     let manifest_path = backup_path.join("Manifest.db");
     // The backup is opened once, and its files are read through it without
     // following a link (#145, #198). SQLite reads Manifest.db through it

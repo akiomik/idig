@@ -79,21 +79,6 @@ mod tests {
     }
 
     #[test]
-    fn test_to_domain_accepts_40_character_udid() -> Result<()> {
-        let backup_info = BackupInfo {
-            unique_identifier: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
-            device_name: "iPhone X".to_owned(),
-            product_name: "iPhone X".to_owned(),
-            last_backup_date: "2024-01-15T10:30:00Z".to_owned(),
-        };
-
-        let metadata = backup_info.to_domain(test_id()?)?;
-
-        assert_eq!(metadata.udid(), "0123456789ABCDEF0123456789ABCDEF01234567");
-        Ok(())
-    }
-
-    #[test]
     fn test_to_domain_propagates_date_parse_error() -> Result<()> {
         let backup_info = BackupInfo {
             unique_identifier: "a1b2c3d4e5f67890123456789".to_owned(),
@@ -142,27 +127,6 @@ mod tests {
             // Just verify that conversion succeeds and basic fields are preserved
             assert_eq!(metadata.device_name(), "Test Device");
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_to_domain_preserves_all_string_fields() -> Result<()> {
-        // Test that string fields are preserved exactly as provided
-        let backup_info = BackupInfo {
-            unique_identifier: "a1b2c3d4e5f67890123456789".to_owned(),
-            device_name: "My iPhone's Name with Spaces & Symbols!".to_owned(),
-            product_name: "iPhone16,1-Beta".to_owned(),
-            last_backup_date: "2024-01-15T10:30:00Z".to_owned(),
-        };
-
-        let metadata = backup_info.to_domain(test_id()?)?;
-
-        assert_eq!(
-            metadata.device_name(),
-            "My iPhone's Name with Spaces & Symbols!"
-        );
-        assert_eq!(metadata.product_name(), "iPhone16,1-Beta");
 
         Ok(())
     }

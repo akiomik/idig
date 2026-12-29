@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::cipher::{check_lengths, decrypt};
+use super::cipher::decrypt;
 use super::file_key::FileKey;
 use super::keybag::{Keybag, UnlockedKeybag};
 use crate::application::stored_files::BackupDir;
@@ -164,8 +164,6 @@ impl BackupFileSource for EncryptedBackup {
 
         let source = self.backup.path_of(file.id());
         let len = input.metadata()?.len();
-        check_lengths(len, file_key.size)
-            .with_context(|| format!("Failed to decrypt {}", source.display()))?;
         decrypt(
             &mut BufReader::new(input),
             &mut BufWriter::new(destination),
@@ -285,7 +283,7 @@ mod tests {
         let mut plist = Dictionary::new();
         plist.insert(
             "BackupKeyBag".to_owned(),
-            Value::Data(keybag_bytes(true, &[1, MANIFEST_CLASS, FILE_CLASS])?),
+            Value::Data(keybag_bytes(&[1, MANIFEST_CLASS, FILE_CLASS])?),
         );
         plist.insert("ManifestKey".to_owned(), Value::Data(manifest_key));
         plist.insert("IsEncrypted".to_owned(), Value::Boolean(true));

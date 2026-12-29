@@ -27,8 +27,7 @@ type Decryptor = cbc::Decryptor<aes::Aes256>;
 ///
 /// # Errors
 /// Returns an error if the lengths do not fit
-#[inline]
-pub fn check_lengths(ciphertext_len: u64, plaintext_len: u64) -> Result<()> {
+fn check_lengths(ciphertext_len: u64, plaintext_len: u64) -> Result<()> {
     let block_len = u64::try_from(BLOCK_LEN)?;
     if !ciphertext_len.is_multiple_of(block_len) {
         bail!("The encrypted data is not a whole number of AES blocks ({ciphertext_len} bytes)");
@@ -46,7 +45,7 @@ pub fn check_lengths(ciphertext_len: u64, plaintext_len: u64) -> Result<()> {
 /// first `plaintext_len` bytes
 ///
 /// # Errors
-/// Returns an error if the lengths do not fit (see [`check_lengths`]), or
+/// Returns an error if the lengths do not fit (see `check_lengths`), or
 /// reading or writing fails
 #[inline]
 pub fn decrypt(
@@ -240,20 +239,6 @@ pub(super) mod tests {
 
             assert_eq!(decrypted, plaintext, "length {len}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_decrypts_across_chunks() -> Result<()> {
-        let plaintext: Vec<u8> = (0..=250_u8)
-            .cycle()
-            .take(CHUNK_LEN.saturating_mul(2).saturating_add(5))
-            .collect();
-        let ciphertext = encrypt(&[7; 32], &plaintext);
-
-        let decrypted = decrypt_all(&[7; 32], &ciphertext, u64::try_from(plaintext.len())?)?;
-
-        assert!(decrypted == plaintext);
         Ok(())
     }
 

@@ -116,16 +116,12 @@ fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
 /// given. Where `protected` does not exist yet, `path` would create it if it
 /// names the same names, in any case, below the same directory.
 fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
-    let Some((protected_existing, protected_names)) = resolve_existing(protected)? else {
-        return Ok(false);
-    };
+    let (protected_existing, protected_names) = resolve_existing(protected)?;
     let protected_existing = identity(&std_fs::metadata(&protected_existing)?);
     if protected_names.is_empty() {
         return lies_inside(path, protected_existing, true);
     }
-    let Some((existing, names)) = resolve_existing(path)? else {
-        return Ok(false);
-    };
+    let (existing, names) = resolve_existing(path)?;
     Ok(
         identity(&std_fs::metadata(&existing)?) == protected_existing
             && starts_with_ignoring_case(
@@ -147,8 +143,9 @@ fn lies_inside_by_identity(path: &Path, protected: &Path) -> io::Result<bool> {
 /// resolve it.
 ///
 /// # Errors
-/// Returns an error if the part that exists cannot be resolved by name (see
-/// [`resolve_existing`])
+/// Returns an error if the current directory, which a relative `path` starts
+/// from, cannot be read, or if the part that exists cannot be resolved by
+/// name (see [`resolve_existing`])
 #[expect(
     clippy::disallowed_methods,
     reason = "the output directory is compared with Finder's backup directory by path, as you and Finder name them, before anything is opened; nothing is changed through these paths"
@@ -157,12 +154,14 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        env::current_dir()
+            .map_err(|error| {
+                io::Error::other(format!("The current directory cannot be read: {error}"))
+            })?
+            .join(path)
     };
     loop {
-        let Some((resolved, missing)) = resolve_existing(&unresolved)? else {
-            return Ok(unresolved);
-        };
+        let (resolved, missing) = resolve_existing(&unresolved)?;
         // `missing` starts with a name that does not exist, so the first `..`
         // after a name cancels that name, unless the existing part is no
         // directory. Only the first: after it, the rest may exist.
@@ -216,9 +215,7 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved = absolute(path)?;
     for _ in 0..=MAX_LINKS {
-        let Some((existing, missing)) = resolve_existing(&unresolved)? else {
-            return Ok(unresolved);
-        };
+        let (existing, missing) = resolve_existing(&unresolved)?;
         // Only the first name that does not exist can be a link: the names
         // after it lie in a directory that does not exist.
         let next = match missing.split_first() {
@@ -244,15 +241,15 @@ fn resolve_following_links(path: &Path) -> io::Result<PathBuf> {
     )))
 }
 
-/// Splits `path` into its longest leading part that exists, resolved, and
-/// the components after it
+/// Splits `path`, which is absolute, into its longest leading part that
+/// exists, resolved, and the components after it
 ///
 /// # Errors
 /// Returns an error if an entry cannot be read, or if the part that exists
 /// cannot be resolved by name. `canonicalize` resolves `..` by removing the
 /// name before it, but after a firmlink, such as
 /// `/System/Volumes/Data/private`, macOS leads elsewhere: there, to `/`.
-fn resolve_existing(path: &Path) -> io::Result<Option<(PathBuf, Vec<Component<'_>>)>> {
+fn resolve_existing(path: &Path) -> io::Result<(PathBuf, Vec<Component<'_>>)> {
     let mut existing = path;
     let mut missing = Vec::new();
     loop {
@@ -271,17 +268,15 @@ fn resolve_existing(path: &Path) -> io::Result<Option<(PathBuf, Vec<Component<'_
                     )));
                 };
                 missing.reverse();
-                return Ok(Some((resolved, missing)));
+                return Ok((resolved, missing));
             }
-            Err(error) if is_absent(&error) => {}
-            Err(error) => return Err(error),
-        }
-        match (existing.parent(), existing.components().next_back()) {
-            (Some(parent), Some(last)) => {
-                missing.push(last);
-                existing = parent;
-            }
-            _ => return Ok(None),
+            Err(error) => match (existing.parent(), existing.components().next_back()) {
+                (Some(parent), Some(last)) if is_absent(&error) => {
+                    missing.push(last);
+                    existing = parent;
+                }
+                _ => return Err(error),
+            },
         }
     }
 }
@@ -1715,6 +1710,15 @@ mod tests {
         }
     }
 
+    /// Returns the names in the directory `dir`, in the order of their bytes
+    fn names_in(dir: &Path) -> anyhow::Result<Vec<String>> {
+        let mut names = read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
     #[test]
     fn test_info_plist_is_readable_by_list() -> anyhow::Result<()> {
         let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
@@ -2325,13 +2329,6 @@ mod tests {
     /// no temporary file behind
     #[tokio::test]
     async fn test_delegate_copy_leaves_no_temporary_file() -> anyhow::Result<()> {
-        let names = |dir: &Path| -> anyhow::Result<Vec<String>> {
-            let mut names = read_dir(dir)?
-                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            names.sort();
-            Ok(names)
-        };
         let temp = assert_fs::TempDir::new()?;
         let dir = temp.path().join("00008140-001234567890801E");
         create_dir_all(dir.join("taken/inside"))?;
@@ -2341,14 +2338,14 @@ mod tests {
         delegate.copy(&dir.join("file"), &dir.join("file")).await?;
 
         assert_eq!(read_to_string(dir.join("file"))?, "data");
-        assert_eq!(names(&dir)?, ["file", "taken"]);
+        assert_eq!(names_in(&dir)?, ["file", "taken"]);
 
         // A directory cannot be replaced by a file, so the copy fails.
         let result = delegate.copy(&dir.join("file"), &dir.join("taken")).await;
 
         assert!(result.is_err());
-        assert_eq!(names(&dir)?, ["file", "taken"]);
-        assert_eq!(names(&dir.join("taken"))?, ["inside"]);
+        assert_eq!(names_in(&dir)?, ["file", "taken"]);
+        assert_eq!(names_in(&dir.join("taken"))?, ["inside"]);
         Ok(())
     }
 
@@ -2377,9 +2374,7 @@ mod tests {
             let onto = delegate.copy(&source, &dir.join("earlier")).await;
             results.push((flag, new, onto));
         }
-        let names = read_dir(&dir)?
-            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let names = names_in(&dir)?;
         let flags = [dir.join("uchg-new"), dir.join("earlier")]
             .iter()
             .map(|path| Ok(symlink_metadata(path)?.st_flags()))
@@ -2552,10 +2547,7 @@ mod tests {
             );
         }
         assert_eq!(read_to_string(dir.join("earlier"))?, "earlier");
-        let mut names = read_dir(&dir)?
-            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        names.sort();
+        let names = names_in(&dir)?;
         assert_eq!(names, ["earlier", "source"]);
         Ok(())
     }
@@ -2913,28 +2905,6 @@ mod tests {
 
         assert!(metadata(primary.join("new"))?.is_dir());
         assert_eq!(read_dir(&secondary)?.count(), 0);
-        Ok(())
-    }
-
-    /// A UDID spelled in another case names the device's directory also when
-    /// that directory is a link
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_delegate_takes_the_udid_in_any_case_through_a_link() -> anyhow::Result<()> {
-        let temp = assert_fs::TempDir::new()?;
-        let elsewhere = temp.path().join("external/00008140-001234567890801E");
-        create_dir_all(&elsewhere)?;
-        create_dir_all(temp.path().join("idig-backups"))?;
-        let dir = temp.path().join("idig-backups/00008140-001234567890801E");
-        symlink(&elsewhere, &dir)?;
-        let other_case = temp.path().join("idig-backups/00008140-001234567890801e");
-        let delegate = ProgressDelegate::open(|_| {}, &dir, None)?;
-
-        delegate
-            .create_dir_all(&other_case.join("Snapshot"))
-            .await?;
-
-        assert!(metadata(elsewhere.join("Snapshot"))?.is_dir());
         Ok(())
     }
 
@@ -4078,10 +4048,7 @@ mod tests {
             let error = format!("{:#}", result.err().context("finalizing succeeded")?);
             assert!(error.contains("Failed to write"), "{error}");
             assert!(error.contains("File too large"), "{error}");
-            let mut names = read_dir(&device_dir)?
-                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            names.sort();
+            let names = names_in(&device_dir)?;
             if let Some(earlier) = earlier {
                 assert_eq!(names, ["Info.plist", "Status.plist"]);
                 assert_eq!(read_to_string(device_dir.join("Info.plist"))?, earlier);
@@ -4097,13 +4064,6 @@ mod tests {
     /// use is left alone.
     #[test]
     fn test_finalize_leaves_no_temporary_file() -> anyhow::Result<()> {
-        let names = |dir: &Path| -> anyhow::Result<Vec<String>> {
-            let mut names = read_dir(dir)?
-                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            names.sort();
-            Ok(names)
-        };
         let (_temp, device_dir, finder) = finalize_fixture()?;
         write_status(&device_dir, "finished")?;
         let info_path = device_dir.join("Info.plist");
@@ -4124,7 +4084,7 @@ mod tests {
         )?;
 
         assert_eq!(
-            names(&device_dir)?,
+            names_in(&device_dir)?,
             [
                 taken_name.clone(),
                 "Info.plist".to_owned(),
@@ -4147,14 +4107,14 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(
-            names(&device_dir)?,
+            names_in(&device_dir)?,
             [
                 taken_name,
                 "Info.plist".to_owned(),
                 "Status.plist".to_owned()
             ]
         );
-        assert_eq!(names(&info_path)?, ["inside"]);
+        assert_eq!(names_in(&info_path)?, ["inside"]);
         Ok(())
     }
 

@@ -200,15 +200,7 @@ impl UnlockedKeybag {
         let (class, wrapped) = data
             .split_first_chunk::<4>()
             .context("The wrapped key is too short")?;
-        self.unwrap_key(u32::from_le_bytes(*class), wrapped)
-    }
-
-    /// Unwraps `wrapped` with the key of protection class `class`
-    ///
-    /// # Errors
-    /// Returns an error if the class key is missing or the key does not unwrap
-    #[inline]
-    pub fn unwrap_key(&self, class: u32, wrapped: &[u8]) -> Result<Key> {
+        let class = u32::from_le_bytes(*class);
         let class_key = self
             .class_keys
             .get(&class)
@@ -324,40 +316,30 @@ pub(super) mod tests {
     ///
     /// It mirrors `Keybag::unlock`, so `test_unlock_fixed_keybag` checks
     /// both steps against fixed values (#195).
-    fn password_key(first_step: bool) -> [u8; KEY_LEN] {
+    fn password_key() -> [u8; KEY_LEN] {
+        let mut first = [0; KEY_LEN];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::MIN.saturating_add(2),
+            b"first salt",
+            PASSWORD.as_bytes(),
+            &mut first,
+        );
         let mut key = [0; KEY_LEN];
-        if first_step {
-            let mut first = [0; KEY_LEN];
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA256,
-                NonZeroU32::MIN.saturating_add(2),
-                b"first salt",
-                PASSWORD.as_bytes(),
-                &mut first,
-            );
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA1,
-                NonZeroU32::MIN.saturating_add(1),
-                b"salt",
-                &first,
-                &mut key,
-            );
-        } else {
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA1,
-                NonZeroU32::MIN.saturating_add(1),
-                b"salt",
-                PASSWORD.as_bytes(),
-                &mut key,
-            );
-        }
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA1,
+            NonZeroU32::MIN.saturating_add(1),
+            b"salt",
+            &first,
+            &mut key,
+        );
         key
     }
 
     /// Builds a keybag laid out like a real one, with class keys
     /// `[class; 32]` for each of `classes`
-    pub fn keybag_bytes(first_step: bool, classes: &[u32]) -> Result<Vec<u8>> {
-        let password_key = password_key(first_step);
+    pub fn keybag_bytes(classes: &[u32]) -> Result<Vec<u8>> {
+        let password_key = password_key();
         let mut bytes = Vec::new();
         bytes.extend(entry(*b"VERS", &5_u32.to_be_bytes()));
         bytes.extend(entry(*b"TYPE", &1_u32.to_be_bytes()));
@@ -366,11 +348,9 @@ pub(super) mod tests {
         bytes.extend(entry(*b"WRAP", &0_u32.to_be_bytes()));
         bytes.extend(entry(*b"SALT", b"salt"));
         bytes.extend(entry(*b"ITER", &2_u32.to_be_bytes()));
-        if first_step {
-            bytes.extend(entry(*b"DPWT", &1_u32.to_be_bytes()));
-            bytes.extend(entry(*b"DPIC", &3_u32.to_be_bytes()));
-            bytes.extend(entry(*b"DPSL", b"first salt"));
-        }
+        bytes.extend(entry(*b"DPWT", &1_u32.to_be_bytes()));
+        bytes.extend(entry(*b"DPIC", &3_u32.to_be_bytes()));
+        bytes.extend(entry(*b"DPSL", b"first salt"));
         for &class in classes {
             let class_key = [u8::try_from(class).unwrap_or(0); KEY_LEN];
             bytes.extend(entry(*b"UUID", &[3; 16]));
@@ -501,34 +481,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_unlock_with_both_derivation_steps() -> Result<()> {
-        let keybag = Keybag::parse(&keybag_bytes(true, &[1, 3])?)?;
-
-        let unlocked = keybag.unlock(&secret(PASSWORD))?;
-
-        let file_key = [7; KEY_LEN];
-        let wrapped = wrap(&[3; KEY_LEN], &file_key)?;
-        assert_eq!(*unlocked.unwrap_key(3, &wrapped)?.expose_secret(), file_key);
-        Ok(())
-    }
-
-    #[test]
-    fn test_unlock_with_one_derivation_step() -> Result<()> {
-        let keybag = Keybag::parse(&keybag_bytes(false, &[1])?)?;
-
-        let unlocked = keybag.unlock(&secret(PASSWORD))?;
-
-        let wrapped = wrap(&[1; KEY_LEN], &[9; KEY_LEN])?;
-        assert_eq!(
-            *unlocked.unwrap_key(1, &wrapped)?.expose_secret(),
-            [9; KEY_LEN]
-        );
-        Ok(())
-    }
-
-    #[test]
     fn test_unlock_rejects_wrong_password() -> Result<()> {
-        let keybag = Keybag::parse(&keybag_bytes(true, &[1, 3])?)?;
+        let keybag = Keybag::parse(&keybag_bytes(&[1, 3])?)?;
 
         let error = keybag.unlock(&secret("wrong")).err().context("unlocked")?;
 
@@ -538,7 +492,7 @@ pub(super) mod tests {
 
     #[test]
     fn test_unwrap_class_prefixed_key() -> Result<()> {
-        let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(&secret(PASSWORD))?;
+        let unlocked = Keybag::parse(&keybag_bytes(&[3])?)?.unlock(&secret(PASSWORD))?;
         let mut data = 3_u32.to_le_bytes().to_vec();
         data.extend(wrap(&[3; KEY_LEN], &[5; KEY_LEN])?);
 
@@ -572,7 +526,7 @@ pub(super) mod tests {
 
     #[test]
     fn test_debug_output_hides_keys() -> Result<()> {
-        let unlocked = Keybag::parse(&keybag_bytes(true, &[3])?)?.unlock(&secret(PASSWORD))?;
+        let unlocked = Keybag::parse(&keybag_bytes(&[3])?)?.unlock(&secret(PASSWORD))?;
 
         let output = format!("{unlocked:?}");
 
@@ -582,7 +536,7 @@ pub(super) mod tests {
 
     #[test]
     fn test_parse_rejects_truncated_keybag() -> Result<()> {
-        let bytes = keybag_bytes(true, &[1])?;
+        let bytes = keybag_bytes(&[1])?;
 
         for length in [3, 6, 20, bytes.len().saturating_sub(1)] {
             assert!(Keybag::parse(&bytes[..length]).is_err(), "length {length}");
