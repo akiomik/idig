@@ -52,27 +52,11 @@ impl fmt::Display for MetadataId {
     }
 }
 
-impl From<MetadataId> for String {
-    #[inline]
-    fn from(metadata_id: MetadataId) -> Self {
-        metadata_id.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
 
     use super::*;
-
-    #[test]
-    fn test_metadata_id_creation() -> Result<()> {
-        let metadata_id = MetadataId::new("00008110-000A1B2C3D4E801E")?;
-
-        assert_eq!(metadata_id.value(), "00008110-000A1B2C3D4E801E");
-
-        Ok(())
-    }
 
     #[test]
     fn test_metadata_id_accepts_any_folder_name() -> Result<()> {
@@ -83,15 +67,6 @@ mod tests {
         ] {
             assert_eq!(MetadataId::new(name)?.value(), name);
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_metadata_id_keeps_case() -> Result<()> {
-        let metadata_id = MetadataId::new("A1B2c3d4")?;
-
-        assert_eq!(metadata_id.value(), "A1B2c3d4");
 
         Ok(())
     }

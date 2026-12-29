@@ -31,7 +31,7 @@ pub use domain::entities::{
     DomainSummary, File, FileListing, FileLoadFailure, Metadata, MetadataListing,
     MetadataLoadFailure,
 };
-pub use domain::queries::{BasicQuery, CompositeQuery, FileQuery};
+pub use domain::queries::{BasicQuery, FileQuery};
 pub use domain::repositories::{
     DeviceFileSystem, DeviceRepository, FileRepository, MetadataRepository,
 };

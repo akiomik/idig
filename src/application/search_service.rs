@@ -71,26 +71,11 @@ impl SearchParams {
             ));
         }
 
-        // Build query based on logic type
-        let query = if conditions.len() == 1 {
-            // Single condition - use Basic query
-            // We know conditions has exactly one element at this point
-            if let Some(condition) = conditions.into_iter().next() {
-                FileQuery::Basic(condition)
-            } else {
-                return Err(anyhow::anyhow!(
-                    "Internal error: expected exactly one condition"
-                ));
-            }
-        } else if self.use_or {
-            // Multiple conditions with OR logic
-            FileQuery::any_of(conditions)
+        Ok(if self.use_or {
+            FileQuery::AnyOf(conditions)
         } else {
-            // Multiple conditions with AND logic (default)
-            FileQuery::all_of(conditions)
-        };
-
-        Ok(query)
+            FileQuery::AllOf(conditions)
+        })
     }
 }
 
@@ -158,24 +143,21 @@ mod tests {
     }
 
     #[test]
-    fn test_build_query_single_condition() {
+    fn test_build_query_single_condition() -> Result<()> {
         let params = SearchParams::new(Some("com.apple.test".to_owned()), None, None, None, false);
 
-        let result = params.build_query();
-        assert!(result.is_ok());
-
-        if let Ok(FileQuery::Basic(BasicQuery::DomainExact(domain))) = result {
-            assert_eq!(domain, "com.apple.test");
-        } else {
-            panic!("Expected Basic query with DomainExact");
-        }
+        assert_eq!(
+            params.build_query()?,
+            FileQuery::AllOf(vec![BasicQuery::DomainExact("com.apple.test".to_owned())])
+        );
+        Ok(())
     }
 
     #[test]
     fn test_build_query_multiple_conditions_and() -> Result<()> {
         assert_eq!(
             every_option(false).build_query()?,
-            FileQuery::all_of(every_condition())
+            FileQuery::AllOf(every_condition())
         );
         Ok(())
     }
@@ -196,7 +178,7 @@ mod tests {
     fn test_build_query_multiple_conditions_or() -> Result<()> {
         assert_eq!(
             every_option(true).build_query()?,
-            FileQuery::any_of(every_condition())
+            FileQuery::AnyOf(every_condition())
         );
         Ok(())
     }

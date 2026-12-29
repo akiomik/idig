@@ -1738,7 +1738,7 @@ mod tests {
             FileFlags::REGULAR_FILE | FileFlags::DIRECTORY,
             FileFlags::REGULAR_FILE | FileFlags::SYMBOLIC_LINK,
             FileFlags::DIRECTORY | FileFlags::SYMBOLIC_LINK,
-            FileFlags::HIDDEN,
+            FileFlags::from_bits_retain(8),
         ] {
             let entry = File::new(
                 FileId::new("da39a3ee5e6b4b0d3255bfef95601890afd80709")?,

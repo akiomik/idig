@@ -8,9 +8,5 @@ pub trait DeviceRepository {
     ///
     /// # Errors
     /// Returns an error if the device multiplexer cannot be reached
-    #[allow(
-        async_fn_in_trait,
-        reason = "This trait is only used internally and Send bounds are handled explicitly"
-    )]
     async fn find_all(&self) -> Result<Vec<Device>>;
 }

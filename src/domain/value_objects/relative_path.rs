@@ -36,13 +36,6 @@ impl fmt::Display for RelativePath {
     }
 }
 
-impl From<RelativePath> for String {
-    #[inline]
-    fn from(path: RelativePath) -> Self {
-        path.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
