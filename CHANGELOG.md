@@ -11,9 +11,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `idig domains` lists the domains in a backup, with how many files each has,
-  to find the one to `search` or `extract`
-  ([#272](https://github.com/akiomik/idig/pull/272)).
+- `idig domains` lists the domains in a backup, with how many files each has
+  and the app's name where the backup gives it, to find the one to `search` or
+  `extract`
+  ([#272](https://github.com/akiomik/idig/pull/272),
+  [#273](https://github.com/akiomik/idig/pull/273)).
+- `extract` shows a progress bar on the terminal while it runs, with the files
+  done, the time so far and the time left, once it has taken half a second. It
+  is written to stderr, and only if that is a terminal, and is erased at the
+  end ([#274](https://github.com/akiomik/idig/pull/274)).
 - The release binaries come with a build provenance attestation, a signed
   record of the workflow and commit that built them.
   `gh attestation verify` checks an archive against it
@@ -21,6 +27,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `idig device backup` writes the names of the device's apps into the backup's
+  `Info.plist`, for `idig domains` to show. That file is not encrypted, also
+  when the backup is
+  ([#276](https://github.com/akiomik/idig/pull/276)).
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
   settings that SQLite advises for a database from someone else
   ([#198](https://github.com/akiomik/idig/issues/198),
@@ -64,6 +74,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   SIGQUIT remove it before idig exits, with the status that a shell reports
   for the signal, as for an encrypted backup
   ([#198](https://github.com/akiomik/idig/issues/198)).
+- On Macs with Apple silicon, an encrypted backup is decrypted with the
+  processor's AES instructions, rather than in software. This comes with
+  updating the RustCrypto crates `aes` to 0.9, `aes-kw` to 0.3 and `cbc` to
+  0.2; what is decrypted does not change
+  ([#250](https://github.com/akiomik/idig/pull/250)). Many blocks are
+  decrypted at a time, which is faster on Intel Macs too
+  ([#278](https://github.com/akiomik/idig/pull/278)).
 
 ### Fixed
 

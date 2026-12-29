@@ -9,6 +9,7 @@ use idevice::provider::{IdeviceProvider as _, UsbmuxdProvider};
 use plist::{Dictionary, Value};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, chmodat, fstat, fstatfs};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self as std_fs, File, Permissions};
@@ -21,7 +22,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::time::timeout;
 
+use super::installed_apps::InstalledApps;
 use super::sync_lock::SyncLock;
 use crate::application::confined::{
     AtomicFile, FileIdentity, Name, Refusal, RelPath, Root, open_dir,
@@ -29,6 +32,7 @@ use crate::application::confined::{
 use crate::application::stored_files::BackupDir;
 use crate::domain::entities::{BackupDevice, BackupProgressUpdate, BackupSummary};
 use crate::infrastructure::plist::bounded;
+use crate::infrastructure::plist::entities::app_names::IDIG_NAMES;
 
 /// Minimum interval between progress callbacks
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
@@ -38,6 +42,9 @@ const SYNC_LOCK_ATTEMPTS: u32 = 10;
 
 /// Pause between attempts to take the sync lock
 const SYNC_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the device may take to list its apps
+const APP_NAMES_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where Finder keeps device backups, relative to the home directory
 const FINDER_BACKUP_ROOT: &str = "Library/Application Support/MobileSync/Backup";
@@ -406,12 +413,13 @@ impl DeviceBackup {
         // so that another backup of the device cannot change the directory first.
         // Best effort: closing the connection frees the lock even if this fails.
         drop(sync_lock.release().await);
-        let failed_request = finished?;
+        let (failed_request, app_names_error) = finished?;
 
         Ok(BackupSummary {
             device,
             backup_dir,
             failed_request,
+            app_names_error,
         })
     }
 
@@ -419,27 +427,42 @@ impl DeviceBackup {
     /// it, and writes `Info.plist`
     ///
     /// Returns the first request from the device that failed, if the device
-    /// reported the backup as complete all the same.
+    /// reported the backup as complete all the same, and why the names of its
+    /// apps could not be read, if so. They only help to read the backup, so
+    /// it is made without them.
     async fn back_up<F>(
         provider: &UsbmuxdProvider,
         device: &BackupDevice,
         output_root: &Path,
         backup_dir: &Path,
         on_progress: F,
-    ) -> Result<Option<String>>
+    ) -> Result<(Option<String>, Option<String>)>
     where
         F: Fn(BackupProgressUpdate) + Send + Sync,
     {
         let root = prepare_backup_dir(backup_dir, finder_backup_root().as_deref())?;
         let dir = DeviceDir::new(root, output_root, &device.udid);
+        let asked = timeout(APP_NAMES_TIMEOUT, async {
+            InstalledApps::connect(provider).await?.names().await
+        });
+        let (app_names, app_names_error) = match asked.await {
+            Ok(Ok(names)) => (names, None),
+            Ok(Err(error)) => (BTreeMap::new(), Some(format!("{error:#}"))),
+            Err(_) => (
+                BTreeMap::new(),
+                Some("the device did not answer in time".to_owned()),
+            ),
+        };
         let (dir, failed_request) = Self::transfer(provider, device, dir, on_progress).await?;
-        finish_backup(
+        let failed_request = finish_backup(
             &dir.root,
             device,
+            &app_names,
             whole_seconds(SystemTime::now()),
             finder_backup_root().as_deref(),
             failed_request,
-        )
+        )?;
+        Ok((failed_request, app_names_error))
     }
 
     /// Runs the mobilebackup2 exchange that copies the backup to the host
@@ -619,11 +642,12 @@ fn with_failure(error: anyhow::Error, failure: Option<&str>) -> anyhow::Error {
 fn finish_backup(
     dir: &Root,
     device: &BackupDevice,
+    app_names: &BTreeMap<String, String>,
     date: SystemTime,
     protected_root: Option<&Path>,
     failed_request: Option<String>,
 ) -> Result<Option<String>> {
-    match finalize_backup(dir, device, date, protected_root) {
+    match finalize_backup(dir, device, app_names, date, protected_root) {
         Ok(()) => Ok(failed_request),
         Err(error) => Err(with_failure(error, failed_request.as_deref())),
     }
@@ -647,13 +671,14 @@ fn finish_backup(
 fn finalize_backup(
     dir: &Root,
     device: &BackupDevice,
+    app_names: &BTreeMap<String, String>,
     date: SystemTime,
     protected_root: Option<&Path>,
 ) -> Result<()> {
     ensure_snapshot_finished(&BackupDir::of(dir)?)?;
 
     let mut info = Vec::new();
-    plist::to_writer_xml(&mut info, &build_info_plist(device, date))
+    plist::to_writer_xml(&mut info, &build_info_plist(device, app_names, date))
         .context("Failed to serialize Info.plist")?;
     ensure_apart_from_finder(dir, protected_root)
         .with_context(|| format!("Refusing to back up into {}", dir.path().display()))?;
@@ -731,7 +756,15 @@ fn whole_seconds(time: SystemTime) -> SystemTime {
 /// mobilebackup2 does not need this file, but `idig list` reads it to show
 /// the backup. The device does not report its marketing name, so `Product Name`
 /// holds the model identifier.
-fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionary {
+///
+/// `app_names` goes under a key of idig's own. Finder's `Applications` holds
+/// each app's App Store metadata, license and icon, which idig does not have,
+/// and another tool could take an entry without them for a real one.
+fn build_info_plist(
+    device: &BackupDevice,
+    app_names: &BTreeMap<String, String>,
+    backup_date: SystemTime,
+) -> Dictionary {
     let udid = device.udid.to_uppercase();
     let mut info = Dictionary::new();
     info.insert(
@@ -759,6 +792,13 @@ fn build_info_plist(device: &BackupDevice, backup_date: SystemTime) -> Dictionar
     info.insert("Target Identifier".to_owned(), udid.clone().into());
     info.insert("Target Type".to_owned(), "Device".into());
     info.insert("Unique Identifier".to_owned(), udid.into());
+    if !app_names.is_empty() {
+        let names: Dictionary = app_names
+            .iter()
+            .map(|(bundle_id, name)| (bundle_id.clone(), Value::from(name.clone())))
+            .collect();
+        info.insert(IDIG_NAMES.to_owned(), names.into());
+    }
     info
 }
 
@@ -1678,7 +1718,7 @@ mod tests {
     #[test]
     fn test_info_plist_is_readable_by_list() -> anyhow::Result<()> {
         let date: DateTime<Utc> = "2026-12-13T01:02:03Z".parse()?;
-        let info = build_info_plist(&test_device(), date.into());
+        let info = build_info_plist(&test_device(), &BTreeMap::new(), date.into());
 
         let mut bytes = Vec::new();
         plist::to_writer_xml(&mut bytes, &info)?;
@@ -1689,6 +1729,25 @@ mod tests {
         assert_eq!(metadata.device_name(), "My iPhone");
         assert_eq!(metadata.product_name(), "iPhone17,5");
         assert_eq!(*metadata.last_backup_date(), date);
+        Ok(())
+    }
+
+    /// The names of apps are written where `domains` reads them, and without
+    /// any, the list has no key for them
+    #[test]
+    fn test_info_plist_names_apps_for_domains() -> anyhow::Result<()> {
+        use crate::infrastructure::plist::entities::AppNames;
+        let names = BTreeMap::from([("com.example".to_owned(), "Example".to_owned())]);
+        let temp = assert_fs::TempDir::new()?;
+
+        let info = build_info_plist(&test_device(), &names, UNIX_EPOCH);
+        plist::to_file_xml(temp.path().join("Info.plist"), &info)?;
+        let read = AppNames::load(&BackupDir::open(temp.path())?, ["com.example"].into())?;
+        let without = build_info_plist(&test_device(), &BTreeMap::new(), UNIX_EPOCH);
+
+        assert_eq!(read.names, names);
+        assert!(!without.contains_key(IDIG_NAMES));
+        assert!(!info.contains_key("Applications"));
         Ok(())
     }
 
@@ -1704,7 +1763,7 @@ mod tests {
 
     #[test]
     fn test_info_plist_uses_uppercase_udid() {
-        let info = build_info_plist(&test_device(), SystemTime::UNIX_EPOCH);
+        let info = build_info_plist(&test_device(), &BTreeMap::new(), SystemTime::UNIX_EPOCH);
 
         assert_eq!(
             info.get("Unique Identifier").and_then(Value::as_string),
@@ -3838,10 +3897,31 @@ mod tests {
         let failed = || Some("Failed to move x".to_owned());
         write_status(&device_dir, "new")?;
 
-        let unfinished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed());
+        let unfinished = finish_backup(
+            &dir,
+            &test_device(),
+            &BTreeMap::new(),
+            UNIX_EPOCH,
+            Some(&finder),
+            failed(),
+        );
         write_status(&device_dir, "finished")?;
-        let finished = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), failed())?;
-        let clean = finish_backup(&dir, &test_device(), UNIX_EPOCH, Some(&finder), None)?;
+        let finished = finish_backup(
+            &dir,
+            &test_device(),
+            &BTreeMap::new(),
+            UNIX_EPOCH,
+            Some(&finder),
+            failed(),
+        )?;
+        let clean = finish_backup(
+            &dir,
+            &test_device(),
+            &BTreeMap::new(),
+            UNIX_EPOCH,
+            Some(&finder),
+            None,
+        )?;
 
         let unfinished = unfinished.err().map(|error| format!("{error:#}"));
         assert!(
@@ -3895,6 +3975,7 @@ mod tests {
         finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             date.into(),
             Some(&finder),
         )?;
@@ -3927,6 +4008,7 @@ mod tests {
         finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         )?;
@@ -3953,6 +4035,7 @@ mod tests {
             finalize_backup(
                 &Root::open_ambient(&device_dir)?,
                 &test_device(),
+                &BTreeMap::new(),
                 SystemTime::UNIX_EPOCH,
                 Some(&finder),
             )?;
@@ -3986,6 +4069,7 @@ mod tests {
             let result = finalize_backup(
                 &Root::open_ambient(&device_dir)?,
                 &test_device(),
+                &BTreeMap::new(),
                 SystemTime::UNIX_EPOCH,
                 Some(&finder),
             );
@@ -4034,6 +4118,7 @@ mod tests {
         finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         )?;
@@ -4055,6 +4140,7 @@ mod tests {
         let result = finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         );
@@ -4080,6 +4166,7 @@ mod tests {
         let result = finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         );
@@ -4101,6 +4188,7 @@ mod tests {
         let result = finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         );
@@ -4114,6 +4202,7 @@ mod tests {
         let dangling = finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         );
@@ -4135,6 +4224,7 @@ mod tests {
         let result = finalize_backup(
             &Root::open_ambient(&device_dir)?,
             &test_device(),
+            &BTreeMap::new(),
             SystemTime::UNIX_EPOCH,
             Some(&finder),
         );

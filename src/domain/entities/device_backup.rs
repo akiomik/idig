@@ -39,4 +39,6 @@ pub struct BackupSummary {
     /// The first request from the device that failed, though the device
     /// reported the backup as complete (#191)
     pub failed_request: Option<String>,
+    /// Why the names of the device's apps could not be read, if so
+    pub app_names_error: Option<String>,
 }

@@ -15,11 +15,11 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-aes = { version = "0.8", features = ["zeroize"] }
-aes-kw = "0.2"
+aes = { version = "0.9.4", features = ["zeroize"] }
+aes-kw = { version = "0.3.1", features = ["zeroize"] }
 anyhow = "1.0"
 bitflags = "2.10"
-cbc = { version = "0.1", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["zeroize"] }
 chrono = "0.4.43"
 clap = { version = "4.5.53", features = ["derive"] }
 dirs = "7.0"
@@ -46,6 +46,7 @@ serde = { version = "1.0", features = ["derive"] }
 shellexpand = "3.1"
 tabled = "0.22"
 tokio = { version = "1.49", features = ["full"] }
+indicatif = { version = "0.18.6", default-features = false }
 
 [dev-dependencies]
 assert_fs = "1.1"
@@ -87,3 +88,9 @@ str_to_string = "warn"
 unwrap_in_result = "warn"
 unused_trait_names = "warn"
 unwrap_used = "warn"
+
+# Unlocking an encrypted backup runs millions of iterations inside `ring`.
+# Unoptimized, that takes over ten times as long, so it is optimized in
+# development builds too.
+[profile.dev.package.ring]
+opt-level = 3

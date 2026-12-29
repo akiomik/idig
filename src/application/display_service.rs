@@ -6,6 +6,7 @@ use crate::{
 };
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write as _};
 use std::fs;
 use std::io::{self, LineWriter, Write as _};
@@ -594,6 +595,8 @@ struct DeviceTableRow {
 /// Represents a domain for table display
 #[derive(Tabled)]
 struct DomainTableRow {
+    #[tabled(rename = "App")]
+    app: Shown,
     #[tabled(rename = "Domain")]
     domain: Shown,
     #[tabled(rename = "Files")]
@@ -687,18 +690,31 @@ impl DisplayService {
         &self,
         out: &mut Results<impl io::Write>,
         domains: &[DomainSummary],
+        app_names: &BTreeMap<String, String>,
     ) -> io::Result<()> {
-        write_line(&mut out.0, &self.format_domain_list(domains))
+        write_line(&mut out.0, &self.format_domain_list(domains, app_names))
     }
 
-    /// Formats the domains of a backup as a table
+    /// Formats the domains of a backup as a table, with the name of each app
+    /// that `app_names` has by its bundle ID
     #[must_use]
     #[inline]
-    pub fn format_domain_list(&self, domains: &[DomainSummary]) -> String {
+    pub fn format_domain_list(
+        &self,
+        domains: &[DomainSummary],
+        app_names: &BTreeMap<String, String>,
+    ) -> String {
         if domains.is_empty() {
             return "No domains found.".to_owned();
         }
         let rows = domains.iter().map(|summary| DomainTableRow {
+            app: Shown::new(
+                summary
+                    .domain
+                    .app_bundle_id()
+                    .and_then(|bundle_id| app_names.get(bundle_id))
+                    .map_or("", String::as_str),
+            ),
             domain: Shown::new(summary.domain.value()),
             file_count: summary.file_count,
         });
@@ -977,10 +993,17 @@ impl DisplayService {
             );
             output.push_str(&escape_text(failed));
         }
+        if let Some(error) = &summary.app_names_error {
+            output.push_str(
+                "\n\nWarning: the names of the device's apps could not be read, so \
+                 `idig domains` cannot show them for this backup: ",
+            );
+            output.push_str(&escape_text(error));
+        }
         if summary.device.will_encrypt {
             output.push_str(
                 "\n\nNote: this device encrypts its backups. \
-                 `idig search` and `idig extract` ask for the backup password.",
+                 `idig domains`, `idig search` and `idig extract` ask for the backup password.",
             );
         }
         output
@@ -1093,17 +1116,21 @@ mod tests {
             DomainSummary::new(Domain::new("AppDomain-com.example".to_owned())?, 412),
             DomainSummary::new(Domain::new("Home\nDomain".to_owned())?, 3),
         ];
+        let app_names = BTreeMap::from([("com.example".to_owned(), "Ex\tample".to_owned())]);
 
-        assert_eq!(service.format_domain_list(&[]), "No domains found.");
         assert_eq!(
-            service.format_domain_list(&domains),
+            service.format_domain_list(&[], &BTreeMap::new()),
+            "No domains found."
+        );
+        assert_eq!(
+            service.format_domain_list(&domains, &app_names),
             "Found 2 domain(s):
-╭───────────────────────┬───────╮
-│ Domain                │ Files │
-├───────────────────────┼───────┤
-│ AppDomain-com.example │ 412   │
-│ Home\\nDomain          │ 3     │
-╰───────────────────────┴───────╯"
+╭───────────┬───────────────────────┬───────╮
+│ App       │ Domain                │ Files │
+├───────────┼───────────────────────┼───────┤
+│ Ex\\tample │ AppDomain-com.example │ 412   │
+│           │ Home\\nDomain          │ 3     │
+╰───────────┴───────────────────────┴───────╯"
         );
         Ok(())
     }
@@ -1274,6 +1301,7 @@ mod tests {
             device: device.clone(),
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
         let unencrypted = BackupSummary {
             device: BackupDevice {
@@ -1282,6 +1310,7 @@ mod tests {
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
 
         let output = service.format_backup_summary(&summary);
@@ -1461,12 +1490,26 @@ mod tests {
             },
             backup_dir: PathBuf::from("/backups").join(CRAFTED),
             failed_request: None,
+            app_names_error: None,
         };
         let with_failure = BackupSummary {
             failed_request: Some(format!("Failed to move {CRAFTED}")),
             ..summary.clone()
         };
 
+        let without_names = BackupSummary {
+            app_names_error: Some(CRAFTED.to_owned()),
+            ..summary.clone()
+        };
+
+        assert_eq!(
+            service.format_backup_summary(&without_names),
+            format!(
+                "Backup completed: {SHOWN} ({SHOWN})\n  /backups/{SHOWN}\n\nWarning: the names \
+                 of the device's apps could not be read, so `idig domains` cannot show them for \
+                 this backup: {SHOWN}"
+            )
+        );
         let output = service.format_backup_summary(&summary);
         let failure = service.format_backup_summary(&with_failure);
 
@@ -1962,6 +2005,7 @@ mod tests {
             },
             backup_dir: "/backups/00008140-001234567890801E".into(),
             failed_request: None,
+            app_names_error: None,
         };
 
         assert_eq!(
@@ -1969,7 +2013,7 @@ mod tests {
             found
         );
         assert_eq!(
-            written(|out| service.display_domain_list(out, &[]))?,
+            written(|out| service.display_domain_list(out, &[], &BTreeMap::new()))?,
             "No domains found.\n"
         );
         assert_eq!(

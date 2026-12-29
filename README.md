@@ -54,7 +54,10 @@ ls ~/Library/Application\ Support/MobileSync/Backup
 idig domains --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX
 ```
 
-   `Files` counts what `idig search --domain-exact` finds for the domain,
+   `App` is the app's name in the App Store, where the backup gives it, or in a
+   backup that `idig device backup` made, its name on the device. It is empty
+   for other domains, such as those of app groups, and in Finder's backups can be
+   for apps that came with the device or from elsewhere. `Files` counts what `idig search --domain-exact` finds for the domain,
    directories and links included.
 
 3. Search for files in the backup using `idig search`:
@@ -93,6 +96,9 @@ idig extract --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXX
    `--into-existing`. On a volume that keeps no
    permissions, such as a FAT or exFAT drive, anyone who can reach the volume
    can read the output directory, whoever attached it.
+
+   While it runs, idig shows a progress bar on stderr, if that is a terminal,
+   with about how much time is left.
 
    To add files to an earlier extraction, pass `--into-existing`. Files with
    the same names are then replaced, also by files with the permissions
@@ -231,6 +237,10 @@ idig device backup --output ~/idig-backups
    - idig sets the permissions of the `<UDID>` directory to owner-only
      (`0700`). It does not change access control lists (ACLs), so check that
      the output directory is not shared through one.
+   - idig writes the names of the device's apps into the backup's `Info.plist`,
+     for `idig domains` to show. That file is not encrypted, also when the
+     backup is. If the device does not list its apps, idig warns and backs it up
+     without their names.
    - If backup encryption is turned on for the device, the backup is
      encrypted, and `domains`, `search` and `extract` ask for its password.
    - This command gets you a backup to dig into with idig. It is not a

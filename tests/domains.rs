@@ -8,8 +8,10 @@
 
 use anyhow::Result;
 use assert_fs::TempDir;
+use plist::{Dictionary, Value};
 use pretty_assertions::assert_eq;
 use rusqlite::Connection;
+use std::fs::write;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -55,12 +57,12 @@ fn test_domains_lists_domains_and_warns_about_invalid_rows() -> Result<()> {
     assert_eq!(
         String::from_utf8(output.stdout)?,
         "Found 2 domain(s):
-╭─────────────┬───────╮
-│ Domain      │ Files │
-├─────────────┼───────┤
-│ AppDomain-a │ 1     │
-│ HomeDomain  │ 2     │
-╰─────────────┴───────╯
+╭─────┬─────────────┬───────╮
+│ App │ Domain      │ Files │
+├─────┼─────────────┼───────┤
+│     │ AppDomain-a │ 1     │
+│     │ HomeDomain  │ 2     │
+╰─────┴─────────────┴───────╯
 "
     );
     let warnings = String::from_utf8(output.stderr)?;
@@ -85,5 +87,73 @@ fn test_domains_fails_without_a_file_list() -> Result<()> {
     let error = String::from_utf8(output.stderr)?;
     assert!(error.contains("no such table: Files"), "{error}");
     assert_eq!(output.status.code(), Some(1));
+    Ok(())
+}
+
+/// An app is named as `Info.plist` does. When the names cannot be read, the
+/// domains are still listed, but the command fails.
+#[test]
+fn test_domains_names_apps_and_fails_when_it_cannot() -> Result<()> {
+    let backup = TempDir::new()?;
+    create_backup(
+        backup.path(),
+        "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, \
+         flags INTEGER, file BLOB);
+         INSERT INTO Files VALUES \
+         ('0000000000000000000000000000000000000001', 'AppDomain-a', 'Documents', 2, x''), \
+         ('0000000000000000000000000000000000000002', 'AppDomainGroup-a', 'Library', 2, x'');",
+    )?;
+    let table = |name: &str| {
+        format!(
+            "Found 2 domain(s):
+╭─{0}─┬──────────────────┬───────╮
+│ {1:<2$} │ Domain           │ Files │
+├─{0}─┼──────────────────┼───────┤
+│ {name:<2$} │ AppDomain-a      │ 1     │
+│ {3:<2$} │ AppDomainGroup-a │ 1     │
+╰─{0}─┴──────────────────┴───────╯
+",
+            "─".repeat(name.len().max(3)),
+            "App",
+            name.len().max(3),
+            "",
+        )
+    };
+    let info = |metadata: &[u8]| -> Result<Vec<u8>> {
+        let mut app = Dictionary::new();
+        app.insert("iTunesMetadata".to_owned(), Value::Data(metadata.to_vec()));
+        let mut apps = Dictionary::new();
+        apps.insert("a".to_owned(), Value::Dictionary(app));
+        let mut root = Dictionary::new();
+        root.insert("Applications".to_owned(), Value::Dictionary(apps));
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &Value::Dictionary(root))?;
+        Ok(bytes)
+    };
+    let named = b"<plist><dict><key>itemName</key><string>Example</string></dict></plist>";
+
+    for (list, name, error) in [
+        (info(named)?, "Example", None),
+        (
+            info(b"damaged")?,
+            "",
+            Some("The names of 1 app(s) in Info.plist could not be read"),
+        ),
+        (
+            b"damaged".to_vec(),
+            "",
+            Some("The names of the apps could not be read"),
+        ),
+    ] {
+        write(backup.path().join("Info.plist"), list)?;
+
+        let output = domains(backup.path())?;
+
+        assert_eq!(String::from_utf8(output.stdout)?, table(name));
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(stderr.is_empty(), error.is_none(), "{stderr}");
+        assert!(stderr.contains(error.unwrap_or_default()), "{stderr}");
+        assert_eq!(output.status.code(), Some(i32::from(error.is_some())));
+    }
     Ok(())
 }
