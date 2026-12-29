@@ -61,13 +61,39 @@ exclude_re = [
     # that reads a file through it never returns, and the run ends only in a
     # timeout (#191).
     '^src/infrastructure/device/backup\.rs:\d+:\d+: replace <impl Read for Recorded<T>>::read -> io::Result<usize> with Ok\(1\)$',
-    # Equivalent mutant: on the macOS that runs the tests, the check passes,
+    # Equivalent mutant: on the systems that run the tests, the check passes,
     # so a stand-in that always passes cannot be told apart. What decides
     # is `check`, which is tested with the answers of each older kernel
     # (#198).
     '^src/application/system\.rs:\d+:\d+: replace ensure_supported -> Result<\(\)> with Ok\(\(\)\)$',
-    # The stand-in for `Volume::of` on systems other than macOS is not built
-    # where mutants run, so its mutant is always missed. The same mutant of
-    # the macOS version does not build, as a `Volume` has no default (#212).
-    '^src/application/confined\.rs:\d+:\d+: replace Volume::of -> io::Result<Option<Self>> with Ok\(Some\(Default::default\(\)\)\)$',
+
+    # CI mutates on Linux, where the rest cannot be caught. Changes to this
+    # code are not mutated anywhere, so check that a test on macOS fails
+    # without them.
+    #
+    # Only macOS builds this code.
+    '^src/application/confined\.rs:\d+:\d+: replace \| with &$',
+    '^src/application/confined\.rs:\d+:\d+: replace (!= with ==|& with [|^]) in Root::stores_extended_attributes$',
+    '^src/application/confined\.rs:\d+:\d+: .*\bVolume::of\b',
+    '^src/application/confined\.rs:\d+:\d+: .*\b(clear_access_control_list|has_no_access_control_lists)\b',
+    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace (!= with ==|& with [|^]) in compressed$',
+    # Only tests that run on macOS catch these. They need a volume that
+    # someone else mounted, one that keeps extended attributes in `._name`
+    # files, one that does not tell apart names that differ in case, a file
+    # that the system stores compressed, a directory with two names, holes
+    # that the file system shows, or an access control list.
+    '^src/application/confined\.rs:\d+:\d+: replace Root::stores_extended_attributes -> io::Result<bool> with Ok\(true\)$',
+    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace compressed -> bool with false$',
+    '^src/application/confined\.rs:\d+:\d+: replace Root::ensure_on_a_volume_of -> Result<\(\)> with Ok\(\(\)\)$',
+    '^src/application/confined\.rs:\d+:\d+: (replace \|\| with &&|delete !) in AtomicFile<.dir>::create$',
+    '^src/application/output_dir\.rs:\d+:\d+: replace WrittenFiles::record with \(\)$',
+    '^src/application/output_dir\.rs:\d+:\d+: replace WrittenFiles::written_to -> Result<Option<&str>> with Ok\(None\)$',
+    '^src/application/output_dir\.rs:\d+:\d+: replace WrittenFiles::ensure_apart_from_attributes -> Result<\(\)> with Ok\(\(\)\)$',
+    '^src/application/output_dir\.rs:\d+:\d+: replace (match guard error\.kind\(\) == io::ErrorKind::InvalidFilename with false|== with !=) in WrittenFiles::ensure_apart_from_attributes$',
+    '^src/application/output_dir\.rs:\d+:\d+: delete match arm \(None, None\) in SourceDir::ensure_not$',
+    '^src/application/output_dir\.rs:\d+:\d+: replace match guard self\.identity\.is_some\(\) with (true|false) in SourceDir::ensure_outside_from$',
+    '^src/infrastructure/database/private_copy\.rs:\d+:\d+: delete ! in copy$',
+    '^src/infrastructure/device/backup\.rs:\d+:\d+: replace lies_inside_by_identity -> io::Result<bool> with Ok\(false\)$',
+    '^src/infrastructure/device/backup\.rs:\d+:\d+: replace == with != in lies_inside_by_identity$',
+    '^src/infrastructure/device/backup\.rs:\d+:\d+: delete ! in lies_inside$',
 ]

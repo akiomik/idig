@@ -285,7 +285,7 @@ impl FileIdentity {
 /// The device number in `stat`, which macOS gives as a signed number
 ///
 /// One function for every system, so that cargo-mutants, which CI runs on
-/// macOS, mutates the code that is built there.
+/// Linux, mutates the code that is built there.
 const fn device_number(stat: &Stat) -> u64 {
     #[cfg(target_os = "macos")]
     let device = stat.st_dev.cast_unsigned() as u64;
