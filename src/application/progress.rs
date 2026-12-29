@@ -1,344 +1,245 @@
-//! A line on the terminal that shows how far a long command has come
+//! Progress bars on the terminal for commands that take long
 
-use super::display_service::{Message, stderr};
-use rustix::termios::tcgetwinsize;
-use std::io;
-use std::os::fd::AsFd;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use super::extract_service::ExtractProgress;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a command runs before its progress is shown, so that nothing
 /// flashes by for a quick one
 const DELAY: Duration = Duration::from_millis(500);
 
-/// How often the line is redrawn
+/// How often the bar is redrawn
 const INTERVAL: Duration = Duration::from_millis(100);
 
-/// The width taken for a terminal that does not say how wide it is
-const DEFAULT_COLUMNS: usize = 80;
-
-/// A line on stderr that is redrawn with the latest progress until this is
-/// dropped, which erases it
+/// How many bytes an entry counts for on top of its own, as creating a file
+/// takes time whatever its length
 ///
-/// Nothing is written unless stderr is a terminal, so that a log or a pipe
-/// gets no progress. The line is drawn by a thread of its own, so that the
-/// time in it goes on while the command is busy with one large file.
+/// Without it, the time left would be far off for an extraction of many
+/// small files and a few large ones, whichever come first. It need only be
+/// of the right order: the time that this many bytes take to copy.
+const BYTES_PER_ENTRY: u64 = 65_536;
+
+/// A progress bar of `extract` on stderr, with the time so far and the time
+/// left, which is erased once this is dropped
+///
+/// `indicatif` draws it, and only if stderr is a terminal, so that a log or
+/// a pipe gets none. It writes to stderr itself, not as a `Message`, so
+/// nothing but numbers goes into the bar: a name from a backup would not be
+/// escaped (#147).
 ///
 /// Drop it before anything else is written to the terminal.
 #[derive(Debug)]
-pub struct ProgressLine<T> {
-    latest: Arc<Mutex<T>>,
-    /// The thread that draws, and what stops it once dropped, if stderr is
-    /// a terminal
-    drawer: Option<(Sender<()>, JoinHandle<()>)>,
+pub struct ExtractBar {
+    bar: ProgressBar,
+    /// The number of entries done, which the bar shows
+    done: Arc<AtomicUsize>,
+    started: Instant,
+    delay: Duration,
+    /// Where the bar is to be drawn, until it is
+    target: Option<ProgressDrawTarget>,
 }
 
-impl<T: Send + 'static> ProgressLine<T> {
-    /// Starts to show `progress`, and what `set` replaces it with, as
-    /// `format` returns it, given the time since this call
-    ///
-    /// `format` returns one line, without a line break.
+impl ExtractBar {
+    /// Starts to measure the time that an extraction takes, whose totals
+    /// `progress` has
     #[must_use]
     #[inline]
-    pub fn start(progress: T, format: fn(&T, Duration) -> Message) -> Self {
-        Self::start_on(stderr(), DELAY, INTERVAL, progress, format)
+    pub fn start(progress: &ExtractProgress) -> Self {
+        Self::start_on(ProgressDrawTarget::stderr(), DELAY, progress)
     }
 
-    /// Does what `start` does, on `out` rather than stderr, first after
-    /// `delay` and then at every `interval`
-    fn start_on<W: io::Write + AsFd + Send + 'static>(
-        out: W,
-        delay: Duration,
-        interval: Duration,
-        progress: T,
-        format: fn(&T, Duration) -> Message,
-    ) -> Self {
-        let latest = Arc::new(Mutex::new(progress));
-        let drawer = columns(&out).and_then(|_| {
-            let (stop, stopped) = mpsc::channel();
-            let shown = Arc::clone(&latest);
-            // Without a thread, the command goes on without its progress.
-            thread::Builder::new()
-                .name("progress".to_owned())
-                .spawn(move || draw(out, &stopped, delay, interval, &shown, format))
-                .ok()
-                .map(|thread| (stop, thread))
-        });
-        Self { latest, drawer }
+    /// Does what `start` does, to draw on `target` after `delay`
+    fn start_on(target: ProgressDrawTarget, delay: Duration, progress: &ExtractProgress) -> Self {
+        let done = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::clone(&done);
+        let total = progress.total;
+        #[expect(
+            clippy::literal_string_with_formatting_args,
+            reason = "it is a template of indicatif"
+        )]
+        let style = ProgressStyle::with_template(
+            "Extracting: {percent:>3}% [{bar:20}] {entries}, {elapsed}, about {eta} left",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("#>-")
+        .with_key(
+            "entries",
+            move |_: &ProgressState, out: &mut dyn fmt::Write| {
+                let _ = write!(out, "{}/{total}", shown.load(Ordering::Relaxed));
+            },
+        );
+        let length = work(progress.total, progress.total_bytes);
+        let bar = ProgressBar::with_draw_target(Some(length), ProgressDrawTarget::hidden())
+            .with_style(style);
+        Self {
+            bar,
+            done,
+            started: Instant::now(),
+            delay,
+            target: Some(target),
+        }
     }
-}
 
-impl<T> ProgressLine<T> {
-    /// Replaces the progress shown, from the next time the line is redrawn
+    /// Shows `progress`, once the extraction has taken a while
     #[inline]
-    pub fn set(&self, progress: T) {
-        *lock(&self.latest) = progress;
+    pub fn update(&mut self, progress: &ExtractProgress) {
+        self.done.store(progress.done, Ordering::Relaxed);
+        self.bar.set_position(work(progress.done, progress.bytes));
+        if self.started.elapsed().checked_sub(self.delay).is_none() {
+            return;
+        }
+        if let Some(target) = self.target.take() {
+            self.bar.set_draw_target(target);
+            // The time goes on also while nothing is written.
+            self.bar.enable_steady_tick(INTERVAL);
+        }
     }
 }
 
-impl<T> Drop for ProgressLine<T> {
-    /// Erases the line, and returns once nothing more is drawn
+impl Drop for ExtractBar {
     #[inline]
     fn drop(&mut self) {
-        if let Some((stop, thread)) = self.drawer.take() {
-            drop(stop);
-            let _ = thread.join();
-        }
+        self.bar.finish_and_clear();
     }
 }
 
-/// Locks `latest`, also after a thread that held it panicked, as a progress
-/// is replaced whole
-fn lock<T>(latest: &Mutex<T>) -> MutexGuard<'_, T> {
-    latest.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Draws `latest` on `out` until the other end of `stopped` is dropped, then
-/// erases it
-fn draw<W: io::Write + AsFd, T>(
-    mut out: W,
-    stopped: &Receiver<()>,
-    delay: Duration,
-    interval: Duration,
-    latest: &Mutex<T>,
-    format: fn(&T, Duration) -> Message,
-) {
-    let started = Instant::now();
-    let mut wait = delay;
-    let mut drawn = 0;
-    loop {
-        match stopped.recv_timeout(wait) {
-            Err(RecvTimeoutError::Timeout) => {
-                let line = format(&lock(latest), started.elapsed()).to_string();
-                drawn = redraw(&mut out, &line, drawn);
-                wait = interval;
-            }
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                if drawn > 0 {
-                    redraw(&mut out, "", drawn);
-                    let _ = out.write_all(b"\r");
-                }
-                return;
-            }
-        }
-    }
-}
-
-/// Draws `line` over the last `drawn` characters drawn, and returns how many
-/// characters of `line` were drawn
-///
-/// The line is cut to the width of the terminal, as `\r` returns only to the
-/// start of the last row of a line that wraps. The last column is left free,
-/// as some terminals wrap once it is written. Blanks cover the rest of the
-/// earlier line, rather than an escape sequence, which not every terminal
-/// knows. As for other messages, a failure to write is ignored (#164).
-fn redraw<W: io::Write + AsFd>(out: &mut W, line: &str, drawn: usize) -> usize {
-    let width = columns(out).unwrap_or(DEFAULT_COLUMNS).saturating_sub(1);
-    let shown: String = line.chars().take(width).collect();
-    let covered = drawn.min(width);
-    let _ = out.write_all(format!("\r{shown:<covered$}").as_bytes());
-    let _ = out.flush();
-    shown.chars().count()
-}
-
-/// Returns how many columns the terminal `out` has, or `None` if it is not a
-/// terminal
-fn columns(out: &impl AsFd) -> Option<usize> {
-    let columns = usize::from(tcgetwinsize(out).ok()?.ws_col);
-    // A terminal whose size was never set, as on a serial line, says 0.
-    Some(if columns == 0 {
-        DEFAULT_COLUMNS
-    } else {
-        columns
-    })
+/// Returns how much work `entries` that hold `bytes` in all are
+fn work(entries: usize, bytes: u64) -> u64 {
+    u64::try_from(entries)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(BYTES_PER_ENTRY)
+        .saturating_add(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DisplayService, ExtractProgress};
     use anyhow::{Result, ensure};
+    use indicatif::TermLike;
     use pretty_assertions::assert_eq;
-    use std::fs::File;
-    use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd};
-    use std::ptr;
+    use std::io;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::thread;
 
-    /// A pseudoterminal, whose size alone the tests use
-    struct Terminal {
-        /// Kept open, as the terminal hangs up without it
-        _controller: OwnedFd,
-        terminal: OwnedFd,
-    }
+    /// A terminal of one line, which keeps every state of it
+    #[derive(Debug, Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<String>>>);
 
-    impl Terminal {
-        fn new(columns: u16) -> Result<Self> {
-            let mut controller = -1;
-            let mut terminal = -1;
-            let mut size = libc::winsize {
-                ws_row: 24,
-                ws_col: columns,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            // SAFETY: the descriptors and the size are valid for the call,
-            // and the name and the settings may be null.
-            let result = unsafe {
-                libc::openpty(
-                    &raw mut controller,
-                    &raw mut terminal,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &raw mut size,
-                )
-            };
-            ensure!(result == 0, io::Error::last_os_error());
-            // SAFETY: `openpty` succeeded, so both are open, and nothing
-            // else owns them.
-            let (controller, terminal) = unsafe {
-                (
-                    OwnedFd::from_raw_fd(controller),
-                    OwnedFd::from_raw_fd(terminal),
-                )
-            };
-            Ok(Self {
-                _controller: controller,
-                terminal,
-            })
-        }
-    }
-
-    /// Keeps what is written to it, and has the size of `file`
-    struct Recorder {
-        file: OwnedFd,
-        written: Arc<Mutex<String>>,
-    }
-
-    impl AsFd for Recorder {
-        fn as_fd(&self) -> BorrowedFd<'_> {
-            self.file.as_fd()
-        }
-    }
-
-    impl io::Write for Recorder {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            // Slow, so that a line still being erased when `drop` returns is
-            // seen as such
-            thread::sleep(Duration::from_millis(20));
-            lock(&self.written).push_str(&String::from_utf8_lossy(bytes));
-            Ok(bytes.len())
+    impl Screen {
+        fn lines(&self) -> MutexGuard<'_, Vec<String>> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        fn flush(&mut self) -> io::Result<()> {
+        fn target(&self) -> ProgressDrawTarget {
+            ProgressDrawTarget::term_like(Box::new(self.clone()))
+        }
+
+        /// Waits until a line that `matches` accepts was shown
+        fn wait_for(&self, matches: impl Fn(&str) -> bool) -> Result<()> {
+            let started = Instant::now();
+            while !self.lines().iter().any(|line| matches(line)) {
+                ensure!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "{:?}",
+                    self.lines()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             Ok(())
         }
     }
 
-    const HOUR: Duration = Duration::from_secs(3600);
-
-    /// Formats without the time, so that the text is known
-    fn format(progress: &ExtractProgress, _elapsed: Duration) -> Message {
-        DisplayService::new().format_extract_progress(progress, Duration::ZERO)
-    }
-
-    /// Starts a line on `file`, and returns it with what is written to it
-    fn start(
-        file: OwnedFd,
-        delay: Duration,
-        done: usize,
-    ) -> (ProgressLine<ExtractProgress>, Arc<Mutex<String>>) {
-        let written = Arc::new(Mutex::new(String::new()));
-        let recorder = Recorder {
-            file,
-            written: Arc::clone(&written),
-        };
-        let line = ProgressLine::start_on(
-            recorder,
-            delay,
-            Duration::from_millis(1),
-            ExtractProgress { done, total: 200 },
-            format,
-        );
-        (line, written)
-    }
-
-    /// Waits until `text` was written
-    fn wait_for(written: &Mutex<String>, text: &str) -> Result<()> {
-        let started = Instant::now();
-        while !lock(written).contains(text) {
-            ensure!(started.elapsed() < Duration::from_secs(10), "no {text:?}");
-            thread::sleep(Duration::from_millis(1));
+    impl TermLike for Screen {
+        fn width(&self) -> u16 {
+            100
         }
+
+        fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_line(&self, text: &str) -> io::Result<()> {
+            self.write_str(text)
+        }
+
+        fn write_str(&self, text: &str) -> io::Result<()> {
+            let mut lines = self.lines();
+            let line = lines.last().cloned().unwrap_or_default();
+            lines.push(line + text);
+            drop(lines);
+            Ok(())
+        }
+
+        fn clear_line(&self) -> io::Result<()> {
+            self.lines().push(String::new());
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const fn progress(done: usize, bytes: u64) -> ExtractProgress {
+        ExtractProgress {
+            done,
+            total: 4,
+            bytes,
+            total_bytes: 4 * BYTES_PER_ENTRY,
+        }
+    }
+
+    #[test]
+    fn test_bar_is_redrawn_and_erased() -> Result<()> {
+        let screen = Screen::default();
+        let mut bar = ExtractBar::start_on(screen.target(), Duration::ZERO, &progress(0, 0));
+
+        // An entry done and its bytes are a quarter of the work, and one's
+        // bytes alone an eighth.
+        bar.update(&progress(1, BYTES_PER_ENTRY));
+        screen.wait_for(|line| {
+            line.starts_with("Extracting:  25% [#####>--------------] 1/4, ")
+                && line.contains(", about ")
+                && line.trim_end().ends_with(" left")
+        })?;
+        bar.update(&progress(1, 3 * BYTES_PER_ENTRY));
+        screen
+            .wait_for(|line| line.starts_with("Extracting:  50% [##########>---------] 1/4, "))?;
+        // `indicatif` erases the bar with the last clone of it, but the thread
+        // that draws can hold one, and `drop` must not leave it to that.
+        let clone = bar.bar.clone();
+        drop(bar);
+
+        assert!(clone.is_finished());
+        assert_eq!(screen.lines().last().map(|line| line.trim()), Some(""));
         Ok(())
     }
 
     #[test]
-    fn test_line_is_redrawn_and_erased() -> Result<()> {
-        let terminal = Terminal::new(100)?;
-        let (line, written) = start(terminal.terminal.try_clone()?, Duration::ZERO, 100);
-        let first = "\rExtracting:  50% [##########----------] 100/200, 0:00";
-        let second = "\rExtracting:   4% [--------------------] 9/200, 0:00";
+    fn test_nothing_is_drawn_before_the_delay() {
+        let screen = Screen::default();
+        let mut bar =
+            ExtractBar::start_on(screen.target(), Duration::from_secs(3600), &progress(0, 0));
 
-        wait_for(&written, first)?;
-        line.set(ExtractProgress {
-            done: 9,
-            total: 200,
-        });
-        wait_for(&written, second)?;
-        drop(line);
-
-        let text = lock(&written).clone();
-        // The shorter line covers the longer one.
-        assert!(text.contains(&format!("{second}  \r")), "{text:?}");
-        let blank = " ".repeat(second.len().saturating_sub(1));
-        assert!(text.ends_with(&format!("\r{blank}\r")), "{text:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_nothing_is_drawn_before_the_delay() -> Result<()> {
-        let terminal = Terminal::new(100)?;
-        let (line, written) = start(terminal.terminal.try_clone()?, HOUR, 1);
-
-        assert!(line.drawer.is_some());
+        bar.update(&progress(1, BYTES_PER_ENTRY));
         thread::sleep(Duration::from_millis(50));
-        drop(line);
+        drop(bar);
 
-        assert_eq!(*lock(&written), "");
-        Ok(())
-    }
-
-    #[test]
-    fn test_nothing_is_drawn_without_a_terminal() -> Result<()> {
-        let (line, written) = start(File::open("/dev/null")?.into(), Duration::ZERO, 1);
-
-        thread::sleep(Duration::from_millis(50));
-        drop(line);
-
-        assert_eq!(*lock(&written), "");
-        Ok(())
-    }
-
-    #[test]
-    fn test_line_is_cut_to_the_terminal() -> Result<()> {
-        let terminal = Terminal::new(20)?;
-        let (line, written) = start(terminal.terminal.try_clone()?, Duration::ZERO, 100);
-
-        wait_for(&written, "\rExtracting:  50% [#\r")?;
-        drop(line);
-
-        let text = lock(&written).clone();
-        let longest = text.split('\r').map(str::len).max();
-        assert_eq!(longest, Some(19), "{text:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_columns() -> Result<()> {
-        assert_eq!(columns(&Terminal::new(132)?.terminal), Some(132));
-        assert_eq!(columns(&Terminal::new(0)?.terminal), Some(80));
-        assert_eq!(columns(&File::open("/dev/null")?), None);
-        Ok(())
+        assert_eq!(*screen.lines(), Vec::<String>::new());
     }
 }

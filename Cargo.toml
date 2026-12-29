@@ -33,7 +33,7 @@ libc = "0.2"
 plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ring = "0.17"
 rpassword = "7"
-rustix = { version = "1.1", features = ["fs", "process", "termios", "time"] }
+rustix = { version = "1.1", features = ["fs", "process", "time"] }
 # `bundled` builds the SQLite that libsqlite3-sys carries, rather than using
 # the one that macOS has. rusqlite 0.44 takes libsqlite3-sys 0.41, whose
 # SQLite is 3.54 or later: an earlier one can return stale memory for a
@@ -46,6 +46,7 @@ serde = { version = "1.0", features = ["derive"] }
 shellexpand = "3.1"
 tabled = "0.22"
 tokio = { version = "1.49", features = ["full"] }
+indicatif = { version = "0.18.6", default-features = false }
 
 [dev-dependencies]
 assert_fs = "1.1"

@@ -1,9 +1,8 @@
 //! Display service for formatting and presenting search results
 
 use crate::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, Device, DomainSummary, ExtractProgress,
-    ExtractResult, File, FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure,
-    PullResult,
+    BackupDevice, BackupProgressUpdate, BackupSummary, Device, DomainSummary, ExtractResult, File,
+    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure, PullResult,
 };
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
@@ -12,7 +11,6 @@ use std::fs;
 use std::io::{self, LineWriter, Write as _};
 use std::os::fd::AsFd as _;
 use std::path::Path;
-use std::time::Duration;
 use tabled::{Table, Tabled, settings::Style};
 
 /// Returns a writer to stdout that reports every failure, for results
@@ -128,17 +126,12 @@ fn write_line(out: &mut impl io::Write, text: &impl Display) -> io::Result<()> {
 /// not stop it (#164). `println!` and `eprintln!` would panic instead.
 #[inline]
 pub fn print_message(message: &Message) {
-    let _ = write!(stderr(), "{message}");
-}
-
-/// Returns stderr, for `print_message` and for `ProgressLine`, which writes
-/// only what a `Message` holds
-#[expect(
-    clippy::disallowed_methods,
-    reason = "this is the one place that reaches stderr"
-)]
-pub(super) fn stderr() -> io::Stderr {
-    io::stderr()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the one place that writes to stderr"
+    )]
+    let mut stderr = io::stderr();
+    let _ = write!(stderr, "{message}");
 }
 
 /// Writes `message` and a newline to stderr, ignoring a failure, as
@@ -743,29 +736,6 @@ impl DisplayService {
         write_line(&mut out.0, &extract_results(result))
     }
 
-    /// Formats how far an extraction has come after `elapsed`, as one line
-    #[must_use]
-    #[inline]
-    pub fn format_extract_progress(
-        &self,
-        progress: &ExtractProgress,
-        elapsed: Duration,
-    ) -> Message {
-        let &ExtractProgress { done, total } = progress;
-        // Rounded down, so that 100% is shown only at the end
-        let share = |of: usize| {
-            done.saturating_mul(of)
-                .checked_div(total)
-                .unwrap_or_default()
-        };
-        let percent = share(100);
-        let bar = "#".repeat(share(20));
-        let time = format_elapsed(elapsed);
-        Message::shown(format!(
-            "Extracting: {percent:3}% [{bar:-<20}] {done}/{total}, {time}"
-        ))
-    }
-
     /// Writes the backups in `listing` to `out`, which is stdout outside tests,
     /// then warns on stderr about backups whose metadata could not be loaded
     ///
@@ -1017,23 +987,6 @@ impl DisplayService {
     }
 }
 
-/// Formats a length of time, such as `1:05` or `1:02:05`
-fn format_elapsed(elapsed: Duration) -> String {
-    let split = |count: u64| {
-        (
-            count.checked_div(60).unwrap_or_default(),
-            count.checked_rem(60).unwrap_or_default(),
-        )
-    };
-    let (all_minutes, seconds) = split(elapsed.as_secs());
-    let (hours, minutes) = split(all_minutes);
-    if hours == 0 {
-        format!("{minutes}:{seconds:02}")
-    } else {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    }
-}
-
 /// Formats a byte count with a binary unit, such as `1.5 GiB`
 #[allow(
     clippy::cast_precision_loss,
@@ -1280,31 +1233,6 @@ mod tests {
         assert!(output.contains("╯\nError details:\n╭"), "{output}");
         assert!(output.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
         assert!(output.contains("Permission denied"));
-    }
-
-    #[test]
-    fn test_format_extract_progress() {
-        let shown = |done, total, seconds| {
-            DisplayService::new()
-                .format_extract_progress(
-                    &ExtractProgress { done, total },
-                    Duration::from_secs(seconds),
-                )
-                .to_string()
-        };
-
-        assert_eq!(
-            shown(0, 3, 59),
-            "Extracting:   0% [--------------------] 0/3, 0:59"
-        );
-        assert_eq!(
-            shown(1999, 2000, 65),
-            "Extracting:  99% [###################-] 1999/2000, 1:05"
-        );
-        assert_eq!(
-            shown(3, 3, 3725),
-            "Extracting: 100% [####################] 3/3, 1:02:05"
-        );
     }
 
     #[test]

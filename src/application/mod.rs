@@ -24,7 +24,7 @@ pub use domain_list_service::DomainListService;
 pub use extract_service::{ExtractError, ExtractProgress, ExtractResult, ExtractService};
 pub use list_service::ListService;
 pub use output_dir::Output;
-pub use progress::ProgressLine;
+pub use progress::ExtractBar;
 pub use pull_service::{PullError, PullResult, PullService};
 pub use search_service::{SearchParams, SearchService};
 pub use stored_files::BackupDir;

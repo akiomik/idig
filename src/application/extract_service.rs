@@ -5,7 +5,7 @@ use super::output_dir::{Output, SourceDir, WrittenFiles, apple_double_depth};
 use super::stored_files::BackupDir;
 use crate::SearchParams;
 use crate::domain::entities::{File, FileListing};
-use crate::domain::repositories::{BackupFileSource, FileRepository};
+use crate::domain::repositories::{BackupFileSource, Destination, FileRepository};
 use crate::domain::value_objects::FileKind;
 use anyhow::{Context as _, Result};
 use std::fs;
@@ -26,7 +26,7 @@ impl ExtractService {
     }
 
     /// Extracts files based on search parameters, telling `progress` how far
-    /// it has come before each file
+    /// it has come before each file and as one is written
     ///
     /// # Errors
     ///
@@ -58,6 +58,7 @@ impl ExtractService {
 
     /// Extracts files based on search parameters, reading their contents from
     /// `source`, and telling `progress` how far it has come before each file
+    /// and as one is written
     ///
     /// # Errors
     ///
@@ -128,11 +129,40 @@ impl ExtractService {
             apple_double_depth(path.rsplit('/').next().unwrap_or(path))
         });
         let mut written = WrittenFiles::default();
-        let total = files.len();
-        for (done, file) in files.into_iter().enumerate() {
-            progress(ExtractProgress { done, total });
-            match Self::extract_single_file(&file, repository, source, &root, &backup, &mut written)
-            {
+        let sizes: Vec<u64> = files
+            .iter()
+            .map(|file| expected_size(repository, file))
+            .collect();
+        let mut so_far = ExtractProgress {
+            done: 0,
+            total: files.len(),
+            bytes: 0,
+            total_bytes: sizes.iter().copied().fold(0, u64::saturating_add),
+        };
+        for (file, size) in files.into_iter().zip(sizes) {
+            progress(so_far);
+            let before = so_far;
+            let mut written_bytes = |count: u64| {
+                // Never past the size expected, which a damaged or crafted
+                // backup may have wrong
+                so_far.bytes = so_far
+                    .bytes
+                    .saturating_add(count)
+                    .min(before.bytes.saturating_add(size));
+                progress(so_far);
+            };
+            let outcome = Self::extract_single_file(
+                &file,
+                repository,
+                source,
+                &root,
+                &backup,
+                &mut written,
+                &mut written_bytes,
+            );
+            so_far.bytes = before.bytes.saturating_add(size);
+            so_far.done = so_far.done.saturating_add(1);
+            match outcome {
                 Ok(true) => {
                     result.extracted_count = result.extracted_count.saturating_add(1);
                 }
@@ -166,6 +196,8 @@ impl ExtractService {
     /// A file that the backup holds no data for is skipped if it is empty,
     /// and an error otherwise (#178).
     ///
+    /// `written_bytes` is told how many bytes were written, at each write.
+    ///
     /// Returns Ok(true) if extracted, Ok(false) if skipped, Err if failed
     fn extract_single_file<R: FileRepository, S: BackupFileSource>(
         file: &File,
@@ -174,6 +206,7 @@ impl ExtractService {
         root: &Root,
         backup: &SourceDir,
         written: &mut WrittenFiles,
+        written_bytes: &mut dyn FnMut(u64),
     ) -> Result<bool> {
         // Skip files the backup holds no data for. A directory or symbolic
         // link never has any (a link's target is in Manifest.db), so its data
@@ -219,7 +252,8 @@ impl ExtractService {
         }
         written.ensure_apart_from_attributes(&dir, &name, "extraction")?;
         let mut output = AtomicFile::create(&dir, &name)?;
-        match source.write_file(file, data, output.file()) {
+        let mut destination = Destination::new(output.file(), written_bytes);
+        match source.write_file(file, data, &mut destination) {
             Ok(()) => output.commit()?,
             Err(error) => return Err(output.discard(error)),
         }
@@ -230,6 +264,22 @@ impl ExtractService {
         );
         Ok(true)
     }
+}
+
+/// Returns how many bytes extracting `file` is expected to write, as the
+/// backup's metadata records it, to show how far the extraction has come
+///
+/// It is 0 where the metadata has no length, or cannot be read, which
+/// extracting the file reports where it matters.
+fn expected_size<R: FileRepository>(repository: &R, file: &File) -> u64 {
+    if file.flags().kind() != Some(FileKind::RegularFile) {
+        return 0;
+    }
+    repository
+        .recorded_size(file)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Checks that `file`, which the backup holds no data for, is empty, as the
@@ -280,7 +330,7 @@ impl BackupFileSource for UnencryptedBackupFiles<'_> {
         &self,
         file: &File,
         mut data: fs::File,
-        destination: &mut fs::File,
+        destination: &mut Destination<'_>,
     ) -> Result<()> {
         io::copy(&mut data, destination).with_context(|| {
             format!(
@@ -307,6 +357,10 @@ pub struct ExtractProgress {
     pub done: usize,
     /// Number of entries that match the search
     pub total: usize,
+    /// Number of bytes written, with the whole length of each entry done
+    pub bytes: u64,
+    /// Number of bytes that the entries have, as the backup records them
+    pub total_bytes: u64,
 }
 
 /// Result of an extraction operation
@@ -550,38 +604,61 @@ mod tests {
         Ok(())
     }
 
-    /// The progress counts every entry, also one that is skipped or fails
+    /// The progress counts every entry, also one that is skipped or fails,
+    /// and the bytes of each while it is written, but none past the length
+    /// that the backup records
     #[tokio::test]
-    async fn test_extract_tells_its_progress_before_each_file() -> Result<()> {
+    async fn test_extract_tells_its_progress() -> Result<()> {
         let temp = TempDir::new()?;
         let backup = backup_in(&temp)?;
-        let output = temp.child("out");
-        let repo = MockFileRepository::new(vec![
+        let directory = File::new(
+            FileId::new("1111111111111111111111111111111111111111")?,
+            Domain::new("HomeDomain".to_owned())?,
+            RelativePath::new("Library".to_owned())?,
+            FileFlags::DIRECTORY,
+            vec![],
+        );
+        let files = vec![
             create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "../refused.txt")?,
-            create_test_file_with_params(
-                "1111111111111111111111111111111111111111",
-                "HomeDomain",
-                "empty.txt",
-            )?,
+            directory,
             create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
-        ]);
+        ];
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
-        let mut told = Vec::new();
 
-        let result = ExtractService::new()
-            .extract(
-                &repo,
-                &BackupDir::open(backup.path())?,
-                Output::Existing(output.path()),
-                params,
-                |progress| told.push((progress, output.child("HomeDomain/notes.txt").exists())),
-            )
-            .await?;
+        // The file holds 15 bytes.
+        for (size, written) in [(20, 15), (10, 10)] {
+            let output = temp.child(format!("out-{size}"));
+            let mut told = Vec::new();
 
-        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
-        assert_eq!((result.extracted_count, result.skipped_count), (1, 1));
-        let expected = [0, 1, 2].map(|done| (ExtractProgress { done, total: 3 }, false));
-        assert_eq!(told, expected);
+            let result = ExtractService::new()
+                .extract(
+                    &MockFileRepository::new(files.clone()).with_size(RecordedSize::Length(size)),
+                    &BackupDir::open(backup.path())?,
+                    Output::Existing(output.path()),
+                    params.clone(),
+                    |progress| told.push(progress),
+                )
+                .await?;
+
+            assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+            assert_eq!((result.extracted_count, result.skipped_count), (1, 1));
+            let expected = [
+                (0, 0),
+                (1, size),
+                (2, size),
+                (2, size.saturating_add(written)),
+            ]
+            .map(|(done, bytes)| ExtractProgress {
+                done,
+                total: 3,
+                bytes,
+                total_bytes: size.saturating_mul(2),
+            });
+            assert_eq!(told, expected);
+            output
+                .child("HomeDomain/notes.txt")
+                .assert("from the backup");
+        }
         Ok(())
     }
 
@@ -888,10 +965,11 @@ mod tests {
             &self,
             _file: &File,
             _data: fs::File,
-            destination: &mut fs::File,
+            destination: &mut Destination<'_>,
         ) -> Result<()> {
             use std::io::Write as _;
-            self.found.borrow_mut().push(destination.metadata()?.len());
+            let file = fs::File::from(destination.as_fd().try_clone_to_owned()?);
+            self.found.borrow_mut().push(file.metadata()?.len());
             destination.write_all(b"from the backup")?;
             Ok(())
         }
@@ -955,7 +1033,7 @@ mod tests {
             &self,
             _file: &File,
             _data: fs::File,
-            destination: &mut fs::File,
+            destination: &mut Destination<'_>,
         ) -> Result<()> {
             use std::io::Write as _;
             use std::os::unix::fs::PermissionsExt as _;
