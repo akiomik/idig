@@ -7,12 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
-- `idig domains` lists the domains in a backup, with how many files each has and
-  the app's name where the backup gives it, to find the one to `search` or
+- `idig domains` lists the domains in a backup, with how many files each has
+  and the app's name where the backup gives it, to find the one to `search` or
   `extract`
-  ([#272](https://github.com/akiomik/idig/pull/272)).
+  ([#272](https://github.com/akiomik/idig/pull/272),
+  [#273](https://github.com/akiomik/idig/pull/273)).
 - `extract` shows a progress bar on the terminal while it runs, with the files
   done, the time so far and the time left, once it has taken half a second. It
   is written to stderr, and only if that is a terminal, and is erased at the
@@ -25,7 +28,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - `idig device backup` writes the names of the device's apps into the backup's
-  `Info.plist`, for `idig domains` to show.
+  `Info.plist`, for `idig domains` to show. That file is not encrypted, also
+  when the backup is
+  ([#276](https://github.com/akiomik/idig/pull/276)).
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
   settings that SQLite advises for a database from someone else
   ([#198](https://github.com/akiomik/idig/issues/198),
@@ -81,7 +86,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `extract --output=~/out` writes to `out` in your home directory, as
   `device pull` and `device backup` do. Before, it created a directory named
-  `~` in the current one, as shells expand a `~` only at the start of a word.
+  `~` in the current one, as shells expand a `~` only at the start of a word
+  ([#271](https://github.com/akiomik/idig/pull/271)).
 - `search` and `extract` refuse a `Manifest.db` whose `Files` table lacks a
   column, with SQLite's "no such column". Before, they listed the column's
   name as each file's value, as SQLite reads a name in double quotes that
@@ -90,10 +96,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `search` and `extract` warn when a `-wal` or `-journal` file that is not
   empty is beside the `Manifest.db` of an encrypted backup. idig does not
   read it there, and before, it listed the files of `Manifest.db` alone
-  without a word.
+  without a word
+  ([#270](https://github.com/akiomik/idig/pull/270)).
 - `device backup` refuses a device's request to move a directory into itself,
   and the backup then fails, as for a copy. Before, it removed what was at
-  the destination, and the move failed after that.
+  the destination, and the move failed after that
+  ([#270](https://github.com/akiomik/idig/pull/270)).
 
 ### Security
 
@@ -117,10 +125,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   count, where the volume shows them. This bounds memory only in part: idig
   holds several times what it counts, and a file that macOS, a volume or a
   disk image compresses, or one on a network share, counts at its full
-  length, so it can still take far more memory than it costs to send. SQLite itself may
-  hold at most 256 MiB, and keeps the tables it makes to answer a query in
-  that memory rather than in temporary files, which a crafted file could make
-  as large as it liked. The files are no longer sorted by SQLite
+  length, so it can still take far more memory than it costs to send. SQLite
+  itself may hold at most 256 MiB, and keeps the tables it makes to answer a
+  query in that memory rather than in temporary files, which a crafted file
+  could make as large as it liked. The files are no longer sorted by SQLite
   ([#169](https://github.com/akiomik/idig/issues/169),
   [#251](https://github.com/akiomik/idig/pull/251)).
 - A panic while reading `Manifest.db` ends idig. Before, it could end the
@@ -657,7 +665,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Initial release with `search` and `extract` commands for unencrypted iPhone
   backups.
 
-[Unreleased]: https://github.com/akiomik/idig/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/akiomik/idig/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/akiomik/idig/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/akiomik/idig/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/akiomik/idig/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/akiomik/idig/compare/v0.4.1...v0.4.2
