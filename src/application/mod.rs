@@ -3,6 +3,7 @@
 pub(crate) mod confined;
 pub mod device_list_service;
 pub mod display_service;
+pub mod domain_list_service;
 pub mod extract_service;
 pub mod list_service;
 pub(crate) mod output_dir;
@@ -18,6 +19,7 @@ mod test_disk_image;
 
 pub use device_list_service::DeviceListService;
 pub use display_service::DisplayService;
+pub use domain_list_service::DomainListService;
 pub use extract_service::{ExtractError, ExtractResult, ExtractService};
 pub use list_service::ListService;
 pub use output_dir::Output;

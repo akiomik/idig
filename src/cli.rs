@@ -27,6 +27,13 @@ pub enum Commands {
         backups_root: PathBuf,
     },
 
+    /// List the domains in a backup, to search or extract by
+    Domains {
+        /// iPhone backup directory path (containing Manifest.db)
+        #[arg(short = 'b', long, value_hint = ValueHint::DirPath)]
+        backup_dir: PathBuf,
+    },
+
     /// Search for files based on various criteria
     Search {
         /// iPhone backup directory path (containing Manifest.db)

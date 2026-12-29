@@ -321,7 +321,7 @@ pub struct ExtractError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::{File, FileLoadFailure};
+    use crate::domain::entities::{DomainListing, File, FileLoadFailure};
     use crate::domain::queries::FileQuery;
     use crate::domain::repositories::FileRepository;
     use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
@@ -391,6 +391,10 @@ mod tests {
                 return Err(anyhow::anyhow!("Mock repository failure"));
             }
             Ok(self.listing.clone())
+        }
+
+        async fn domains(&self) -> Result<DomainListing> {
+            anyhow::bail!("extract does not list domains")
         }
 
         fn recorded_size(&self, _file: &File) -> Result<Option<u64>> {

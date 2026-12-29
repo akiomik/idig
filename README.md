@@ -46,7 +46,18 @@ gh attestation verify idig-macOS-arm64.tar.gz --repo akiomik/idig
 ls ~/Library/Application\ Support/MobileSync/Backup
 ```
 
-2. Search for files in the backup using `idig search`:
+2. List the domains in the backup using `idig domains`, to find the one to
+   search. An app's files are in `AppDomain-<bundle ID>`, and other files in
+   domains such as `CameraRollDomain`:
+
+```bash
+idig domains --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX
+```
+
+   `Files` counts what `idig search --domain-exact` finds for the domain,
+   directories and links included.
+
+3. Search for files in the backup using `idig search`:
 
 ```bash
 idig search --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
@@ -54,7 +65,7 @@ idig search --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXX
             --path-contains Documents
 ```
 
-3. Extract files from the backup using `idig extract`:
+4. Extract files from the backup using `idig extract`:
 
 ```bash
 idig extract --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX \
@@ -139,8 +150,8 @@ are shown.
 
 ### Encrypted Backups
 
-If a backup is encrypted ("Encrypt local backup" in Finder), `search` and
-`extract` ask for the backup password. Unlocking the backup takes a few
+If a backup is encrypted ("Encrypt local backup" in Finder), `domains`,
+`search` and `extract` ask for the backup password. Unlocking the backup takes a few
 seconds.
 
 - idig decrypts the backup's file list (`Manifest.db`) into a file with mode
@@ -221,7 +232,7 @@ idig device backup --output ~/idig-backups
      (`0700`). It does not change access control lists (ACLs), so check that
      the output directory is not shared through one.
    - If backup encryption is turned on for the device, the backup is
-     encrypted, and `search` and `extract` ask for its password.
+     encrypted, and `domains`, `search` and `extract` ask for its password.
    - This command gets you a backup to dig into with idig. It is not a
      replacement for Finder's backups. It asks the device for a backup the
      same way Finder does, but the part that receives and stores the backup is
@@ -238,6 +249,7 @@ Usage: idig <COMMAND>
 
 Commands:
   list     List all available backups [alias: ls]
+  domains  List the domains in a backup, to search or extract by
   search   Search for files based on various criteria
   extract  Extract files based on search criteria
   device   Work with devices connected over USB or Wi-Fi
@@ -258,6 +270,18 @@ Usage: idig list [OPTIONS]
 Options:
       --backups-root <BACKUPS_ROOT>  Root directory containing multiple backup folders [default: "~/Library/Application Support/MobileSync/Backup"]
   -h, --help                         Print help
+```
+
+#### Domains Command
+
+```
+List the domains in a backup, to search or extract by
+
+Usage: idig domains --backup-dir <BACKUP_DIR>
+
+Options:
+  -b, --backup-dir <BACKUP_DIR>  iPhone backup directory path (containing Manifest.db)
+  -h, --help                     Print help
 ```
 
 #### Search Command

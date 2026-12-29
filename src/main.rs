@@ -21,8 +21,9 @@ use idig::infrastructure::plist::entities::BackupManifest;
 use idig::infrastructure::private_files::remove_private_files;
 use idig::{
     AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
-    DeviceListService, DeviceRepositoryImpl, DisplayService, ExtractService, FileRepositoryImpl,
-    ListService, MetadataRepositoryImpl, Output, PullService, SearchParams, SearchService,
+    DeviceListService, DeviceRepositoryImpl, DisplayService, DomainListService, ExtractService,
+    FileRepositoryImpl, ListService, MetadataRepositoryImpl, Output, PullService, SearchParams,
+    SearchService,
 };
 use libc::c_int;
 use secrecy::SecretString;
@@ -84,6 +85,18 @@ async fn run(display_service: &DisplayService) -> Result<()> {
             display_service
                 .display_metadata_listing(&mut stdout().context(STDOUT_FAILED)?, &listing)
                 .context(STDOUT_FAILED)?;
+        }
+        Commands::Domains { backup_dir } => {
+            let backup = open_backup(&backup_dir).await?;
+            let file_repo = FileRepositoryImpl::new(backup.db);
+
+            let listing = DomainListService::new().list_domains(&file_repo).await?;
+            // As for `search`, on stderr after the domains found (#122)
+            let warnings = display_service.format_file_load_failures(&listing.failures);
+            display_service
+                .display_domain_list(&mut stdout().context(STDOUT_FAILED)?, &listing.domains)
+                .context(STDOUT_FAILED)?;
+            print_message(&warnings);
         }
         Commands::Search {
             backup_dir,
@@ -246,7 +259,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
     PathBuf::from(shellexpand::tilde(&path_str).as_ref())
 }
 
-/// A backup opened for `search` and `extract`
+/// A backup opened for `domains`, `search` and `extract`
 struct OpenedBackup {
     db: DatabaseConnection,
     /// Where `extract` reads the files from

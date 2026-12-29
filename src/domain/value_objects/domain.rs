@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Domain - Value Object representing an application identifier
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Domain(String);
 
 impl Domain {
