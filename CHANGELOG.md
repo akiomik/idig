@@ -15,7 +15,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `extract` shows a progress bar on the terminal while it runs, with the files
   done, their total and the time so far, once it has taken half a second. It
   is written to stderr, and only if that is a terminal, and is erased at the
-  end.
+  end
+  ([#274](https://github.com/akiomik/idig/pull/274)).
 - The release binaries come with a build provenance attestation, a signed
   record of the workflow and commit that built them.
   `gh attestation verify` checks an archive against it
