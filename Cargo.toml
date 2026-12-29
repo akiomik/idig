@@ -87,3 +87,9 @@ str_to_string = "warn"
 unwrap_in_result = "warn"
 unused_trait_names = "warn"
 unwrap_used = "warn"
+
+# Unlocking an encrypted backup runs millions of iterations inside `ring`.
+# Unoptimized, that takes over ten times as long, so it is optimized in
+# development builds too.
+[profile.dev.package.ring]
+opt-level = 3
