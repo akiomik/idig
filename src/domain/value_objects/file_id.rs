@@ -50,13 +50,6 @@ impl fmt::Display for FileId {
     }
 }
 
-impl From<FileId> for String {
-    #[inline]
-    fn from(file_id: FileId) -> Self {
-        file_id.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Result;

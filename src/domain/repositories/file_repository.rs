@@ -3,10 +3,6 @@ use crate::domain::queries::FileQuery;
 use anyhow::Result;
 
 /// `FileRepository` trait - Interface for file repository operations
-#[allow(
-    async_fn_in_trait,
-    reason = "Using native async fn in trait for better ergonomics"
-)]
 pub trait FileRepository: Send + Sync {
     /// Searches the backup's file list
     ///

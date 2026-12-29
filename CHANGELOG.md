@@ -18,6 +18,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   terminal
   ([#279](https://github.com/akiomik/idig/pull/279)).
 
+### Fixed
+
+- `device backup` with a relative `--output` stops when the current directory
+  cannot be read, such as one that was removed. Before, it could go on
+  without its first check that the output is not in Finder's backup directory.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -336,7 +342,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   emoji and some scripts need them, never at the start or right after ASCII,
   and tag characters only in the flags of England, Scotland and Wales. So a
   name can still hide one inside an emoji sequence or a word in those
-  scripts; the README says where. Invisible stackers and characters that look
+  scripts; [the README of v0.6.0](https://github.com/akiomik/idig/blob/v0.6.0/README.md#how-names-are-shown)
+  says where. Invisible stackers and characters that look
   alike are shown as they are
   ([#163](https://github.com/akiomik/idig/issues/163),
   [#224](https://github.com/akiomik/idig/pull/224),

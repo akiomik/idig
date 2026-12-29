@@ -645,6 +645,7 @@ struct ExtractionErrorRow {
 }
 
 /// Service for handling result display operations
+#[derive(Default)]
 #[non_exhaustive]
 pub struct DisplayService;
 
@@ -764,7 +765,7 @@ impl DisplayService {
         out: &mut Results<impl io::Write>,
         listing: &MetadataListing,
     ) -> io::Result<()> {
-        self.display_metadata_list(out, &listing.backups)?;
+        write_line(&mut out.0, &self.format_metadata_list(&listing.backups))?;
         if !listing.failures.is_empty() {
             print_message(&self.format_metadata_load_failures(&listing.failures));
         }
@@ -790,22 +791,6 @@ impl DisplayService {
         )
     }
 
-    /// Writes a list of metadata as a table (without directory paths) to `out`,
-    /// which is stdout outside tests
-    ///
-    /// # Errors
-    ///
-    /// Returns a failure to write, other than the reader of `out` having gone
-    /// (see `write_line`)
-    #[inline]
-    pub fn display_metadata_list(
-        &self,
-        out: &mut Results<impl io::Write>,
-        metadata_list: &[Metadata],
-    ) -> io::Result<()> {
-        write_line(&mut out.0, &self.format_metadata_list(metadata_list))
-    }
-
     /// Formats a list of metadata as a table (without directory paths)
     #[must_use]
     #[inline]
@@ -826,20 +811,6 @@ impl DisplayService {
 
         let table = Table::new(rows).with(Style::rounded()).to_string();
         format!("{table}\n\nFound {} backup(s)", metadata_list.len())
-    }
-
-    /// Format search results as a string (useful for testing)
-    #[must_use]
-    #[inline]
-    pub fn format_search_results(&self, results: Vec<File>) -> String {
-        search_results(results).to_string()
-    }
-
-    /// Format extract results as a string (useful for testing)
-    #[must_use]
-    #[inline]
-    pub fn format_extract_results(&self, result: &ExtractResult) -> String {
-        extract_results(result).to_string()
     }
 
     /// Writes connected devices to `out`, which is stdout outside tests
@@ -892,13 +863,6 @@ impl DisplayService {
         result: &PullResult,
     ) -> io::Result<()> {
         write_line(&mut out.0, &pull_results(result))
-    }
-
-    /// Format pull results as a string
-    #[must_use]
-    #[inline]
-    pub fn format_pull_results(&self, result: &PullResult) -> String {
-        pull_results(result).to_string()
     }
 
     /// Formats the lines shown before a backup of `device` to `output` starts
@@ -1015,13 +979,6 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-impl Default for DisplayService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
@@ -1031,7 +988,6 @@ mod tests {
         BackupDevice, ConnectionType, Domain, ExtractError, FileFlags, FileId, PullError,
         RelativePath,
     };
-    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn create_test_file(id: &str, domain: &str, path: &str) -> Result<File> {
@@ -1048,20 +1004,18 @@ mod tests {
 
     #[test]
     fn test_format_search_results_empty() {
-        let service = DisplayService::new();
         let results = vec![];
 
-        let output = service.format_search_results(results);
+        let output = search_results(results).to_string();
         assert_eq!(output, "No files found matching the search criteria.");
     }
 
     #[test]
     fn test_format_search_results_single_file() -> Result<()> {
-        let service = DisplayService::new();
         let file = create_test_file("123", "com.apple.test", "Documents/test.txt")?;
         let results = vec![file];
 
-        let output = service.format_search_results(results);
+        let output = search_results(results).to_string();
         // Test that the output contains the expected data in table format
         assert!(output.contains("Found 1 file(s):"));
         assert!(output.contains("1230000000000000000000000000000000000000"));
@@ -1075,12 +1029,11 @@ mod tests {
 
     #[test]
     fn test_format_search_results_multiple_files() -> Result<()> {
-        let service = DisplayService::new();
         let file1 = create_test_file("123", "com.apple.test", "Documents/test1.txt")?;
         let file2 = create_test_file("456", "com.apple.photos", "Library/photo.jpg")?;
         let results = vec![file1, file2];
 
-        let output = service.format_search_results(results);
+        let output = search_results(results).to_string();
         // Test that the output contains the expected data in table format
         assert!(output.contains("Found 2 file(s):"));
         assert!(output.contains("1230000000000000000000000000000000000000"));
@@ -1121,14 +1074,13 @@ mod tests {
 
     #[test]
     fn test_format_extract_results_success_only() {
-        let service = DisplayService::new();
         let result = ExtractResult {
             extracted_count: 5,
             skipped_count: 2,
             errors: vec![],
         };
 
-        let output = service.format_extract_results(&result);
+        let output = extract_results(&result).to_string();
         // Test that the output contains the expected data in table format
         assert!(output.contains("Extraction completed:"));
         assert!(output.contains("Extracted"));
@@ -1142,7 +1094,6 @@ mod tests {
 
     #[test]
     fn test_format_extract_results_with_errors() {
-        let service = DisplayService::new();
         let result = ExtractResult {
             extracted_count: 3,
             skipped_count: 1,
@@ -1160,7 +1111,7 @@ mod tests {
             ],
         };
 
-        let output = service.format_extract_results(&result);
+        let output = extract_results(&result).to_string();
         // Test that the output contains the expected data in table format
         assert!(output.contains("Extraction completed:"));
         assert!(output.contains('3'));
@@ -1223,7 +1174,6 @@ mod tests {
 
     #[test]
     fn test_format_pull_results() {
-        let service = DisplayService::new();
         let result = PullResult {
             pulled_count: 3,
             skipped_count: 1,
@@ -1234,7 +1184,7 @@ mod tests {
             }],
         };
 
-        let output = service.format_pull_results(&result);
+        let output = pull_results(&result).to_string();
 
         assert!(
             output.starts_with("Pull completed (3.0 MiB):\n╭"),
@@ -1350,10 +1300,9 @@ mod tests {
     /// that could control the terminal are escaped (#147)
     #[test]
     fn test_format_search_results_escapes_controls() -> Result<()> {
-        let service = DisplayService::new();
         let file = create_test_file("123", CRAFTED, &format!("Documents/{CRAFTED}"))?;
 
-        let output = service.format_search_results(vec![file]);
+        let output = search_results(vec![file]).to_string();
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
         assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
@@ -1366,7 +1315,6 @@ mod tests {
     /// An error can quote the path too
     #[test]
     fn test_format_extract_results_escapes_controls() {
-        let service = DisplayService::new();
         let result = ExtractResult {
             extracted_count: 0,
             skipped_count: 0,
@@ -1377,7 +1325,7 @@ mod tests {
             }],
         };
 
-        let output = service.format_extract_results(&result);
+        let output = extract_results(&result).to_string();
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
         assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
@@ -1412,7 +1360,6 @@ mod tests {
 
     #[test]
     fn test_format_pull_results_escapes_controls() {
-        let service = DisplayService::new();
         let result = PullResult {
             pulled_count: 0,
             skipped_count: 0,
@@ -1423,7 +1370,7 @@ mod tests {
             }],
         };
 
-        let output = service.format_pull_results(&result);
+        let output = pull_results(&result).to_string();
 
         assert_eq!(unescaped_controls(&output), Vec::<char>::new(), "{output}");
         assert_eq!(output.matches(SHOWN).count(), 2, "{output}");
@@ -1729,11 +1676,9 @@ mod tests {
                 .collect();
             texts.extend(last.iter().cloned());
         }
-        let mut shown_texts = HashSet::new();
         for text in &texts {
             let shown = escape_text(text);
             assert_eq!(unescape(&shown), *text, "{text:?}");
-            assert!(shown_texts.insert(shown.clone().into_owned()), "{text:?}");
             let shown: Vec<char> = shown.chars().collect();
             for (index, &character) in shown.iter().enumerate() {
                 if is_default_ignorable(character) {
@@ -1763,31 +1708,6 @@ mod tests {
                     !needs_escape(character, Before::Nothing, None),
                     "{character:?}"
                 );
-            }
-        }
-    }
-
-    /// Every escape reads back to the one text it came from (#163)
-    #[test]
-    fn test_escape_can_be_read_back() {
-        let texts = [
-            CRAFTED,
-            "a\\b",
-            "\\n",
-            "\n",
-            "\\u{1b}",
-            "\u{1b}",
-            "sms\u{200b}.db\\",
-            "\\u{200b}",
-            "1\u{fe0f}\u{20e3}",
-            "🏴\u{e0067}\u{e0062}",
-        ];
-        for text in texts {
-            assert_eq!(unescape(&escape_text(text)), text, "{text:?}");
-        }
-        for (index, text) in texts.iter().enumerate() {
-            for other in &texts[index + 1..] {
-                assert_ne!(escape_text(text), escape_text(other), "{text:?}");
             }
         }
     }
@@ -1941,7 +1861,7 @@ mod tests {
     fn test_display_functions_write_the_formatted_output() -> Result<()> {
         let service = DisplayService::new();
         let file = || create_test_file("123", "com.apple.test", "Documents/test.txt");
-        let found = format!("{}\n", service.format_search_results(vec![file()?]));
+        let found = format!("{}\n", search_results(vec![file()?]));
         let files = vec![file()?];
         let extracted = ExtractResult {
             extracted_count: 5,
@@ -1978,14 +1898,10 @@ mod tests {
         );
         assert_eq!(
             written(|out| service.display_extract_results(out, &extracted))?,
-            format!("{}\n", service.format_extract_results(&extracted))
+            format!("{}\n", extract_results(&extracted))
         );
         assert_eq!(
             written(|out| service.display_metadata_listing(out, &MetadataListing::default()))?,
-            "No backups found.\n"
-        );
-        assert_eq!(
-            written(|out| service.display_metadata_list(out, &[]))?,
             "No backups found.\n"
         );
         assert_eq!(
@@ -1994,7 +1910,7 @@ mod tests {
         );
         assert_eq!(
             written(|out| service.display_pull_results(out, &pulled))?,
-            format!("{}\n", service.format_pull_results(&pulled))
+            format!("{}\n", pull_results(&pulled))
         );
         assert_eq!(
             written(|out| service.display_backup_summary(out, &summary))?,

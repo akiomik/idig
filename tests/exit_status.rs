@@ -512,3 +512,33 @@ fn test_list_fails_when_stdout_cannot_be_written() -> Result<()> {
     assert_stdout_failed(&output);
     Ok(())
 }
+
+/// `device backup` does not go on without checking a relative output against
+/// Finder's backup directory when the current directory is gone
+///
+/// No device has the UDID, so that none is backed up even without the check.
+#[test]
+fn test_device_backup_fails_when_the_current_directory_is_gone() -> Result<()> {
+    let home = TempDir::new()?;
+    let gone = home.child("gone");
+    gone.create_dir_all()?;
+
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"cd "$1" && rmdir "$1" && exec "$2" device backup -o new --udid none"#,
+            "sh",
+        ])
+        .arg(gone.path())
+        .arg(env!("CARGO_BIN_EXE_idig"))
+        .env("HOME", home.path())
+        .output()?;
+
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("The current directory cannot be read"),
+        "{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    Ok(())
+}

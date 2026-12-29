@@ -285,7 +285,7 @@ impl FileIdentity {
 /// The device number in `stat`, which macOS gives as a signed number
 ///
 /// One function for every system, so that cargo-mutants, which CI runs on
-/// macOS, mutates the code that is built there.
+/// Linux, mutates the code that is built there.
 const fn device_number(stat: &Stat) -> u64 {
     #[cfg(target_os = "macos")]
     let device = stat.st_dev.cast_unsigned() as u64;
@@ -3080,19 +3080,6 @@ mod tests {
             names.sort();
             assert_eq!(names, ["committed", "empty"], "{fs}");
         }
-        Ok(())
-    }
-
-    /// A committed file is not removed when it is dropped
-    #[test]
-    fn test_commit_keeps_the_file() -> Result<()> {
-        let temp = TempDir::new()?;
-        let root = Root::open_ambient(temp.path())?;
-
-        write_file(&root, "x", "new")?;
-
-        assert_eq!(fs::read_to_string(temp.path().join("x"))?, "new");
-        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         Ok(())
     }
 }

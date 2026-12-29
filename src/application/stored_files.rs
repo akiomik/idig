@@ -61,7 +61,7 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 /// macOS enforces `O_NOFOLLOW_ANY` since macOS 11, and idig checks when it
 /// starts that it does (see `system::ensure_supported`). Linux, where only
 /// the tests run, does the same with `RESOLVE_NO_SYMLINKS`. One function for
-/// every system, so that cargo-mutants, which CI runs on macOS, mutates the
+/// every system, so that cargo-mutants, which CI runs on Linux, mutates the
 /// code that is built there.
 fn open_without_links(dir: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Errno> {
     #[cfg(target_os = "macos")]

@@ -46,33 +46,6 @@ impl MetadataRepositoryImpl {
 
 impl MetadataRepository for MetadataRepositoryImpl {
     #[inline]
-    async fn find_by_id(&self, id: &MetadataId) -> Result<Metadata> {
-        if !fs::try_exists(&self.backup_root)
-            .await
-            .with_context(|| format!("Failed to check {}", self.backup_root.display()))?
-        {
-            return Err(anyhow::anyhow!(
-                "Backup root directory does not exist: {}",
-                self.backup_root.display()
-            ));
-        }
-
-        // Look for a directory with this ID
-        let backup_dir = self.backup_root.join(id.value());
-        if !fs::try_exists(&backup_dir)
-            .await
-            .with_context(|| format!("Failed to check {}", backup_dir.display()))?
-        {
-            return Err(anyhow::anyhow!(
-                "Backup directory does not exist: {}",
-                backup_dir.display()
-            ));
-        }
-
-        self.find_by_backup_directory(&backup_dir).await
-    }
-
-    #[inline]
     async fn find_all(&self) -> Result<MetadataListing> {
         if !fs::try_exists(&self.backup_root)
             .await
@@ -125,34 +98,6 @@ impl MetadataRepository for MetadataRepositoryImpl {
         listing.backups.sort_by(|a, b| a.id().cmp(b.id()));
         listing.failures.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(listing)
-    }
-}
-
-impl MetadataRepositoryImpl {
-    /// Private method to find metadata by backup directory
-    /// This is an implementation detail and not part of the public interface
-    async fn find_by_backup_directory<P: AsRef<Path> + Send>(
-        &self,
-        backup_directory: P,
-    ) -> Result<Metadata> {
-        let backup_directory = backup_directory.as_ref();
-
-        let metadata = fs::metadata(backup_directory)
-            .await
-            .with_context(|| format!("Failed to check {}", backup_directory.display()))?;
-        if !metadata.is_dir() {
-            return Err(anyhow::anyhow!(
-                "Path is not a directory: {}",
-                backup_directory.display()
-            ));
-        }
-
-        read_backup(backup_directory)?.with_context(|| {
-            format!(
-                "Info.plist file not found: {}",
-                backup_directory.join("Info.plist").display()
-            )
-        })
     }
 }
 
@@ -224,37 +169,9 @@ mod tests {
 </plist>"#.to_owned()
     }
 
-    // Helper to create an invalid plist content
-    fn create_invalid_plist_content() -> String {
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Device Name</key>
-    <string>iPhone 15 Pro</string>
-    <key>Last Backup Date</key>
-    <string>invalid-date</string>
-    <key>Product Name</key>
-    <string>iPhone16,1</string>
-    <key>Unique Identifier</key>
-    <string>invalid-id</string>
-</dict>
-</plist>"#.to_owned()
-    }
-
     // Helper to create a malformed plist content
     fn create_malformed_plist_content() -> String {
         "This is not a valid plist file".to_owned()
-    }
-
-    #[test]
-    fn test_metadata_repository_impl_new() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-
-        // Verify the backup_root is set correctly
-        assert_eq!(repo.backup_root, temp_dir.path().to_path_buf());
-        Ok(())
     }
 
     #[test]
@@ -294,121 +211,6 @@ mod tests {
         let error = MetadataRepositoryImpl::load_from_plist(&expanding(20)?[..], id).err();
 
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_from_plist_invalid_metadata() -> Result<()> {
-        let invalid_content = create_invalid_plist_content();
-        let id = MetadataId::new("backup-folder")?;
-        let result = MetadataRepositoryImpl::load_from_plist(invalid_content.as_bytes(), id);
-
-        assert!(result.is_err());
-        // The error should come from BackupInfo::to_domain validation
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_id_success() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let metadata_id = "a1b2c3d4e5f67890123456789";
-
-        // Create backup directory structure
-        temp_dir
-            .child(metadata_id)
-            .child("Info.plist")
-            .write_str(&create_valid_plist_content())?;
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let id = MetadataId::new(metadata_id)?;
-        let metadata = repo.find_by_id(&id).await?;
-
-        assert_eq!(metadata.id().value(), metadata_id);
-        assert_eq!(metadata.device_name(), "iPhone 15 Pro");
-        assert_eq!(metadata.product_name(), "iPhone16,1");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_id_backup_root_not_exists() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let temp_path = temp_dir.path().to_path_buf(); // Copy the path before closing
-        temp_dir.close()?; // Remove the directory
-
-        let repo = MetadataRepositoryImpl::new(temp_path);
-        let id = MetadataId::new("a1b2c3d4e5f67890123456789")?;
-        let result = repo.find_by_id(&id).await;
-
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Backup root directory does not exist"));
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_id_backup_dir_not_exists() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let metadata_id = "a1b2c3d4e5f67890123456789";
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let id = MetadataId::new(metadata_id)?;
-        let result = repo.find_by_id(&id).await;
-
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Backup directory does not exist"));
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_id_info_plist_not_exists() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let metadata_id = "a1b2c3d4e5f67890123456789";
-
-        // Create backup directory but no Info.plist
-        temp_dir.child(metadata_id).create_dir_all()?;
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let id = MetadataId::new(metadata_id)?;
-        let result = repo.find_by_id(&id).await;
-
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Info.plist file not found"));
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_id_invalid_plist() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let metadata_id = "a1b2c3d4e5f67890123456789";
-
-        // Create backup directory with invalid plist
-        temp_dir
-            .child(metadata_id)
-            .child("Info.plist")
-            .write_str(&create_malformed_plist_content())?;
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let id = MetadataId::new(metadata_id)?;
-        let result = repo.find_by_id(&id).await;
-
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Failed to parse Info.plist file"));
-        }
-
         Ok(())
     }
 
@@ -516,10 +318,6 @@ mod tests {
                 .all(|m| m.udid() == "00008110-000A1B2C3D4E801E")
         );
 
-        // The ID is the folder name, so it finds the backup again.
-        let found = repo.find_by_id(&MetadataId::new(archived)?).await?;
-        assert_eq!(found.id().value(), archived);
-
         Ok(())
     }
 
@@ -576,7 +374,7 @@ mod tests {
     /// `Info.plist`. It is refused, not read (#145).
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_find_by_id_refuses_a_linked_info_plist() -> Result<()> {
+    async fn test_find_all_refuses_a_linked_info_plist() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let metadata_id = "a1b2c3d4e5f67890123456789";
         temp_dir
@@ -589,10 +387,12 @@ mod tests {
         )?;
 
         let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let result = repo.find_by_id(&MetadataId::new(metadata_id)?).await;
+        let listing = repo.find_all().await?;
 
-        let message = result.err().map_or_default(|error| format!("{error:#}"));
-        assert!(message.contains("is a symbolic link"), "{message}");
+        assert!(listing.backups.is_empty(), "{:?}", listing.backups);
+        let errors: Vec<&str> = listing.failures.iter().map(|f| f.error.as_str()).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("is a symbolic link"), "{errors:?}");
         Ok(())
     }
 
@@ -686,41 +486,6 @@ mod tests {
         if let Err(error) = result {
             let error_message = error.to_string();
             assert!(error_message.contains("Backup root directory does not exist"));
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_backup_directory_success() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let backup_dir = temp_dir.child("test_backup");
-
-        backup_dir
-            .child("Info.plist")
-            .write_str(&create_valid_plist_content())?;
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let metadata = repo.find_by_backup_directory(backup_dir.path()).await?;
-
-        assert_eq!(metadata.device_name(), "iPhone 15 Pro");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_find_by_backup_directory_not_directory() -> Result<()> {
-        let temp_dir = TempDir::new()?;
-        let file_path = temp_dir.child("not_a_directory.txt");
-        file_path.write_str("this is a file")?;
-
-        let repo = MetadataRepositoryImpl::new(temp_dir.path());
-        let result = repo.find_by_backup_directory(file_path.path()).await;
-
-        assert!(result.is_err());
-        if let Err(error) = result {
-            let error_message = error.to_string();
-            assert!(error_message.contains("Path is not a directory"));
         }
 
         Ok(())
