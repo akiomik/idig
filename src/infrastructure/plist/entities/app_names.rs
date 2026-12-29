@@ -385,15 +385,19 @@ mod tests {
         let load = || AppNames::load(&backup, BTreeSet::from(["a"])).err();
         let info = dir.child("Info.plist");
 
-        for damaged in [
-            b"no list".to_vec(),
-            binary(&Value::Array(Vec::new()))?,
-            binary(&dictionary([("Applications", "text".into())]))?,
+        for (damaged, reason) in [
+            (b"no list".to_vec(), ""),
+            (binary(&Value::Array(Vec::new()))?, "expected a dictionary"),
+            (
+                binary(&dictionary([("Applications", "text".into())]))?,
+                "expected a dictionary of apps",
+            ),
         ] {
             info.write_binary(&damaged)?;
             let error = load().map_or_default(|error| format!("{error:#}"));
             assert!(error.contains("Failed to read"), "{error}");
             assert!(error.contains("Info.plist"), "{error}");
+            assert!(error.contains(reason), "{error}");
         }
 
         info.write_binary(&expanding(40)?)?;
