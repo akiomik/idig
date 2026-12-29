@@ -1,7 +1,7 @@
 //! Display service for formatting and presenting search results
 
 use crate::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, Device, ExtractResult, File,
+    BackupDevice, BackupProgressUpdate, BackupSummary, Device, DomainSummary, ExtractResult, File,
     FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure, PullResult,
 };
 use std::backtrace::BacktraceStatus;
@@ -591,6 +591,15 @@ struct DeviceTableRow {
     product_version: Shown,
 }
 
+/// Represents a domain for table display
+#[derive(Tabled)]
+struct DomainTableRow {
+    #[tabled(rename = "Domain")]
+    domain: Shown,
+    #[tabled(rename = "Files")]
+    file_count: u64,
+}
+
 /// Represents a file for table display
 #[derive(Tabled)]
 struct FileTableRow {
@@ -665,6 +674,36 @@ impl DisplayService {
             let _ = writeln!(output, ": {}", escape_text(&failure.error));
         }
         Message::shown(output)
+    }
+
+    /// Writes the domains of a backup to `out`, which is stdout outside tests
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure to write, other than the reader of `out` having gone
+    /// (see `write_line`)
+    #[inline]
+    pub fn display_domain_list(
+        &self,
+        out: &mut Results<impl io::Write>,
+        domains: &[DomainSummary],
+    ) -> io::Result<()> {
+        write_line(&mut out.0, &self.format_domain_list(domains))
+    }
+
+    /// Formats the domains of a backup as a table
+    #[must_use]
+    #[inline]
+    pub fn format_domain_list(&self, domains: &[DomainSummary]) -> String {
+        if domains.is_empty() {
+            return "No domains found.".to_owned();
+        }
+        let rows = domains.iter().map(|summary| DomainTableRow {
+            domain: Shown::new(summary.domain.value()),
+            file_count: summary.file_count,
+        });
+        let table = Table::new(rows).with(Style::rounded()).to_string();
+        format!("Found {} domain(s):\n{table}", domains.len())
     }
 
     /// Writes search results to `out`, which is stdout outside tests
@@ -1043,6 +1082,29 @@ mod tests {
         assert!(output.contains("com.apple.photos"));
         assert!(output.contains("Documents/test1.txt"));
         assert!(output.contains("Library/photo.jpg"));
+        Ok(())
+    }
+
+    /// Names are escaped, as in the other tables
+    #[test]
+    fn test_format_domain_list() -> Result<()> {
+        let service = DisplayService::new();
+        let domains = [
+            DomainSummary::new(Domain::new("AppDomain-com.example".to_owned())?, 412),
+            DomainSummary::new(Domain::new("Home\nDomain".to_owned())?, 3),
+        ];
+
+        assert_eq!(service.format_domain_list(&[]), "No domains found.");
+        assert_eq!(
+            service.format_domain_list(&domains),
+            "Found 2 domain(s):
+╭───────────────────────┬───────╮
+│ Domain                │ Files │
+├───────────────────────┼───────┤
+│ AppDomain-com.example │ 412   │
+│ Home\\nDomain          │ 3     │
+╰───────────────────────┴───────╯"
+        );
         Ok(())
     }
 
@@ -1905,6 +1967,10 @@ mod tests {
         assert_eq!(
             written(|out| service.display_search_results(out, files))?,
             found
+        );
+        assert_eq!(
+            written(|out| service.display_domain_list(out, &[]))?,
+            "No domains found.\n"
         );
         assert_eq!(
             written(|out| service.display_extract_results(out, &extracted))?,

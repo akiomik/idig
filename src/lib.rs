@@ -21,13 +21,15 @@ mod test_file_size;
 
 // Re-exports for convenience
 pub use application::{
-    BackupDir, DeviceListService, DisplayService, ExtractError, ExtractResult, ExtractService,
-    ListService, Output, PullError, PullResult, PullService, SearchParams, SearchService,
+    BackupDir, DeviceListService, DisplayService, DomainListService, ExtractError, ExtractResult,
+    ExtractService, ListService, Output, PullError, PullResult, PullService, SearchParams,
+    SearchService,
 };
 pub use cli::{Cli, Commands, DeviceCommands};
 pub use domain::entities::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, File, FileListing,
-    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure,
+    BackupDevice, BackupProgressUpdate, BackupSummary, ConnectionType, Device, DomainListing,
+    DomainSummary, File, FileListing, FileLoadFailure, Metadata, MetadataListing,
+    MetadataLoadFailure,
 };
 pub use domain::queries::{BasicQuery, CompositeQuery, FileQuery};
 pub use domain::repositories::{
