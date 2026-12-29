@@ -11,13 +11,18 @@ use std::fmt;
 ///
 /// A table pads every row to its widest cell, so a long name would make the
 /// output grow with its length times the number of rows.
-const LONGEST_NAME: usize = 255;
+pub(crate) const LONGEST_NAME: usize = 255;
+
+/// The key in the `Info.plist` of a backup that idig made, which Finder does
+/// not write, of a dictionary from bundle ID to the app's name on the device
+pub(crate) const IDIG_NAMES: &str = "idig Application Names";
 
 /// The names of apps in a backup's `Info.plist`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AppNames {
-    /// The names in the App Store, by bundle ID
+    /// The names in the App Store, or on the device for an app that has none
+    /// there in a backup that idig made, by bundle ID
     ///
     /// An app that the list gives no name is left out, as those that came
     /// with the device or from elsewhere can be.
@@ -62,12 +67,22 @@ impl AppNames {
     /// Reads the names of the apps `wanted` from the `Info.plist` in `bytes`
     fn read(bytes: &[u8], wanted: BTreeSet<&str>) -> Result<Self> {
         let mut found = Self::default();
+        let mut on_device = BTreeMap::new();
         let reader = Reader {
+            on_device_wanted: wanted.clone(),
+            on_device: &mut on_device,
             wanted,
             bytes_left: bytes.len(),
             found: &mut found,
         };
         bounded::from_bytes_with(InfoSeed(reader), bytes)?;
+        for (bundle_id, name) in on_device {
+            if name.len() <= LONGEST_NAME {
+                found.names.entry(bundle_id).or_insert(name);
+            } else {
+                found.unreadable = found.unreadable.saturating_add(1);
+            }
+        }
         Ok(found)
     }
 }
@@ -86,6 +101,10 @@ struct Reader<'names> {
     /// How many more bytes of metadata may be read
     bytes_left: usize,
     found: &'names mut AppNames,
+    /// The bundle IDs whose names on the device have not been come across
+    on_device_wanted: BTreeSet<&'names str>,
+    /// The names on the device, by bundle ID
+    on_device: &'names mut BTreeMap<String, String>,
 }
 
 impl Reader<'_> {
@@ -106,7 +125,7 @@ impl Reader<'_> {
     }
 }
 
-/// Reads `Info.plist`, of which only `Applications` matters
+/// Reads `Info.plist`, of which only `Applications` and [`IDIG_NAMES`] matter
 struct InfoSeed<'names>(Reader<'names>);
 
 impl<'de> DeserializeSeed<'de> for InfoSeed<'_> {
@@ -128,6 +147,8 @@ impl<'de> Visitor<'de> for InfoSeed<'_> {
         while let Some(key) = map.next_key::<String>()? {
             if key == "Applications" {
                 map.next_value_seed(AppsSeed(&mut self.0))?;
+            } else if key == IDIG_NAMES {
+                map.next_value_seed(OnDeviceSeed(&mut self.0))?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -164,6 +185,39 @@ impl<'de> Visitor<'de> for AppsSeed<'_, '_> {
                         .take(bundle_id, metadata.as_ref())
                         .ok_or_else(|| A::Error::custom(TOO_MUCH))?;
                 }
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads [`IDIG_NAMES`], a dictionary from bundle ID to name
+struct OnDeviceSeed<'reader, 'names>(&'reader mut Reader<'names>);
+
+impl<'de> DeserializeSeed<'de> for OnDeviceSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OnDeviceSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a dictionary of names")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(bundle_id) = map.next_key::<String>()? {
+            if self.0.on_device_wanted.remove(bundle_id.as_str()) {
+                // One that is too long is not kept, but known to be there.
+                let mut name: String = map.next_value()?;
+                name.truncate(name.floor_char_boundary(LONGEST_NAME.saturating_add(4)));
+                self.0.on_device.insert(bundle_id, name);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -334,6 +388,40 @@ mod tests {
         Ok(())
     }
 
+    /// A name that idig wrote is used for an app that has none in the App
+    /// Store, whichever comes first in the list
+    #[test]
+    fn test_reads_the_names_that_idig_wrote() -> Result<()> {
+        let long = "é".repeat(200);
+        let on_device = || {
+            dictionary([
+                ("both", "On the device".into()),
+                ("only-device", "Notes".into()),
+                ("other", "Not asked for".into()),
+                ("too-long", long.as_str().into()),
+            ])
+        };
+        let store = dictionary([("both", app("In the store")?)]);
+        for info in [
+            dictionary([("Applications", store.clone()), (IDIG_NAMES, on_device())]),
+            dictionary([(IDIG_NAMES, on_device()), ("Applications", store)]),
+        ] {
+            let found = AppNames::read(
+                &binary(&info)?,
+                BTreeSet::from(["both", "only-device", "too-long"]),
+            )?;
+
+            assert_eq!(
+                found,
+                AppNames {
+                    names: pairs([("both", "In the store"), ("only-device", "Notes")]),
+                    unreadable: 1,
+                }
+            );
+        }
+        Ok(())
+    }
+
     /// An app that a crafted list has more than once is read once
     #[test]
     fn test_reads_each_app_once() -> Result<()> {
@@ -391,6 +479,10 @@ mod tests {
             (
                 binary(&dictionary([("Applications", "text".into())]))?,
                 "expected a dictionary of apps",
+            ),
+            (
+                binary(&dictionary([(IDIG_NAMES, "text".into())]))?,
+                "expected a dictionary of names",
             ),
         ] {
             info.write_binary(&damaged)?;

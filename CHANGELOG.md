@@ -24,6 +24,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `idig device backup` writes the names of the device's apps into the backup's
+  `Info.plist`, for `idig domains` to show.
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
   settings that SQLite advises for a database from someone else
   ([#198](https://github.com/akiomik/idig/issues/198),
