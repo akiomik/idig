@@ -51,10 +51,15 @@ jobs:
   # counts the lines next to deleted ones as changed, so a deletion can
   # report untested code just above or below it. Settings are in
   # .cargo/mutants.toml.
+  #
+  # It runs on Linux, as macOS runners are few and often never start, and as
+  # the tests that attach disk images, which only run on macOS, take most of
+  # the time of a test run there. So code that only macOS builds, or that
+  # only those tests cover, is not mutated: .cargo/mutants.toml leaves it out.
   mutants:
     name: Mutation Testing
     if: github.event_name == 'pull_request'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -110,11 +115,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-  # On macOS, which idig is built for, so that code only compiled there is
-  # checked too, including the methods that clippy.toml disallows.
+  # Checks for macOS, which idig is built for, so that code only compiled
+  # there is checked too, including the methods that clippy.toml disallows.
+  # It runs on Linux, as macOS runners are few and often never start.
+  #
+  # ring and SQLite build C code, which needs a compiler and headers for
+  # macOS. Clippy neither links nor runs what they build, so `true` stands in
+  # for the C compiler and the archiver. The tests on macOS build the C code
+  # for real.
   clippy:
     name: Clippy
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      CC_aarch64_apple_darwin: 'true'
+      AR_aarch64_apple_darwin: 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -124,8 +138,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
         with:
           components: clippy
+          target: aarch64-apple-darwin
       - name: Clippy check
-        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+        run: cargo clippy --target aarch64-apple-darwin --all-targets --all-features --workspace -- -D warnings
 
   docs:
     name: Docs
