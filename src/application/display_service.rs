@@ -1,8 +1,8 @@
 //! Display service for formatting and presenting search results
 
 use crate::{
-    BackupDevice, BackupProgressUpdate, BackupSummary, Device, DomainSummary, ExtractResult, File,
-    FileLoadFailure, Metadata, MetadataListing, MetadataLoadFailure, PullResult,
+    BackupDevice, BackupSummary, Device, DomainSummary, ExtractResult, File, FileLoadFailure,
+    Metadata, MetadataListing, MetadataLoadFailure, PullResult,
 };
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
@@ -69,12 +69,11 @@ pub struct Results<W>(W);
 pub struct Message(Cow<'static, str>);
 
 impl Message {
-    /// A line break, which ends the line that the progress of a backup is
-    /// redrawn on, or the line that a signal stops idig in
+    /// A line break, which ends the line that a signal stops idig in
     pub const LINE_BREAK: Self = Self::fixed("\n");
 
     /// What idig says before it unlocks an encrypted backup, which takes a
-    /// few seconds
+    /// few seconds, where `UnlockSpinner` does not show it
     pub const UNLOCKING: Self =
         Self::fixed("Unlocking the encrypted backup. This takes a few seconds.\n");
 
@@ -945,21 +944,6 @@ impl DisplayService {
         Message::shown(output)
     }
 
-    /// Format a backup progress line, to be redrawn in place on stderr
-    ///
-    /// It starts with a carriage return, and is padded to 60 characters, so
-    /// that it covers the line before it.
-    #[must_use]
-    #[inline]
-    pub fn format_backup_progress(&self, update: &BackupProgressUpdate) -> Message {
-        let transferred = format_bytes(update.bytes_transferred);
-        let line = update.percent.map_or_else(
-            || format!("Backing up: {transferred} transferred"),
-            |percent| format!("Backing up: {percent:5.1}% ({transferred} transferred)"),
-        );
-        Message::shown(format!("\r{line:<60}"))
-    }
-
     /// Writes the result of a successful backup to `out`, which is stdout
     /// outside tests
     ///
@@ -1015,7 +999,7 @@ impl DisplayService {
     clippy::cast_precision_loss,
     reason = "Approximate sizes are fine for display"
 )]
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -1260,30 +1244,6 @@ mod tests {
         assert!(output.contains("╯\nError details:\n╭"), "{output}");
         assert!(output.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
         assert!(output.contains("Permission denied"));
-    }
-
-    #[test]
-    fn test_format_backup_progress() {
-        let service = DisplayService::new();
-
-        let known = service
-            .format_backup_progress(&BackupProgressUpdate {
-                percent: Some(42.25),
-                bytes_transferred: 1536,
-            })
-            .to_string();
-        let unknown = service
-            .format_backup_progress(&BackupProgressUpdate {
-                percent: None,
-                bytes_transferred: 10,
-            })
-            .to_string();
-
-        assert_eq!(
-            known,
-            format!("\r{:<60}", "Backing up:  42.2% (1.5 KiB transferred)")
-        );
-        assert_eq!(unknown, format!("\r{:<60}", "Backing up: 10 B transferred"));
     }
 
     #[test]

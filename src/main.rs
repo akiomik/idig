@@ -20,10 +20,10 @@ use idig::infrastructure::encryption::{DecryptedManifest, EncryptedBackup};
 use idig::infrastructure::plist::entities::{AppNames, BackupManifest};
 use idig::infrastructure::private_files::remove_private_files;
 use idig::{
-    AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
-    DeviceListService, DeviceRepositoryImpl, DisplayService, DomainListService, ExtractBar,
-    ExtractService, FileRepositoryImpl, ListService, MetadataRepositoryImpl, Output, PullService,
-    SearchParams, SearchService,
+    AfcFileSystem, BackupBar, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup,
+    DeviceCommands, DeviceListService, DeviceRepositoryImpl, DisplayService, DomainListService,
+    ExtractBar, ExtractService, FileRepositoryImpl, ListService, MetadataRepositoryImpl, Output,
+    PullService, SearchParams, SearchService, UnlockSpinner,
 };
 use libc::c_int;
 use secrecy::SecretString;
@@ -275,12 +275,12 @@ async fn run_device_command(
 
             print_line(&display_service.format_backup_start(&device, &output));
 
+            let bar = BackupBar::start();
             let summary = device_backup
-                .run(&provider, device, &output, |update| {
-                    print_message(&display_service.format_backup_progress(&update));
-                })
+                .run(&provider, device, &output, |update| bar.update(&update))
                 .await;
-            print_message(&Message::LINE_BREAK);
+            // Erased before the results, or an error, are written
+            drop(bar);
             // A failed backup is reported as such, even where stdout could
             // not be reached either.
             let summary = summary?;
@@ -351,8 +351,12 @@ async fn open_backup(backup_dir: &Path) -> Result<OpenedBackup> {
         // Installed after the prompt, which turns off echo on the terminal and
         // would leave it off if idig exited from the handler.
         remove_private_files_on_signal()?;
-        print_message(&Message::UNLOCKING);
+        let spinner = UnlockSpinner::start();
+        if spinner.is_hidden() {
+            print_message(&Message::UNLOCKING);
+        }
         let encrypted = EncryptedBackup::unlock(backup, &password)?;
+        drop(spinner);
         if encrypted.has_unread_log() {
             print_message(&Message::LOG_NOT_READ);
         }

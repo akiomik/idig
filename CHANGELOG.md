@@ -24,6 +24,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `device backup` shows its progress as a bar with the time so far and the
+  time left, once the device says how far the backup has come. It is shown
+  only if stderr is a terminal, so a log no longer gets a line redrawn over and
+  over, and is erased at the end.
+- While idig unlocks an encrypted backup, it shows the time so far on the
+  terminal.
 - `idig device backup` writes the names of the device's apps into the backup's
   `Info.plist`, for `idig domains` to show.
 - idig reads `Manifest.db` with rusqlite instead of sea-orm and sqlx, with the
