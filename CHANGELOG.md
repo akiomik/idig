@@ -9,8 +9,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `idig domains` lists the domains in a backup, with how many files each has,
-  to find the one to `search` or `extract`
+- `idig domains` lists the domains in a backup, with how many files each has and
+  the app's name where the backup gives it, to find the one to `search` or
+  `extract`
   ([#272](https://github.com/akiomik/idig/pull/272)).
 - The release binaries come with a build provenance attestation, a signed
   record of the workflow and commit that built them.

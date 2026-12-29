@@ -80,6 +80,13 @@ impl EncryptedBackup {
         })
     }
 
+    /// The backup's directory, of which the property lists are not encrypted
+    #[must_use]
+    #[inline]
+    pub const fn dir(&self) -> &BackupDir {
+        &self.backup
+    }
+
     /// Returns whether a rollback journal or a write-ahead log is beside
     /// Manifest.db, which [`Self::decrypt_manifest`] does not read
     ///
