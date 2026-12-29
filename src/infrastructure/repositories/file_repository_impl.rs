@@ -2,14 +2,13 @@ use anyhow::Result;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params_from_iter};
 use std::collections::BTreeMap;
-use std::slice;
 
 use crate::domain::entities::{DomainListing, DomainSummary, File, FileListing, FileLoadFailure};
-use crate::domain::queries::{BasicQuery, CompositeQuery, FileQuery};
+use crate::domain::queries::{BasicQuery, FileQuery};
 use crate::domain::repositories::FileRepository;
 use crate::domain::value_objects::Domain;
 use crate::infrastructure::database::DatabaseConnection;
-use crate::infrastructure::database::entities::files::{COLUMNS, Model};
+use crate::infrastructure::database::entities::files::{COLUMNS, read_file};
 use crate::infrastructure::plist::file_archive::FileArchive;
 
 /// Implementation of `FileRepository` that reads a backup's `Manifest.db`
@@ -59,9 +58,8 @@ impl FileRepository for FileRepositoryImpl {
 /// ASCII letters, and `%` and `_` in the text match any characters.
 fn condition(query: &FileQuery) -> (String, Vec<String>) {
     let (queries, separator): (&[BasicQuery], &str) = match query {
-        FileQuery::Basic(basic_query) => (slice::from_ref(basic_query), " AND "),
-        FileQuery::Composite(CompositeQuery::AnyOf(basic_queries)) => (basic_queries, " OR "),
-        FileQuery::Composite(CompositeQuery::AllOf(basic_queries)) => (basic_queries, " AND "),
+        FileQuery::AnyOf(queries) => (queries, " OR "),
+        FileQuery::AllOf(queries) => (queries, " AND "),
     };
     let (conditions, values): (Vec<&str>, Vec<String>) = queries
         .iter()
@@ -123,7 +121,7 @@ fn read_files(
 /// is limited in the same way (#169).
 fn read_domains(connection: &Connection, stored_bytes: u64) -> Result<DomainListing> {
     let mut counts: BTreeMap<Domain, u64> = BTreeMap::new();
-    let every_file = FileQuery::all_of(Vec::new());
+    let every_file = FileQuery::AllOf(Vec::new());
     let failures = each_file(connection, &every_file, stored_bytes, |file| {
         let count = counts.entry(file.domain().clone()).or_default();
         *count = count.saturating_add(1);
@@ -169,26 +167,8 @@ fn each_file(
         left = left
             .checked_sub(size_in_file(row)?)
             .ok_or_else(|| anyhow::anyhow!(TOO_MUCH))?;
-        match Model::read(row) {
-            Ok(model) => {
-                let (file_id, domain, relative_path) = (
-                    model.file_id.clone(),
-                    model.domain.clone(),
-                    model.relative_path.clone(),
-                );
-                match model.into_domain() {
-                    Ok(file) => found(file),
-                    Err(error) => failures.push((
-                        Some(domain),
-                        FileLoadFailure::new(
-                            Some(file_id),
-                            Some(relative_path),
-                            format!("{error:#}"),
-                        ),
-                    )),
-                }
-            }
-            // For example a NULL or a number where text should be
+        match read_file(row) {
+            Ok(file) => found(file),
             Err(error) => failures.push((
                 text(row, 1),
                 FileLoadFailure::new(text(row, 0), text(row, 2), error.into_message()),
@@ -247,6 +227,22 @@ mod tests {
         ))?))
     }
 
+    fn domain_exact(domain: &str) -> FileQuery {
+        FileQuery::AllOf(vec![BasicQuery::DomainExact(domain.to_owned())])
+    }
+
+    fn domain_contains(domain: &str) -> FileQuery {
+        FileQuery::AllOf(vec![BasicQuery::DomainContains(domain.to_owned())])
+    }
+
+    fn path_exact(path: &str) -> FileQuery {
+        FileQuery::AllOf(vec![BasicQuery::PathExact(path.to_owned())])
+    }
+
+    fn path_contains(path: &str) -> FileQuery {
+        FileQuery::AllOf(vec![BasicQuery::PathContains(path.to_owned())])
+    }
+
     /// Three files in three domains, two of them in `Documents`
     fn test_data() -> Result<FileRepositoryImpl> {
         listing(
@@ -293,10 +289,10 @@ mod tests {
              ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'HomeDomain', '/notes.txt', 1, x''),
              ('not a file ID', 'HomeDomain', 'Documents/bad-id.txt', 1, x''),
              ('77de68daecd823babbb58edb1c8e14d7106e83bb', 'HomeDomain', NULL, 1, x''),
-             ('1b6453892473a467d07372d45eb05abc2031647a', 'HomeDomain', 'Documents/later.txt', 1, x'')",
+             ('1b6453892473a467d07372d45eb05abc2031647a', 'HomeDomain', 'Documents/later.txt', 1025, x'')",
         )?;
 
-        let listing = repo.search(FileQuery::domain_exact("HomeDomain")).await?;
+        let listing = repo.search(domain_exact("HomeDomain")).await?;
 
         let paths: Vec<&str> = listing
             .files
@@ -304,6 +300,13 @@ mod tests {
             .map(|file| file.relative_path().value())
             .collect();
         assert_eq!(paths, ["Documents/keep.txt", "Documents/later.txt"]);
+        // Unknown flags are kept, for a message about them
+        let flags: Vec<i32> = listing
+            .files
+            .iter()
+            .map(|file| file.flags().bits())
+            .collect();
+        assert_eq!(flags, [1, 1025]);
         // Sorted by path, where NULL comes first
         let failures: Vec<(Option<&str>, Option<&str>)> = listing
             .failures
@@ -366,10 +369,10 @@ mod tests {
             [("AppDomain-b", 1), ("HomeDomain", 3), ("appdomain-a", 1)]
         );
         for (domain, count) in domains {
-            let files = repo.search(FileQuery::domain_exact(domain)).await?.files;
+            let files = repo.search(domain_exact(domain)).await?.files;
             assert_eq!(u64::try_from(files.len())?, count, "{domain}");
         }
-        let every_row = repo.search(FileQuery::all_of(vec![])).await?;
+        let every_row = repo.search(FileQuery::AllOf(vec![])).await?;
         assert_eq!(listing.failures, every_row.failures);
         assert_eq!(listing.failures.len(), 3, "{:?}", listing.failures);
         Ok(())
@@ -406,7 +409,7 @@ mod tests {
             "('356a192b7913b04c54574d18c28d46e6395428ab', 'HomeDomain', 'notes.txt', 1, 'text')",
         )?;
 
-        let listing = repo.search(FileQuery::domain_exact("HomeDomain")).await?;
+        let listing = repo.search(domain_exact("HomeDomain")).await?;
 
         let metadata: Vec<&[u8]> = listing.files.iter().map(File::metadata).collect();
         assert_eq!(metadata, [b"text".as_slice()]);
@@ -439,7 +442,7 @@ mod tests {
         let mut errors = Vec::new();
         for db in [without_table, failing] {
             let repo = FileRepositoryImpl::new(db);
-            let result = repo.search(FileQuery::domain_exact("HomeDomain")).await;
+            let result = repo.search(domain_exact("HomeDomain")).await;
             errors.push(result.err().map(|error| format!("{error:#}")));
         }
 
@@ -457,7 +460,7 @@ mod tests {
     async fn test_search_domain_exact() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::domain_exact("com.apple.news")).await?;
+        let found = found(&repo, domain_exact("com.apple.news")).await?;
 
         assert_eq!(found, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
@@ -467,7 +470,7 @@ mod tests {
     async fn test_search_domain_contains() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::domain_contains("apple")).await?;
+        let found = found(&repo, domain_contains("apple")).await?;
 
         assert_eq!(
             found,
@@ -485,9 +488,9 @@ mod tests {
     async fn test_search_contains_matches_as_like_does() -> Result<()> {
         let repo = test_data()?;
 
-        let upper = found(&repo, FileQuery::domain_contains("APPLE.N")).await?;
-        let underscore = found(&repo, FileQuery::path_contains("_ictures")).await?;
-        let percent = found(&repo, FileQuery::path_contains("news%txt")).await?;
+        let upper = found(&repo, domain_contains("APPLE.N")).await?;
+        let underscore = found(&repo, path_contains("_ictures")).await?;
+        let percent = found(&repo, path_contains("news%txt")).await?;
 
         assert_eq!(upper, pairs(&[("com.apple.news", "Documents/news.txt")]));
         assert_eq!(
@@ -502,7 +505,7 @@ mod tests {
     async fn test_search_path_exact() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::path_exact("Documents/news.txt")).await?;
+        let found = found(&repo, path_exact("Documents/news.txt")).await?;
 
         assert_eq!(found, pairs(&[("com.apple.news", "Documents/news.txt")]));
         Ok(())
@@ -512,7 +515,7 @@ mod tests {
     async fn test_search_path_contains() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::path_contains("Documents")).await?;
+        let found = found(&repo, path_contains("Documents")).await?;
 
         assert_eq!(
             found,
@@ -530,7 +533,7 @@ mod tests {
 
         let found = found(
             &repo,
-            FileQuery::any_of(vec![
+            FileQuery::AnyOf(vec![
                 BasicQuery::DomainExact("com.apple.news".to_owned()),
                 BasicQuery::PathContains("Pictures".to_owned()),
             ]),
@@ -553,7 +556,7 @@ mod tests {
 
         let found = found(
             &repo,
-            FileQuery::all_of(vec![
+            FileQuery::AllOf(vec![
                 BasicQuery::DomainContains("apple".to_owned()),
                 BasicQuery::PathContains("Documents".to_owned()),
             ]),
@@ -568,7 +571,7 @@ mod tests {
     async fn test_search_no_results() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::domain_exact("com.nonexistent.app")).await?;
+        let found = found(&repo, domain_exact("com.nonexistent.app")).await?;
 
         assert_eq!(found, pairs(&[]));
         Ok(())
@@ -579,7 +582,7 @@ mod tests {
     async fn test_search_empty_any_of() -> Result<()> {
         let repo = test_data()?;
 
-        let found = found(&repo, FileQuery::any_of(vec![])).await?;
+        let found = found(&repo, FileQuery::AnyOf(vec![])).await?;
 
         assert_eq!(
             found,
@@ -602,9 +605,9 @@ mod tests {
              ('da4b9237bacccdf19c0760cab7aec4a8359010b0', 'AppDomain-com.apple.photos', '', 2, x'')",
         )?;
 
-        let contains = found(&repo, FileQuery::domain_contains("apple")).await?;
-        let exact = found(&repo, FileQuery::domain_exact("AppDomain-com.apple.photos")).await?;
-        let empty = found(&repo, FileQuery::path_exact("")).await?;
+        let contains = found(&repo, domain_contains("apple")).await?;
+        let exact = found(&repo, domain_exact("AppDomain-com.apple.photos")).await?;
+        let empty = found(&repo, path_exact("")).await?;
 
         assert_eq!(
             contains,
@@ -637,7 +640,7 @@ mod tests {
              'Documents/z.txt', 7, x'')",
         )?;
 
-        let found = found(&repo, FileQuery::domain_contains("com")).await?;
+        let found = found(&repo, domain_contains("com")).await?;
 
         assert_eq!(
             found,
@@ -688,7 +691,7 @@ mod tests {
         // gives up on it: the search itself gives up after `limit`.
         let search = timeout(
             Duration::from_secs(10),
-            repo.search(FileQuery::domain_contains("Home")),
+            repo.search(domain_contains("Home")),
         );
         Ok(search.await?.map_err(|error| {
             // The file's name is that of the temporary folder.

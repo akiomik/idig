@@ -41,15 +41,12 @@ mod tests {
     use super::*;
     use crate::domain::entities::Metadata;
     use crate::domain::value_objects::MetadataId;
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
     use chrono::{DateTime, Utc};
-    use std::collections::HashMap;
 
     /// Mock implementation of `MetadataRepository` for unit testing
     #[derive(Debug, Clone)]
     struct MockMetadataRepository {
-        /// Map from metadata ID to metadata
-        metadata_by_id: HashMap<String, Metadata>,
         /// List of all metadata for `find_all`
         all_metadata: Vec<Metadata>,
         /// Whether to simulate errors
@@ -62,17 +59,10 @@ mod tests {
         /// Creates a new mock repository
         fn new() -> Self {
             Self {
-                metadata_by_id: HashMap::new(),
                 all_metadata: Vec::new(),
                 should_error: false,
                 error_message: String::new(),
             }
-        }
-
-        /// Adds metadata that can be found by ID
-        fn with_metadata_by_id(mut self, id: &str, metadata: Metadata) -> Self {
-            self.metadata_by_id.insert(id.to_owned(), metadata);
-            self
         }
 
         /// Sets the list of all metadata
@@ -94,17 +84,6 @@ mod tests {
         reason = "a test double answers at once, as the trait allows"
     )]
     impl MetadataRepository for MockMetadataRepository {
-        async fn find_by_id(&self, id: &MetadataId) -> Result<Metadata> {
-            if self.should_error {
-                return Err(anyhow::anyhow!("{}", self.error_message));
-            }
-
-            self.metadata_by_id
-                .get(id.value())
-                .cloned()
-                .with_context(|| "Backup does not exist")
-        }
-
         async fn find_all(&self) -> Result<MetadataListing> {
             if self.should_error {
                 return Err(anyhow::anyhow!("{}", self.error_message));
@@ -194,33 +173,6 @@ mod tests {
         if let Err(error) = result {
             assert!(error.to_string().contains("Database connection failed"));
         }
-
-        Ok(())
-    }
-
-    // Unit tests for the repository interaction (pure unit tests)
-    #[tokio::test]
-    async fn test_mock_repository_find_by_id() -> Result<()> {
-        let metadata = create_test_metadata("a1b2c3d4e5f67890123456789", "Test Device", "iPhone")?;
-        let metadata_id = MetadataId::new("a1b2c3d4e5f67890123456789")?;
-
-        let mock_repo = MockMetadataRepository::new()
-            .with_metadata_by_id("a1b2c3d4e5f67890123456789", metadata.clone());
-
-        let result = mock_repo.find_by_id(&metadata_id).await?;
-        assert_eq!(result.device_name(), "Test Device");
-        assert_eq!(result.product_name(), "iPhone");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_mock_repository_not_found() -> Result<()> {
-        let mock_repo = MockMetadataRepository::new();
-        let metadata_id = MetadataId::new("a1b2c3d4e5f67890123456789")?;
-
-        let result_by_id = mock_repo.find_by_id(&metadata_id).await;
-        assert!(result_by_id.is_err());
 
         Ok(())
     }

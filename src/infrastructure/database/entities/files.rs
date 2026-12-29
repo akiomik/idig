@@ -1,20 +1,10 @@
 use crate::domain::entities::File;
 use crate::domain::value_objects::{Domain, FileFlags, FileId, RelativePath};
-use anyhow::Result;
 use rusqlite::Row;
 use rusqlite::types::ValueRef;
 
-/// The columns of `Files` that [`Model::read`] reads, in its order
+/// The columns of `Files` that [`read_file`] reads, in its order
 pub const COLUMNS: &str = r#""fileID", "domain", "relativePath", "flags", "file""#;
-
-/// A row of `Files` in `Manifest.db`
-pub struct Model {
-    pub file_id: String,
-    pub domain: String,
-    pub relative_path: String,
-    pub flags: i32,
-    pub file: Vec<u8>,
-}
 
 /// Why a row of `Files` holds no file, as in a damaged or crafted backup
 ///
@@ -30,54 +20,37 @@ impl InvalidRow {
     }
 }
 
-impl Model {
-    /// Reads `row`, whose columns are [`COLUMNS`]
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a column holds a value of another type than
-    /// Finder writes there, such as NULL, or a number where text should be.
-    /// `file` may hold text, as it could when sqlx read it.
-    pub fn read(row: &Row<'_>) -> Result<Self, InvalidRow> {
-        let invalid = |error: rusqlite::Error| InvalidRow(error.to_string());
-        let file = match row.get_ref(4).map_err(invalid)? {
-            ValueRef::Blob(bytes) | ValueRef::Text(bytes) => bytes.to_vec(),
-            other => {
-                return Err(invalid(rusqlite::Error::InvalidColumnType(
-                    4,
-                    "file".to_owned(),
-                    other.data_type(),
-                )));
-            }
-        };
-        Ok(Self {
-            file_id: row.get(0).map_err(invalid)?,
-            domain: row.get(1).map_err(invalid)?,
-            relative_path: row.get(2).map_err(invalid)?,
-            flags: row.get(3).map_err(invalid)?,
-            file,
-        })
-    }
+/// Reads the file in `row`, a row of `Files` whose columns are [`COLUMNS`]
+///
+/// # Errors
+///
+/// Returns an error if a column holds a value of another type than Finder
+/// writes there, such as NULL, or a number where text should be, or a value
+/// that is no valid file ID, domain or path. `file` may hold text, as it
+/// could when sqlx read it.
+pub fn read_file(row: &Row<'_>) -> Result<File, InvalidRow> {
+    let unreadable = |error: rusqlite::Error| InvalidRow(error.to_string());
+    let metadata = match row.get_ref(4).map_err(unreadable)? {
+        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => bytes.to_vec(),
+        other => {
+            return Err(unreadable(rusqlite::Error::InvalidColumnType(
+                4,
+                "file".to_owned(),
+                other.data_type(),
+            )));
+        }
+    };
+    let file_id: String = row.get(0).map_err(unreadable)?;
+    let domain = row.get(1).map_err(unreadable)?;
+    let relative_path = row.get(2).map_err(unreadable)?;
+    let flags = row.get(3).map_err(unreadable)?;
 
-    /// Converts the database model to domain `File`
-    ///
-    /// # Errors
-    /// Returns an error if any of the value objects cannot be constructed from the raw data
-    pub fn into_domain(self) -> Result<File> {
-        let file_id =
-            FileId::new(&self.file_id).map_err(|e| anyhow::anyhow!("Invalid FileId: {e}"))?;
-        let domain =
-            Domain::new(self.domain).map_err(|e| anyhow::anyhow!("Invalid Domain: {e}"))?;
-        let relative_path = RelativePath::new(self.relative_path)
-            .map_err(|e| anyhow::anyhow!("Invalid RelativePath: {e}"))?;
-        let flags = FileFlags::from_bits_truncate(self.flags);
-
-        Ok(File::reconstruct(
-            file_id,
-            domain,
-            relative_path,
-            flags,
-            self.file,
-        ))
-    }
+    let invalid = |what: &str, error: anyhow::Error| InvalidRow(format!("Invalid {what}: {error}"));
+    Ok(File::new(
+        FileId::new(&file_id).map_err(|error| invalid("FileId", error))?,
+        Domain::new(domain).map_err(|error| invalid("Domain", error))?,
+        RelativePath::new(relative_path).map_err(|error| invalid("RelativePath", error))?,
+        FileFlags::from_bits_retain(flags),
+        metadata,
+    ))
 }

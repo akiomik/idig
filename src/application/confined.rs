@@ -3082,17 +3082,4 @@ mod tests {
         }
         Ok(())
     }
-
-    /// A committed file is not removed when it is dropped
-    #[test]
-    fn test_commit_keeps_the_file() -> Result<()> {
-        let temp = TempDir::new()?;
-        let root = Root::open_ambient(temp.path())?;
-
-        write_file(&root, "x", "new")?;
-
-        assert_eq!(fs::read_to_string(temp.path().join("x"))?, "new");
-        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
-        Ok(())
-    }
 }

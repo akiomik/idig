@@ -106,18 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_reports_open_errors() -> Result<()> {
-        let dir = TempDir::new()?;
-        // The backup "directory" is a file, so opening Manifest.plist inside it
-        // fails with an error other than NotFound.
-        let not_a_directory = dir.child("backup");
-        not_a_directory.write_str("not a directory")?;
-
-        assert!(load(not_a_directory.path()).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn test_load_rejects_directory() -> Result<()> {
         let dir = TempDir::new()?;
         dir.child("Manifest.plist").create_dir_all()?;

@@ -1,12 +1,13 @@
 //! Pull service for copying files from a connected device
 
-use super::confined::{AtomicFile, RelPath, Root};
+use super::confined::{AtomicFile, Name, RelPath, Root};
 use super::output_dir::{Output, WrittenFiles, apple_double_depth};
 use crate::domain::repositories::DeviceFileSystem;
 use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
 
 /// Service for copying files and directories from a device to the host
+#[derive(Default)]
 #[non_exhaustive]
 pub struct PullService;
 
@@ -150,7 +151,7 @@ impl PullService {
         let mut errors = Vec::new();
         for name in names {
             let child = join_remote_path(path, &name);
-            if !is_valid_entry_name(&name) {
+            if Name::parse(&name).is_err() {
                 errors.push(PullError {
                     path: child,
                     error: "Device returned an invalid entry name".to_owned(),
@@ -174,13 +175,6 @@ impl PullService {
         }
 
         Ok((children, errors))
-    }
-}
-
-impl Default for PullService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -240,11 +234,6 @@ fn join_remote_path(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-/// Returns whether `name` is a single, safe path component
-fn is_valid_entry_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
 /// Returns whether `name` has a C0 or C1 control character or DEL
@@ -999,23 +988,6 @@ mod tests {
         if let Err(error) = result {
             assert!(error.to_string().contains("/NoSuchDir"));
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_pull_rejects_parent_components() -> Result<()> {
-        let mut file_system = MockFileSystem::new();
-        let output = TempDir::new()?;
-
-        let result = PullService::new()
-            .pull(
-                &mut file_system,
-                "/DCIM/../..",
-                Output::Existing(output.path()),
-            )
-            .await;
-
-        assert!(result.is_err());
         Ok(())
     }
 

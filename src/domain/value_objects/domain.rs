@@ -53,13 +53,6 @@ impl fmt::Display for Domain {
     }
 }
 
-impl From<Domain> for String {
-    #[inline]
-    fn from(domain: Domain) -> Self {
-        domain.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Result;

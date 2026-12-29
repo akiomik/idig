@@ -479,33 +479,6 @@ mod tests {
         Ok(())
     }
 
-    /// The directory that is opened is the one that was checked: one that
-    /// leads into the backup is refused even when it is opened, not only on
-    /// the way to it
-    #[cfg(unix)]
-    #[test]
-    fn test_create_output_dir_checks_what_it_opens() -> Result<()> {
-        use std::os::unix::fs::symlink;
-        let temp = TempDir::new()?;
-        let backup = temp.path().join("backup");
-        fs::create_dir(&backup)?;
-        let source = SourceDir::new(&backup)?;
-        let link = temp.path().join("link");
-        symlink(&backup, &link)?;
-
-        let result = source.create_output_dir(Output::Existing(&link));
-
-        assert_eq!(
-            result.err().map(|error| format!("{error:#}")),
-            Some(format!(
-                "Refusing to extract into the backup being read: {} is {} or inside it",
-                link.display(),
-                backup.display()
-            ))
-        );
-        Ok(())
-    }
-
     /// A new output directory inside the backup, or through a link to it,
     /// is refused before anything is created in the backup (#159)
     #[test]

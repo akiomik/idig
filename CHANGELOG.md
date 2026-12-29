@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `device backup` with a relative `--output` stops when the current directory
+  cannot be read, such as one that was removed. Before, it could go on
+  without its first check that the output is not in Finder's backup directory.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

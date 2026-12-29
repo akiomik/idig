@@ -57,9 +57,9 @@ disallowed-methods = [
     { path = "std::fs::hard_link", reason = "a hard link shares the file, so writing to one name changes the other: a hard link to a backup's file would let an extracted file change the backup (#134, #180). Copy the file instead" },
     { path = "tokio::fs::hard_link", reason = "a hard link shares the file, so writing to one name changes the other: a hard link to a backup's file would let an extracted file change the backup (#134, #180). Copy the file instead" },
     { path = "std::io::stdout", reason = "it takes EBADF, from a closed or a read-only stdout, for success, so results written there are lost and the command exits with 0 (#172). Write results to `display_service::stdout`, which reports it" },
-    { path = "tokio::io::stdout", reason = "it takes EBADF, from a closed or a read-only stdout, for success, so results written there are lost and the command exits with 0 (#172). Write results to `display_service::stdout`, which reports it" },
+    { path = "tokio::io::stdout", allow-invalid = true, reason = "it takes EBADF, from a closed or a read-only stdout, for success, so results written there are lost and the command exits with 0 (#172). Write results to `display_service::stdout`, which reports it" },
     { path = "std::io::stderr", reason = "names from a backup or a device must be escaped before they are written there (#147), and a failure to write must not stop idig (#164). Write messages with `display_service::print_message`" },
-    { path = "tokio::io::stderr", reason = "names from a backup or a device must be escaped before they are written there (#147), and a failure to write must not stop idig (#164). Write messages with `display_service::print_message`" },
+    { path = "tokio::io::stderr", allow-invalid = true, reason = "names from a backup or a device must be escaped before they are written there (#147), and a failure to write must not stop idig (#164). Write messages with `display_service::print_message`" },
 ]
 
 # Tests may print: a panic there only fails the test (#164).
