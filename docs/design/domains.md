@@ -83,10 +83,12 @@ Found 3 domain(s):
   `Applications`, the app's entry, its `iTunesMetadata` or `itemName` is absent.
   That is normal for built-in and sideloaded apps.
 - **`Info.plist` that is there but cannot be read** (a link, too large, damaged)
-  gives one warning on stderr. The domains are still listed, with exit status 0:
-  they and their counts are complete, and the names only help to read them.
-  An app's `iTunesMetadata` that cannot be read is warned about in the same way,
-  in one line with the number of such apps.
+  is a failure. The domains and their counts are still printed, as they are
+  complete. The error then goes to stderr, and the exit status is 1, as when
+  `extract` could not write some files. So a script can tell a listing without
+  names from one whose names could not be read. The same goes for an app's
+  `iTunesMetadata` that is there but cannot be read: one error gives the number
+  of such apps.
 - It reads through `BackupDir::open_file`, never following a link. `Info.plist`
   is not encrypted in an encrypted backup.
 
@@ -103,7 +105,7 @@ Found 3 domain(s):
   of nested lists decoded may add up to no more than the size of `Info.plist`,
   which holds for every list that stores them, and nested lists get the limit
   of 16 times their size without the floor of 64 MiB. Past that, reading names
-  stops with the warning above.
+  stops with the error above.
 - A table pads every row to its widest cell, so one long name times many domains
   makes output that grows with their product. A name longer than 255 bytes, the
   limit that `Domain` has, counts as one that cannot be read.
@@ -114,11 +116,20 @@ Found 3 domain(s):
 these backups.
 
 - **Read** the installed apps over `installation_proxy`, before the transfer
-  starts, with idevice's `get_apps`. `browse` is not used: it reads replies
-  until the device says it is done, so a crafted device could go on for ever.
-  Name: `CFBundleDisplayName`, else `CFBundleName`, at most 255 bytes.
-- **Never fail a backup for it.** An error, or no answer within 30 seconds,
-  gives a warning, and the backup is made without names.
+  starts: a `Lookup` for the attributes `CFBundleIdentifier`,
+  `CFBundleDisplayName` and `CFBundleName`, which the device answers in one
+  reply. The name is the display name, else the bundle name.
+- **A client of idig's own**, a small implementation of idevice's public
+  `IdeviceService` trait. idevice's client sets aside as many bytes as the
+  device says the reply has, up to 4 GiB, and decodes them without a limit on
+  what they expand to. No timeout prevents either. idig's reads the four bytes
+  of the length with `read_raw`, refuses more than 16 MiB before it reads on,
+  and decodes with `bounded::from_bytes` into a type that keeps only the names.
+- **What is kept.** A bundle ID or name longer than 255 bytes is left out.
+  Together they may come to 1 MiB, counted as they are read, which also bounds
+  what is written to `Info.plist`. Past that, no names are used.
+- **Never fail a backup for it.** An error, a limit, or no answer within 30
+  seconds gives a warning, and the backup is made without names.
 - **Write** a key of idig's own at the top of `Info.plist`,
   `idig Application Names`, a dictionary from bundle ID to name. It does not
   write `Applications`: entries there hold the App Store's metadata, license and
@@ -128,8 +139,10 @@ these backups.
 - Names of installed apps are then readable in an encrypted backup's
   `Info.plist`, as they are in Finder's. The directory is `0700`, and the README
   says so.
-- **Dependencies.** The `installation_proxy` feature of idevice adds
-  `async_zip`, which idig does not otherwise use.
+- **Dependencies.** None. idevice's `installation_proxy` feature, which adds
+  `async_zip`, is not needed.
+- **Not changed here.** The services that `device backup` uses already, such as
+  lockdownd, still read replies through idevice, without these limits.
 
 ## Not verified
 
@@ -145,8 +158,8 @@ No real backup or device was read for this design (AGENTS.md forbids the first).
   If they do have one, it is shown.
 - `itemName` is the name in the App Store, which can be longer than the one on
   the home screen.
-- Which keys `get_apps` returns by default. Before 3 starts, this is checked, or
-  the pull request says that it is not.
+- That a device answers this `Lookup` with those attributes. Before 3 starts,
+  this is checked, or the pull request says that it is not.
 
 ## Tests
 
@@ -154,7 +167,9 @@ No real backup or device was read for this design (AGENTS.md forbids the first).
   query that fails partway, the `stored_bytes` limit, an encrypted backup, escaped
   names, a closed pipe, and the README's help blocks.
 - 2: each kind of missing name, a link at `Info.plist`, a damaged outer and
-  inner list, one data value shared by many apps, the budget for nested lists,
+  inner list and their exit status, one data value shared by many apps, the budget for nested lists,
   and a name of 255 and of 256 bytes. All with synthetic lists.
 - 3: `Info.plist` with and without names, that `list` still reads it, and that a
-  failed or late reply leaves the backup complete.
+  failed or late reply leaves the backup complete. With a synthetic device: a
+  length past the limit, which is refused before anything is set aside for it, a
+  list that expands or nests too deep, and names past 1 MiB.
