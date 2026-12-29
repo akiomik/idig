@@ -4,8 +4,8 @@
 //! zero IV. Files are padded to whole blocks; their metadata records the
 //! length before padding.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecryptMut as _, KeyIvInit as _};
+use aes::Block;
+use aes::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
 use anyhow::{Context as _, Result, bail};
 use secrecy::ExposeSecret as _;
 use std::io::{Read, Write};
@@ -58,10 +58,7 @@ pub fn decrypt(
 ) -> Result<()> {
     check_lengths(ciphertext_len, plaintext_len)?;
 
-    let mut decryptor = Decryptor::new(
-        GenericArray::from_slice(key.expose_secret()),
-        &GenericArray::default(),
-    );
+    let mut decryptor = Decryptor::new(key.expose_secret().into(), &[0; BLOCK_LEN].into());
     let mut buffer = vec![0; CHUNK_LEN];
     let mut remaining_input = ciphertext_len;
     let mut remaining_output = plaintext_len;
@@ -73,9 +70,9 @@ pub fn decrypt(
         input
             .read_exact(chunk)
             .context("Failed to read the encrypted data")?;
-        for block in chunk.as_chunks_mut::<BLOCK_LEN>().0 {
-            decryptor.decrypt_block_mut(GenericArray::from_mut_slice(block));
-        }
+        // All at once, as the processor can decrypt several blocks in parallel;
+        // one call for each block is several times slower on x86_64
+        decryptor.decrypt_blocks(Block::slice_as_chunks_mut(chunk).0);
         let keep = usize::try_from(remaining_output.min(u64::try_from(chunk_len)?))?;
         output
             .write_all(
@@ -94,27 +91,24 @@ pub fn decrypt(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use aes::cipher::BlockEncryptMut as _;
+    use aes::cipher::BlockModeEncrypt as _;
     use ring::digest::{SHA256, digest};
     use secrecy::SecretBox;
     use std::iter;
 
     /// Encrypts `plaintext` the way a backup does, with PKCS #7 padding
     ///
-    /// Its block loop mirrors `decrypt`'s, so the tests that decrypt what it
+    /// It uses the same crates as `decrypt`, so the tests that decrypt what it
     /// makes cannot find a mistake made in both. The tests with fixed values
     /// can (#195).
     pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-        let mut encryptor = cbc::Encryptor::<aes::Aes256>::new(
-            GenericArray::from_slice(key),
-            &GenericArray::default(),
-        );
+        let mut encryptor = cbc::Encryptor::<aes::Aes256>::new(key.into(), &[0; BLOCK_LEN].into());
         let padding =
             BLOCK_LEN.saturating_sub(plaintext.len().checked_rem(BLOCK_LEN).unwrap_or_default());
         let mut data = plaintext.to_vec();
         data.extend(iter::repeat_n(u8::try_from(padding).unwrap_or(0), padding));
         for block in data.as_chunks_mut::<BLOCK_LEN>().0 {
-            encryptor.encrypt_block_mut(GenericArray::from_mut_slice(block));
+            encryptor.encrypt_block(block.into());
         }
         data
     }
@@ -173,8 +167,8 @@ pub(super) mod tests {
 
     /// Decrypting gives the plaintext of a published vector (#195)
     ///
-    /// The other tests decrypt what `encrypt` made, with the same block loop
-    /// as `decrypt`, so a mistake made in both would pass them.
+    /// The other tests decrypt what `encrypt` made, with the same crates as
+    /// `decrypt`, so a mistake made in both would pass them.
     #[test]
     fn test_decrypts_fixed_ciphertext() -> Result<()> {
         let ciphertext = hex(NIST_CIPHERTEXT)?;

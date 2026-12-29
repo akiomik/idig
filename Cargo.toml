@@ -15,11 +15,11 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-aes = { version = "0.8", features = ["zeroize"] }
-aes-kw = "0.2"
+aes = { version = "0.9.4", features = ["zeroize"] }
+aes-kw = { version = "0.3.1", features = ["zeroize"] }
 anyhow = "1.0"
 bitflags = "2.10"
-cbc = { version = "0.1", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["zeroize"] }
 chrono = "0.4.43"
 clap = { version = "4.5.53", features = ["derive"] }
 dirs = "7.0"
