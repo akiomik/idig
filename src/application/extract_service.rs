@@ -25,7 +25,8 @@ impl ExtractService {
         Self
     }
 
-    /// Extracts files based on search parameters
+    /// Extracts files based on search parameters, telling `progress` how far
+    /// it has come before each file
     ///
     /// # Errors
     ///
@@ -42,19 +43,21 @@ impl ExtractService {
         reason = "Repository trait doesn't guarantee Send futures"
     )]
     #[inline]
-    pub async fn extract<R: FileRepository>(
+    pub async fn extract<R: FileRepository, P: FnMut(ExtractProgress)>(
         &self,
         repository: &R,
         backup: &BackupDir,
         output: Output<'_>,
         params: SearchParams,
+        progress: P,
     ) -> Result<ExtractResult> {
         let source = UnencryptedBackupFiles { backup };
-        self.extract_from(repository, &source, output, params).await
+        self.extract_from(repository, &source, output, params, progress)
+            .await
     }
 
     /// Extracts files based on search parameters, reading their contents from
-    /// `source`
+    /// `source`, and telling `progress` how far it has come before each file
     ///
     /// # Errors
     ///
@@ -71,12 +74,13 @@ impl ExtractService {
         reason = "Repository trait doesn't guarantee Send futures"
     )]
     #[inline]
-    pub async fn extract_from<R: FileRepository, S: BackupFileSource>(
+    pub async fn extract_from<R: FileRepository, S: BackupFileSource, P: FnMut(ExtractProgress)>(
         &self,
         repository: &R,
         source: &S,
         output: Output<'_>,
         params: SearchParams,
+        mut progress: P,
     ) -> Result<ExtractResult> {
         // Search for files matching the criteria
         let query = params.build_query()?;
@@ -124,7 +128,9 @@ impl ExtractService {
             apple_double_depth(path.rsplit('/').next().unwrap_or(path))
         });
         let mut written = WrittenFiles::default();
-        for file in files {
+        let total = files.len();
+        for (done, file) in files.into_iter().enumerate() {
+            progress(ExtractProgress { done, total });
             match Self::extract_single_file(&file, repository, source, &root, &backup, &mut written)
             {
                 Ok(true) => {
@@ -293,6 +299,16 @@ impl Default for ExtractService {
     }
 }
 
+/// How far an extraction has come
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExtractProgress {
+    /// Number of entries done: extracted, skipped or failed
+    pub done: usize,
+    /// Number of entries that match the search
+    pub total: usize,
+}
+
 /// Result of an extraction operation
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -456,6 +472,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -489,6 +506,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::Existing(output.path()),
                 params.clone(),
+                |_| {},
             )
             .await?;
         let without_files = ExtractService::new()
@@ -497,6 +515,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::Existing(output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -531,6 +550,41 @@ mod tests {
         Ok(())
     }
 
+    /// The progress counts every entry, also one that is skipped or fails
+    #[tokio::test]
+    async fn test_extract_tells_its_progress_before_each_file() -> Result<()> {
+        let temp = TempDir::new()?;
+        let backup = backup_in(&temp)?;
+        let output = temp.child("out");
+        let repo = MockFileRepository::new(vec![
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "../refused.txt")?,
+            create_test_file_with_params(
+                "1111111111111111111111111111111111111111",
+                "HomeDomain",
+                "empty.txt",
+            )?,
+            create_test_file_with_params(LINK_TEST_ID, "HomeDomain", "notes.txt")?,
+        ]);
+        let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
+        let mut told = Vec::new();
+
+        let result = ExtractService::new()
+            .extract(
+                &repo,
+                &BackupDir::open(backup.path())?,
+                Output::Existing(output.path()),
+                params,
+                |progress| told.push((progress, output.child("HomeDomain/notes.txt").exists())),
+            )
+            .await?;
+
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert_eq!((result.extracted_count, result.skipped_count), (1, 1));
+        let expected = [0, 1, 2].map(|done| (ExtractProgress { done, total: 3 }, false));
+        assert_eq!(told, expected);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_extract_service_repository_error() -> Result<()> {
         let service = ExtractService::new();
@@ -546,6 +600,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await;
 
@@ -592,6 +647,7 @@ mod tests {
                     &BackupDir::open(backup.path())?,
                     Output::Existing(output.path()),
                     params,
+                    |_| {},
                 )
                 .await?;
 
@@ -714,6 +770,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::New(output.path()),
                 params(),
+                |_| {},
             )
             .await?;
 
@@ -729,6 +786,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::New(output.path()),
                 params(),
+                |_| {},
             )
             .await;
 
@@ -760,6 +818,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::New(output.path()),
                 params(),
+                |_| {},
             )
             .await?;
         assert_eq!(result.extracted_count, 0);
@@ -771,6 +830,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::New(output.path()),
                 params(),
+                |_| {},
             )
             .await;
         assert_eq!(
@@ -856,7 +916,13 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(&repo, &source, Output::Existing(output.path()), params)
+            .extract_from(
+                &repo,
+                &source,
+                Output::Existing(output.path()),
+                params,
+                |_| {},
+            )
             .await?;
 
         assert_eq!(result.extracted_count, 2);
@@ -921,7 +987,13 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(&repo, &source, Output::Existing(output.path()), params)
+            .extract_from(
+                &repo,
+                &source,
+                Output::Existing(output.path()),
+                params,
+                |_| {},
+            )
             .await;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
@@ -971,6 +1043,7 @@ mod tests {
                 &BackupDir::open(backup)?,
                 Output::Existing(output),
                 params,
+                |_| {},
             )
             .await
     }
@@ -1069,6 +1142,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::Existing(temp.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -1431,6 +1505,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -1472,6 +1547,7 @@ mod tests {
                     &BackupDir::open(temp_backup.path())?,
                     Output::Existing(temp_output.path()),
                     params,
+                    |_| {},
                 )
                 .await?;
 
@@ -1507,6 +1583,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await;
         fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
@@ -1561,6 +1638,7 @@ mod tests {
                     &BackupDir::open(temp_backup.path())?,
                     Output::Existing(temp_output.path()),
                     params,
+                    |_| {},
                 )
                 .await;
             fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o700))?;
@@ -1602,6 +1680,7 @@ mod tests {
                     &BackupDir::open(temp_backup.path())?,
                     Output::Existing(temp_output.path()),
                     params,
+                    |_| {},
                 )
                 .await?;
 
@@ -1644,6 +1723,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -1704,6 +1784,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -1753,6 +1834,7 @@ mod tests {
                 &BackupDir::open(temp_backup.path())?,
                 Output::Existing(temp_output.path()),
                 params,
+                |_| {},
             )
             .await?;
 
@@ -1847,6 +1929,7 @@ mod tests {
                 &BackupDir::open(backup.path())?,
                 Output::Existing(output),
                 params,
+                |_| {},
             )
             .await
     }

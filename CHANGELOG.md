@@ -12,6 +12,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `idig domains` lists the domains in a backup, with how many files each has,
   to find the one to `search` or `extract`
   ([#272](https://github.com/akiomik/idig/pull/272)).
+- `extract` shows a progress bar on the terminal while it runs, with the files
+  done, their total and the time so far, once it has taken half a second. It
+  is written to stderr, and only if that is a terminal, and is erased at the
+  end.
 - The release binaries come with a build provenance attestation, a signed
   record of the workflow and commit that built them.
   `gh attestation verify` checks an archive against it
