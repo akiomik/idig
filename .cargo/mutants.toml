@@ -24,27 +24,17 @@ exclude_re = [
     # named "<function>::<nested>".
     '^src/infrastructure/device/backup\.rs:\d+:\d+: (replace|.* in) DeviceBackup::(run|back_up|transfer)\b',
     '^src/infrastructure/device/usbmux\.rs:\d+:\d+: (replace|.* in) (connected_devices|provider_for)\b',
-    # Functions that only print what a tested `format_*` function returns.
-    # Checking what they print needs end-to-end tests (#129).
-    '^src/application/display_service\.rs:\d+:\d+: replace DisplayService::display_(search_results|extract_results|pull_results|metadata_list) with \(\)$',
-    # Reading a directory's attributes through a descriptor already open fails
-    # otherwise only on an I/O error, which tests cannot cause. That error is
-    # reported rather than passed over like a denial (#159).
-    '^src/application/output_dir\.rs:\d+:\d+: replace match guard error\.kind\(\) == ErrorKind::PermissionDenied with true in identity_through$',
     # On a volume that keeps extended attributes in `._name` files, such as
     # exFAT, the lookup of a name in a directory held open fails otherwise
     # only on an I/O error, which tests cannot cause. That error is reported
     # rather than taken for no file (#154).
     '^src/application/output_dir\.rs:\d+:\d+: replace match guard error\.kind\(\) == io::ErrorKind::InvalidFilename with true in WrittenFiles::ensure_apart_from_attributes$',
-    # Equivalent mutants: idig's processor time would have to equal the
-    # deadline to the nanosecond for `<=` to differ from `<`, or `>` from
-    # `>=` (#157).
+    # Equivalent mutant: idig's processor time would have to equal the
+    # deadline to the nanosecond for `<=` to differ from `<` (#157).
     '^src/infrastructure/database/connection\.rs:\d+:\d+: replace < with <= in until_deadline$',
-    '^src/infrastructure/database/connection\.rs:\d+:\d+: replace >= with > in open_hardened$',
     # Equivalent mutants: `|` and `^` give the same value for flags whose bits
     # do not overlap, so no test can tell them apart. Only constants outside
     # functions, whose mutants name no function, are matched.
-    '^src/application/output_dir\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/stored_files\.rs:\d+:\d+: replace \| with \^$',
     '^src/application/confined\.rs:\d+:\d+: replace \| with \^$',
     # `visited_entries` has just read the attributes of every entry on the way
