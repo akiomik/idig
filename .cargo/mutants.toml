@@ -14,6 +14,9 @@ exclude_globs = [
     "src/infrastructure/device/sync_lock.rs",
     # Wires the commands together; end-to-end tests are to cover it (#129)
     "src/main.rs",
+    # Only built on macOS, and CI mutates on Linux. A change to it is not
+    # mutated anywhere, so check that a test on macOS fails without it.
+    "src/application/system.rs",
 ]
 
 exclude_re = [
@@ -61,11 +64,6 @@ exclude_re = [
     # that reads a file through it never returns, and the run ends only in a
     # timeout (#191).
     '^src/infrastructure/device/backup\.rs:\d+:\d+: replace <impl Read for Recorded<T>>::read -> io::Result<usize> with Ok\(1\)$',
-    # Equivalent mutant: on the systems that run the tests, the check passes,
-    # so a stand-in that always passes cannot be told apart. What decides
-    # is `check`, which is tested with the answers of each older kernel
-    # (#198).
-    '^src/application/system\.rs:\d+:\d+: replace ensure_supported -> Result<\(\)> with Ok\(\(\)\)$',
 
     # CI mutates on Linux, where the rest cannot be caught. Changes to this
     # code are not mutated anywhere, so check that a test on macOS fails
