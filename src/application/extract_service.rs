@@ -14,6 +14,7 @@ use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::Path;
 
 /// Service for extracting files from iPhone backups
+#[derive(Default)]
 #[non_exhaustive]
 pub struct ExtractService;
 
@@ -23,37 +24,6 @@ impl ExtractService {
     #[inline]
     pub const fn new() -> Self {
         Self
-    }
-
-    /// Extracts files based on search parameters, telling `progress` how far
-    /// it has come before each file and as one is written
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Search fails
-    /// - The output directory cannot be created, or already exists where a
-    ///   new one is asked for
-    /// - The output directory is `backup`, or inside it
-    ///
-    /// A file that cannot be extracted is among the errors of the result
-    /// instead.
-    #[allow(
-        clippy::future_not_send,
-        reason = "Repository trait doesn't guarantee Send futures"
-    )]
-    #[inline]
-    pub async fn extract<R: FileRepository, P: FnMut(ExtractProgress)>(
-        &self,
-        repository: &R,
-        backup: &BackupDir,
-        output: Output<'_>,
-        params: SearchParams,
-        progress: P,
-    ) -> Result<ExtractResult> {
-        let source = UnencryptedBackupFiles { backup };
-        self.extract_from(repository, &source, output, params, progress)
-            .await
     }
 
     /// Extracts files based on search parameters, reading their contents from
@@ -75,7 +45,7 @@ impl ExtractService {
         reason = "Repository trait doesn't guarantee Send futures"
     )]
     #[inline]
-    pub async fn extract_from<R: FileRepository, S: BackupFileSource, P: FnMut(ExtractProgress)>(
+    pub async fn extract<R: FileRepository, S: BackupFileSource, P: FnMut(ExtractProgress)>(
         &self,
         repository: &R,
         source: &S,
@@ -311,41 +281,29 @@ fn ensure_empty<R: FileRepository>(repository: &R, file: &File) -> Result<()> {
 
 /// The files of an unencrypted backup, stored as they are in `XX/fileID`,
 /// where `XX` is the first two characters of the file ID
-struct UnencryptedBackupFiles<'backup> {
-    backup: &'backup BackupDir,
-}
-
-impl BackupFileSource for UnencryptedBackupFiles<'_> {
+impl BackupFileSource for BackupDir {
+    #[inline]
     fn backup_dir(&self) -> (BorrowedFd<'_>, &Path) {
-        (self.backup.as_fd(), self.backup.path())
+        (self.as_fd(), self.path())
     }
 
+    #[inline]
     fn open_data(&self, file: &File) -> Result<Option<fs::File>> {
-        self.backup.stored_file(file.id())
+        self.stored_file(file.id())
     }
 
     /// Copies only the data, which `data` opened, as for an encrypted
     /// backup's files (#146)
+    #[inline]
     fn write_file(
         &self,
         file: &File,
         mut data: fs::File,
         destination: &mut Destination<'_>,
     ) -> Result<()> {
-        io::copy(&mut data, destination).with_context(|| {
-            format!(
-                "Failed to copy {}",
-                self.backup.path_of(file.id()).display()
-            )
-        })?;
+        io::copy(&mut data, destination)
+            .with_context(|| format!("Failed to copy {}", self.path_of(file.id()).display()))?;
         Ok(())
-    }
-}
-
-impl Default for ExtractService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -498,42 +456,6 @@ mod tests {
         let metadata = b"test metadata".to_vec();
 
         Ok(File::new(file_id, domain, relative_path, flags, metadata))
-    }
-
-    #[tokio::test]
-    async fn test_extract_service_new() {
-        let service = ExtractService::new();
-        let service2 = ExtractService::default();
-
-        // Both should be unit structs and create successfully
-        // We can't directly compare unit structs, but we can test that they behave the same
-        assert!(matches!(service, ExtractService));
-        assert!(matches!(service2, ExtractService));
-    }
-
-    #[tokio::test]
-    async fn test_extract_service_no_files() -> Result<()> {
-        let service = ExtractService::new();
-        let repo = MockFileRepository::new(vec![]);
-        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
-
-        let temp_backup = TempDir::new()?;
-        let temp_output = TempDir::new()?;
-
-        let result = service
-            .extract(
-                &repo,
-                &BackupDir::open(temp_backup.path())?,
-                Output::Existing(temp_output.path()),
-                params,
-                |_| {},
-            )
-            .await?;
-
-        assert_eq!(result.extracted_count, 0);
-        assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-        Ok(())
     }
 
     /// A row of Manifest.db that holds no valid file is reported, and the
@@ -899,6 +821,8 @@ mod tests {
             )
             .await?;
         assert_eq!(result.extracted_count, 0);
+        assert_eq!(result.skipped_count, 0);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         output.assert(path::is_dir());
 
         let again = ExtractService::new()
@@ -994,7 +918,7 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(
+            .extract(
                 &repo,
                 &source,
                 Output::Existing(output.path()),
@@ -1065,7 +989,7 @@ mod tests {
         let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
 
         let result = ExtractService::new()
-            .extract_from(
+            .extract(
                 &repo,
                 &source,
                 Output::Existing(output.path()),
@@ -1564,35 +1488,6 @@ mod tests {
         Ok(())
     }
 
-    /// An empty file, which a backup holds no data for, is skipped
-    #[tokio::test]
-    async fn test_extract_service_file_not_found_skipped() -> Result<()> {
-        let service = ExtractService::new();
-        let test_file = create_test_file()?;
-        let repo = MockFileRepository::new(vec![test_file]).with_size(RecordedSize::Length(0));
-        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
-
-        let temp_backup = TempDir::new()?;
-        let temp_output = TempDir::new()?;
-
-        // Don't create the source file - it should be skipped
-
-        let result = service
-            .extract(
-                &repo,
-                &BackupDir::open(temp_backup.path())?,
-                Output::Existing(temp_output.path()),
-                params,
-                |_| {},
-            )
-            .await?;
-
-        assert_eq!(result.extracted_count, 0);
-        assert_eq!(result.skipped_count, 1);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-        Ok(())
-    }
-
     /// A file that the backup holds no data for is reported, not skipped,
     /// unless the backup records it as empty (#178)
     #[tokio::test]
@@ -1778,48 +1673,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_extract_service_successful_extraction() -> Result<()> {
-        let service = ExtractService::new();
-        let test_file = create_test_file()?;
-        let repo = MockFileRepository::new(vec![test_file.clone()]);
-        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
-
-        let temp_backup = TempDir::new()?;
-        let temp_output = TempDir::new()?;
-
-        // Create the source file in backup directory structure
-        let file_id_str = test_file.id().to_string();
-        let prefix = &file_id_str[0..2];
-        temp_backup
-            .child(prefix)
-            .child(&file_id_str)
-            .write_str("test file content")?;
-
-        let result = service
-            .extract(
-                &repo,
-                &BackupDir::open(temp_backup.path())?,
-                Output::Existing(temp_output.path()),
-                params,
-                |_| {},
-            )
-            .await?;
-
-        assert_eq!(result.extracted_count, 1);
-        assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-
-        // Verify the file was copied to its path in its domain's directory
-        temp_output
-            .child("AppDomain-com.apple.test")
-            .child("Documents")
-            .child("test.txt")
-            .assert("test file content");
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_extract_service_multiple_files_mixed_results() -> Result<()> {
         let service = ExtractService::new();
 
@@ -1882,105 +1735,6 @@ mod tests {
             .assert(path::missing());
 
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_extract_service_nested_directory_structure() -> Result<()> {
-        let service = ExtractService::new();
-        let test_file = create_test_file_with_params(
-            "da627651e4e11a916ba8a9cd3f235e9a25a3b58e",
-            "AppDomain-com.apple.test",
-            "Documents/Projects/MyApp/src/main.rs",
-        )?;
-        let repo = MockFileRepository::new(vec![test_file.clone()]);
-        let params = SearchParams::new(Some("test.domain".to_owned()), None, None, None, false);
-
-        let temp_backup = TempDir::new()?;
-        let temp_output = TempDir::new()?;
-
-        // Create the source file
-        let file_id_str = test_file.id().to_string();
-        let prefix = &file_id_str[0..2];
-        temp_backup
-            .child(prefix)
-            .child(&file_id_str)
-            .write_str("fn main() { println!(\"Hello!\"); }")?;
-
-        let result = service
-            .extract(
-                &repo,
-                &BackupDir::open(temp_backup.path())?,
-                Output::Existing(temp_output.path()),
-                params,
-                |_| {},
-            )
-            .await?;
-
-        assert_eq!(result.extracted_count, 1);
-        assert_eq!(result.skipped_count, 0);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-
-        // Verify nested directory structure is created correctly
-        temp_output
-            .child("AppDomain-com.apple.test")
-            .child("Documents")
-            .child("Projects")
-            .child("MyApp")
-            .child("src")
-            .child("main.rs")
-            .assert("fn main() { println!(\"Hello!\"); }");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_extract_result_equality() {
-        let result1 = ExtractResult {
-            extracted_count: 1,
-            skipped_count: 2,
-            errors: vec![ExtractError {
-                file_id: "test123".to_owned(),
-                relative_path: "test/path.txt".to_owned(),
-                error: "Test error".to_owned(),
-            }],
-        };
-
-        let result2 = ExtractResult {
-            extracted_count: 1,
-            skipped_count: 2,
-            errors: vec![ExtractError {
-                file_id: "test123".to_owned(),
-                relative_path: "test/path.txt".to_owned(),
-                error: "Test error".to_owned(),
-            }],
-        };
-
-        assert_eq!(result1, result2);
-
-        // Test Clone
-        let cloned = result1;
-        assert_eq!(cloned, result2);
-    }
-
-    #[test]
-    fn test_extract_error_equality() {
-        let error1 = ExtractError {
-            file_id: "abc123".to_owned(),
-            relative_path: "Documents/test.txt".to_owned(),
-            error: "Permission denied".to_owned(),
-        };
-
-        let error2 = ExtractError {
-            file_id: "abc123".to_owned(),
-            relative_path: "Documents/test.txt".to_owned(),
-            error: "Permission denied".to_owned(),
-        };
-
-        assert_eq!(error1, error2);
-
-        // Test Clone
-        let cloned = error1;
-        assert_eq!(cloned, error2);
     }
 
     const FIRST_ID: &str = "356a192b7913b04c54574d18c28d46e6395428ab";

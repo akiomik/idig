@@ -646,6 +646,7 @@ struct ExtractionErrorRow {
 }
 
 /// Service for handling result display operations
+#[derive(Default)]
 #[non_exhaustive]
 pub struct DisplayService;
 
@@ -1028,13 +1029,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} {label}")
     } else {
         format!("{value:.1} {label}")
-    }
-}
-
-impl Default for DisplayService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }
 

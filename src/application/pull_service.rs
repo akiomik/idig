@@ -7,6 +7,7 @@ use crate::domain::value_objects::DeviceEntryKind;
 use anyhow::{Context as _, Result};
 
 /// Service for copying files and directories from a device to the host
+#[derive(Default)]
 #[non_exhaustive]
 pub struct PullService;
 
@@ -174,13 +175,6 @@ impl PullService {
         }
 
         Ok((children, errors))
-    }
-}
-
-impl Default for PullService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -70,10 +70,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
     match cli.command {
         Commands::List { backups_root } => {
             // Create backup metadata repository and list service
-            let backups_root_str = backups_root.to_string_lossy();
-            let expanded_backups_root = shellexpand::tilde(&backups_root_str);
-            let backups_path = PathBuf::from(expanded_backups_root.as_ref());
-            let backup_repo = Arc::new(MetadataRepositoryImpl::new(backups_path));
+            let backup_repo = Arc::new(MetadataRepositoryImpl::new(expand_tilde(&backups_root)));
             let backup_list_service = ListService::new(backup_repo);
 
             // List all backups
@@ -139,7 +136,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
             let result = match &backup.files {
                 BackupFiles::Encrypted { backup, .. } => {
                     extract_service
-                        .extract_from(&file_repo, backup, output, params, progress)
+                        .extract(&file_repo, backup, output, params, progress)
                         .await?
                 }
                 BackupFiles::Plain(dir) => {

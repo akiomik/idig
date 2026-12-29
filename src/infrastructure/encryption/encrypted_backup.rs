@@ -598,7 +598,7 @@ mod tests {
             let repository = FileRepositoryImpl::new(db);
             let params = SearchParams::new(Some("HomeDomain".to_owned()), None, None, None, false);
             ExtractService::new()
-                .extract_from(
+                .extract(
                     &repository,
                     &backup,
                     Output::Existing(&output),

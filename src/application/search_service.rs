@@ -4,6 +4,7 @@ use crate::{FileListing, FileQuery, FileRepository};
 use anyhow::Result;
 
 /// Service for handling file search operations
+#[derive(Default)]
 #[non_exhaustive]
 pub struct SearchService;
 
@@ -106,13 +107,6 @@ impl SearchService {
     ) -> Result<FileListing> {
         let query = params.build_query()?;
         file_repo.search(query).await
-    }
-}
-
-impl Default for SearchService {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }
 
