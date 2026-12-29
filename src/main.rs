@@ -17,7 +17,7 @@ use idig::application::system::ensure_supported;
 use idig::infrastructure::device::backup::ensure_outside_finder_backups;
 use idig::infrastructure::device::provider_for;
 use idig::infrastructure::encryption::{DecryptedManifest, EncryptedBackup};
-use idig::infrastructure::plist::entities::BackupManifest;
+use idig::infrastructure::plist::entities::{AppNames, BackupManifest};
 use idig::infrastructure::private_files::remove_private_files;
 use idig::{
     AfcFileSystem, BackupDir, Cli, Commands, DatabaseConnection, DeviceBackup, DeviceCommands,
@@ -86,18 +86,7 @@ async fn run(display_service: &DisplayService) -> Result<()> {
                 .display_metadata_listing(&mut stdout().context(STDOUT_FAILED)?, &listing)
                 .context(STDOUT_FAILED)?;
         }
-        Commands::Domains { backup_dir } => {
-            let backup = open_backup(&backup_dir).await?;
-            let file_repo = FileRepositoryImpl::new(backup.db);
-
-            let listing = DomainListService::new().list_domains(&file_repo).await?;
-            // As for `search`, on stderr after the domains found (#122)
-            let warnings = display_service.format_file_load_failures(&listing.failures);
-            display_service
-                .display_domain_list(&mut stdout().context(STDOUT_FAILED)?, &listing.domains)
-                .context(STDOUT_FAILED)?;
-            print_message(&warnings);
-        }
+        Commands::Domains { backup_dir } => list_domains(&backup_dir, display_service).await?,
         Commands::Search {
             backup_dir,
             domain_exact,
@@ -171,6 +160,50 @@ async fn run(display_service: &DisplayService) -> Result<()> {
         Commands::Device { command } => run_device_command(command, display_service).await?,
     }
 
+    Ok(())
+}
+
+/// Lists the domains of the backup in `backup_dir`, with the names of their
+/// apps
+async fn list_domains(backup_dir: &Path, display_service: &DisplayService) -> Result<()> {
+    let backup = open_backup(backup_dir).await?;
+    let dir = match &backup.files {
+        BackupFiles::Encrypted { backup, .. } => backup.dir(),
+        BackupFiles::Plain(dir) => dir,
+    };
+    let file_repo = FileRepositoryImpl::new(backup.db);
+
+    let listing = DomainListService::new().list_domains(&file_repo).await?;
+    // The domains and their counts are complete without the names, so
+    // they are shown before a failure to read those is reported.
+    let bundle_ids = listing
+        .domains
+        .iter()
+        .filter_map(|summary| summary.domain.app_bundle_id())
+        .collect();
+    let (app_names, failure) = match AppNames::load(dir, bundle_ids) {
+        Ok(found) => (found, None),
+        Err(error) => (AppNames::default(), Some(error)),
+    };
+    // As for `search`, on stderr after the domains found (#122)
+    let warnings = display_service.format_file_load_failures(&listing.failures);
+    display_service
+        .display_domain_list(
+            &mut stdout().context(STDOUT_FAILED)?,
+            &listing.domains,
+            &app_names.names,
+        )
+        .context(STDOUT_FAILED)?;
+    print_message(&warnings);
+    if let Some(error) = failure {
+        return Err(error.context("The names of the apps could not be read"));
+    }
+    if app_names.unreadable > 0 {
+        return Err(anyhow::anyhow!(
+            "The names of {} app(s) in Info.plist could not be read",
+            app_names.unreadable
+        ));
+    }
     Ok(())
 }
 

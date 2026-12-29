@@ -18,9 +18,10 @@
 use anyhow::{Result, bail, ensure};
 use plist::stream::{Event, OwnedEvent, Reader};
 use plist::{Date, Deserializer};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, DeserializeSeed};
 use std::cell::Cell;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Once;
 use std::thread;
@@ -227,12 +228,18 @@ fn without_panics<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
 /// than its size allows, or if `plist` panics on it
 #[inline]
 pub fn from_reader<T: DeserializeOwned>(reader: impl Read + Seek) -> Result<T> {
-    without_panics(move || read_limited(reader))
+    without_panics(move || read_limited(PhantomData, reader, content_limit))
 }
 
-/// Reads a property list as `from_reader` does, but lets a panic in `plist`
-/// through
-fn read_limited<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<T> {
+/// Reads a property list with `seed`, but lets a panic in `plist` through
+///
+/// `content` gives how many bytes of strings and data a list of a size may
+/// hold.
+fn read_limited<T, S: for<'de> DeserializeSeed<'de, Value = T>>(
+    seed: S,
+    mut reader: impl Read + Seek,
+    content: fn(u64) -> u64,
+) -> Result<T> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
     #[expect(
@@ -242,11 +249,11 @@ fn read_limited<T: DeserializeOwned>(mut reader: impl Read + Seek) -> Result<T> 
     let mut events = Limited {
         events: Reader::new(reader),
         values_left: value_limit(size),
-        content_left: content_limit(size),
+        content_left: content(size),
         depth: 0,
         refused: None,
     };
-    let read = T::deserialize(&mut Deserializer::new(&mut events));
+    let read = seed.deserialize(&mut Deserializer::new(&mut events));
     // Whether another value follows, which `plist::from_reader` refuses
     let next = read.is_ok().then(|| events.next()).flatten();
     // A list that ends early, at a limit, does not read as `T`, or seems to
@@ -289,6 +296,39 @@ pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     from_reader(Cursor::new(bytes))
 }
 
+/// Reads a property list from `bytes` with `seed`, as [`from_bytes`] does
+///
+/// It is for a list of which too much would be kept if it were read into a
+/// type: `seed` can handle each value as it comes. It must not panic.
+///
+/// # Errors
+///
+/// Returns an error if `seed` does, if the list holds far more than its size
+/// allows, or if `plist` panics on it
+pub(crate) fn from_bytes_with<T, S: for<'de> DeserializeSeed<'de, Value = T>>(
+    seed: S,
+    bytes: &[u8],
+) -> Result<T> {
+    without_panics(move || read_limited(seed, Cursor::new(bytes), content_limit))
+}
+
+/// Reads a property list as `T` from `bytes`, one of many small lists within
+/// another
+///
+/// It may hold sixteen times its size of strings and data, without the 64 MiB
+/// that [`from_bytes`] allows any list, which many small ones would add up.
+///
+/// # Errors
+///
+/// Returns an error where [`from_bytes`] does, or past that limit
+pub(crate) fn from_nested_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    without_panics(move || {
+        read_limited(PhantomData, Cursor::new(bytes), |size| {
+            size.saturating_mul(16)
+        })
+    })
+}
+
 /// The most bytes of a property list that [`from_file`] reads
 ///
 /// It is meant to be far more than any backup's `Info.plist` or
@@ -314,7 +354,17 @@ pub const FILE_SIZE_LIMIT: u64 = 256 << 20;
 /// cannot be read, or the list cannot be read as `T` (see [`from_reader`])
 #[inline]
 pub fn from_file<T: DeserializeOwned>(file: impl Read) -> Result<T> {
-    from_bytes(&read_up_to(file, FILE_SIZE_LIMIT)?)
+    from_bytes(&read_file(file)?)
+}
+
+/// Reads the bytes of `file`, a property list
+///
+/// # Errors
+///
+/// Returns an error if `file` holds more than [`FILE_SIZE_LIMIT`] bytes or
+/// cannot be read
+pub(crate) fn read_file(file: impl Read) -> Result<Vec<u8>> {
+    read_up_to(file, FILE_SIZE_LIMIT)
 }
 
 /// Reads all of `reader`, which must hold at most `limit` bytes
@@ -544,6 +594,19 @@ pub(crate) mod tests {
         let read = strings.map(|strings| strings.map(str::len).sum::<usize>());
         assert_eq!(read, Some(64 << 20));
         assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
+        Ok(())
+    }
+
+    /// A list within another gets no 64 MiB, only sixteen times its size
+    #[test]
+    fn test_nested_lists_hold_up_to_sixteen_times_their_size() -> Result<()> {
+        let within = repeated_string(8, 8192)?;
+        let over = repeated_string(20, 8192)?;
+
+        assert!(from_nested_bytes::<Value>(&within).is_ok());
+        let error = from_nested_bytes::<Value>(&over).err();
+        assert!(error.as_ref().is_some_and(refuses_expansion), "{error:?}");
+        assert!(from_bytes::<Value>(&over).is_ok());
         Ok(())
     }
 

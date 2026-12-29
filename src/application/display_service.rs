@@ -6,6 +6,7 @@ use crate::{
 };
 use std::backtrace::BacktraceStatus;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write as _};
 use std::fs;
 use std::io::{self, LineWriter, Write as _};
@@ -594,6 +595,8 @@ struct DeviceTableRow {
 /// Represents a domain for table display
 #[derive(Tabled)]
 struct DomainTableRow {
+    #[tabled(rename = "App")]
+    app: Shown,
     #[tabled(rename = "Domain")]
     domain: Shown,
     #[tabled(rename = "Files")]
@@ -687,18 +690,31 @@ impl DisplayService {
         &self,
         out: &mut Results<impl io::Write>,
         domains: &[DomainSummary],
+        app_names: &BTreeMap<String, String>,
     ) -> io::Result<()> {
-        write_line(&mut out.0, &self.format_domain_list(domains))
+        write_line(&mut out.0, &self.format_domain_list(domains, app_names))
     }
 
-    /// Formats the domains of a backup as a table
+    /// Formats the domains of a backup as a table, with the name of each app
+    /// that `app_names` has by its bundle ID
     #[must_use]
     #[inline]
-    pub fn format_domain_list(&self, domains: &[DomainSummary]) -> String {
+    pub fn format_domain_list(
+        &self,
+        domains: &[DomainSummary],
+        app_names: &BTreeMap<String, String>,
+    ) -> String {
         if domains.is_empty() {
             return "No domains found.".to_owned();
         }
         let rows = domains.iter().map(|summary| DomainTableRow {
+            app: Shown::new(
+                summary
+                    .domain
+                    .app_bundle_id()
+                    .and_then(|bundle_id| app_names.get(bundle_id))
+                    .map_or("", String::as_str),
+            ),
             domain: Shown::new(summary.domain.value()),
             file_count: summary.file_count,
         });
@@ -1093,17 +1109,21 @@ mod tests {
             DomainSummary::new(Domain::new("AppDomain-com.example".to_owned())?, 412),
             DomainSummary::new(Domain::new("Home\nDomain".to_owned())?, 3),
         ];
+        let app_names = BTreeMap::from([("com.example".to_owned(), "Ex\tample".to_owned())]);
 
-        assert_eq!(service.format_domain_list(&[]), "No domains found.");
         assert_eq!(
-            service.format_domain_list(&domains),
+            service.format_domain_list(&[], &BTreeMap::new()),
+            "No domains found."
+        );
+        assert_eq!(
+            service.format_domain_list(&domains, &app_names),
             "Found 2 domain(s):
-╭───────────────────────┬───────╮
-│ Domain                │ Files │
-├───────────────────────┼───────┤
-│ AppDomain-com.example │ 412   │
-│ Home\\nDomain          │ 3     │
-╰───────────────────────┴───────╯"
+╭───────────┬───────────────────────┬───────╮
+│ App       │ Domain                │ Files │
+├───────────┼───────────────────────┼───────┤
+│ Ex\\tample │ AppDomain-com.example │ 412   │
+│           │ Home\\nDomain          │ 3     │
+╰───────────┴───────────────────────┴───────╯"
         );
         Ok(())
     }
@@ -1969,7 +1989,7 @@ mod tests {
             found
         );
         assert_eq!(
-            written(|out| service.display_domain_list(out, &[]))?,
+            written(|out| service.display_domain_list(out, &[], &BTreeMap::new()))?,
             "No domains found.\n"
         );
         assert_eq!(

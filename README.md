@@ -54,7 +54,9 @@ ls ~/Library/Application\ Support/MobileSync/Backup
 idig domains --backup-dir ~/Library/Application\ Support/MobileSync/Backup/XXXXXXXX-XXXXXXXXXXXXXXXX
 ```
 
-   `Files` counts what `idig search --domain-exact` finds for the domain,
+   `App` is the app's name in the App Store, where the backup gives it. It is
+   empty for other domains, such as those of app groups, and can be for apps
+   that came with the device or from elsewhere. `Files` counts what `idig search --domain-exact` finds for the domain,
    directories and links included.
 
 3. Search for files in the backup using `idig search`:
