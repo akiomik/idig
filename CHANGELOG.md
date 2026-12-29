@@ -73,7 +73,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   processor's AES instructions, rather than in software. This comes with
   updating the RustCrypto crates `aes` to 0.9, `aes-kw` to 0.3 and `cbc` to
   0.2; what is decrypted does not change
-  ([#250](https://github.com/akiomik/idig/pull/250)).
+  ([#250](https://github.com/akiomik/idig/pull/250)). Many blocks are
+  decrypted at a time, which is faster on Intel Macs too
+  ([#278](https://github.com/akiomik/idig/pull/278)).
 
 ### Fixed
 
