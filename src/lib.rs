@@ -21,9 +21,9 @@ mod test_file_size;
 
 // Re-exports for convenience
 pub use application::{
-    BackupDir, DeviceListService, DisplayService, DomainListService, ExtractBar, ExtractError,
-    ExtractProgress, ExtractResult, ExtractService, ListService, Output, PullError, PullResult,
-    PullService, SearchParams, SearchService,
+    BackupBar, BackupDir, DeviceListService, DisplayService, DomainListService, ExtractBar,
+    ExtractError, ExtractProgress, ExtractResult, ExtractService, ListService, Output, PullError,
+    PullResult, PullService, SearchParams, SearchService, UnlockSpinner,
 };
 pub use cli::{Cli, Commands, DeviceCommands};
 pub use domain::entities::{

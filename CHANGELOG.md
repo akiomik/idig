@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- `device backup` shows its progress as a bar with the time so far and the
+  time left, once the device says how far the backup has come. It is shown
+  only if stderr is a terminal, so a log no longer gets a line redrawn over and
+  over, and is erased at the end
+  ([#279](https://github.com/akiomik/idig/pull/279)).
+- While idig unlocks an encrypted backup, it shows the time so far on the
+  terminal
+  ([#279](https://github.com/akiomik/idig/pull/279)).
+
 ### Fixed
 
 - `device backup` with a relative `--output` stops when the current directory
