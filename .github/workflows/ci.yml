@@ -110,11 +110,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-  # On macOS, which idig is built for, so that code only compiled there is
-  # checked too, including the methods that clippy.toml disallows.
+  # Checks for macOS, which idig is built for, so that code only compiled
+  # there is checked too, including the methods that clippy.toml disallows.
+  # It runs on Linux, as macOS runners are few and often never start.
+  #
+  # ring and SQLite build C code, which needs a compiler and headers for
+  # macOS. Clippy neither links nor runs what they build, so `true` stands in
+  # for the C compiler and the archiver. The tests on macOS build the C code
+  # for real.
   clippy:
     name: Clippy
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      CC_aarch64_apple_darwin: 'true'
+      AR_aarch64_apple_darwin: 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -124,8 +133,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
         with:
           components: clippy
+          target: aarch64-apple-darwin
       - name: Clippy check
-        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+        run: cargo clippy --target aarch64-apple-darwin --all-targets --all-features --workspace -- -D warnings
 
   docs:
     name: Docs

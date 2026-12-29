@@ -13,10 +13,27 @@ jobs:
   release-notes:
     name: Release notes
     runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.package.outputs.needed }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          # In a pull request, the merge commit and its parents
+          fetch-depth: 2
           persist-credentials: false
+      # HEAD is the pull request merged into the base, and HEAD^1 is that
+      # base. If git fails, the binaries are built.
+      - name: Check whether the pull request changes what packaging depends on
+        id: package
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- \
+            Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml \
+            .github/workflows/cd.yml .github/workflows/actions.lock; then
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
       - run: python3 -m unittest discover -s .github/scripts -p 'test_release_notes.py'
       - name: Check that the tag matches the package version
         if: github.ref_type == 'tag'
@@ -34,8 +51,13 @@ jobs:
   # Builds the binaries, which runs the build scripts and proc macros of every
   # dependency, so these jobs can only read the repository. The publish job
   # uploads what they package.
+  #
+  # A tag always builds them. A pull request does only when it changes the
+  # dependencies, the toolchain or this workflow, as macOS runners are few.
+  # That includes the one that raises the version for a release.
   package:
     name: Package - ${{ matrix.platform.os-name }}
+    if: github.ref_type == 'tag' || needs.release-notes.outputs.package == 'true'
     needs: release-notes
     runs-on: ${{ matrix.platform.runs-on }}
 

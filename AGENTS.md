@@ -5,8 +5,9 @@ disagree, follow the code and report the difference.
 
 ## Working in this repository
 
-- On Linux, clippy and mutation testing skip the macOS-only code. Before you
-  call a change checked, wait for the macOS jobs of CI.
+- On Linux, mutation testing and a plain `cargo clippy` skip the macOS-only
+  code. Run Clippy for macOS, as ci.yml does, and before you call a change
+  checked, wait for the macOS jobs of CI.
 - Never read a real backup, or anything under
   `~/Library/Application Support/MobileSync`.
 - Keep personal data out of commits, issues, pull requests and logs: device
