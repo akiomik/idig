@@ -3134,8 +3134,8 @@ mod tests {
         // `/System/Volumes/Data/private/..` is `/`, so this leads to the
         // archive, through `/var` if the temporary directory is there.
         let spelled = archive.strip_prefix("/private").unwrap_or(&archive);
-        let through_firmlink =
-            Path::new("/System/Volumes/Data/private/..").join(spelled.strip_prefix("/")?);
+        let spelled = spelled.strip_prefix("/").unwrap_or(spelled);
+        let through_firmlink = Path::new("/System/Volumes/Data/private/..").join(spelled);
         let finder = ws.mobile_sync().join("Linked");
         symlink(&through_firmlink, &finder)?;
 
