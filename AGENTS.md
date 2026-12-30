@@ -5,6 +5,10 @@ disagree, follow the code and report the difference.
 
 ## Working in this repository
 
+- Judge a change by the decisions in [DESIGN.md](DESIGN.md). When a change
+  makes a new one that later changes are to be judged by, or alters one, update
+  that file in the same pull request. Leave out what the code shows, such as
+  which crate is used.
 - On Linux, mutation testing and a plain `cargo clippy` skip the macOS-only
   code. Run Clippy for macOS, as ci.yml does, and before you call a change
   checked, wait for the macOS jobs of CI.
